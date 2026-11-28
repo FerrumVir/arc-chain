@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import importlib.util
+import io
 import json
+import os
 import plistlib
 from pathlib import Path
 import shutil
@@ -322,6 +326,234 @@ class BundleSealingTests(unittest.TestCase):
                 seal.seal_and_repackage(self.bundle)
         self.assertEqual(self.archive.read_bytes(), b"old archive")
         self.assertEqual(self.dmg.read_bytes(), b"old disk image")
+
+    def test_run_preserves_called_process_error_diagnostics_and_bounds_large_output(self) -> None:
+        secret_value = "arc-secret-env-must-never-appear"
+        command = [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "sys.stdout.buffer.write(b'native stdout line\\n'); "
+                "sys.stderr.buffer.write(b'hdiutil: verify failed - \\xffdetail\\n'); "
+                "sys.exit(7)"
+            ),
+        ]
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            seal.run(command, env={**os.environ, "ARC_TEST_SECRET": secret_value})
+
+        err = ctx.exception
+        self.assertIsInstance(err, seal.CommandFailedError)
+        self.assertIs(type(err.__cause__), subprocess.CalledProcessError)
+        self.assertEqual(err.returncode, 7)
+        self.assertEqual(err.cmd, command)
+        self.assertEqual(err.stdout, b"native stdout line\n")
+        self.assertEqual(err.stderr, b"hdiutil: verify failed - \xffdetail\n")
+        rendered = str(err)
+        self.assertIn("returned non-zero exit status 7", rendered)
+        self.assertIn("native stdout line", rendered)
+        self.assertIn("hdiutil: verify failed - \ufffddetail", rendered)
+        self.assertNotIn(secret_value, rendered)
+        self.assertNotIn("ARC_TEST_SECRET", rendered)
+
+        large_size = seal.DIAGNOSTIC_STREAM_LIMIT_BYTES * 3
+        large_command = [
+            sys.executable,
+            "-c",
+            (
+                f"import sys; n = {large_size}; "
+                "sys.stdout.buffer.write(b'OUT_HEAD\\n' + b'o' * n + b'\\nOUT_TAIL\\n'); "
+                "sys.stderr.buffer.write(b'ERR_HEAD\\n' + b'e' * n + b'\\nERR_TAIL\\n'); "
+                "sys.exit(1)"
+            ),
+        ]
+        with self.assertRaises(seal.CommandFailedError) as large_ctx:
+            seal.run(large_command)
+
+        large_rendered = str(large_ctx.exception)
+        self.assertIn("OUT_HEAD", large_rendered)
+        self.assertIn("OUT_TAIL", large_rendered)
+        self.assertIn("ERR_HEAD", large_rendered)
+        self.assertIn("ERR_TAIL", large_rendered)
+        self.assertIn("... [truncated ", large_rendered)
+        self.assertLess(len(large_rendered), seal.DIAGNOSTIC_STREAM_LIMIT_BYTES * 3)
+
+        silent_command = [sys.executable, "-c", "import sys; sys.exit(3)"]
+        with self.assertRaises(seal.CommandFailedError) as silent_ctx:
+            seal.run(silent_command)
+
+        silent_rendered = str(silent_ctx.exception)
+        self.assertIn("returned non-zero exit status 3", silent_rendered)
+        self.assertIn("(no stdout/stderr output)", silent_rendered)
+
+        with self.assertRaises(ValueError):
+            seal.format_stream_excerpt(b"abc", limit=1)
+
+    def test_run_preserves_timeout_diagnostics_and_original_cause(self) -> None:
+        command = [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time; "
+                "sys.stdout.write('before timeout stdout\\n'); sys.stdout.flush(); "
+                "sys.stderr.write('before timeout stderr\\n'); sys.stderr.flush(); "
+                "time.sleep(30)"
+            ),
+        ]
+        with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+            seal.run(command, timeout=1)
+
+        err = ctx.exception
+        self.assertIsInstance(err, seal.CommandTimedOutError)
+        self.assertIs(type(err.__cause__), subprocess.TimeoutExpired)
+        self.assertEqual(err.timeout, 1)
+        rendered = str(err)
+        self.assertIn("timed out after 1 seconds", rendered)
+        self.assertIn("before timeout stdout", rendered)
+        self.assertIn("before timeout stderr", rendered)
+
+    def test_cleanup_detach_failure_preserves_original_mounted_verification_error(self) -> None:
+        real_rmtree = shutil.rmtree
+        verify_calls = 0
+        detach_calls = 0
+        rmtree_busy_calls = 0
+
+        def fail_mounted_verify_and_detach(command: list[str], *, env=None):
+            nonlocal verify_calls, detach_calls
+            if command[0] == str(seal.CODE_SIGN) and "--verify" in command:
+                verify_calls += 1
+                if verify_calls == 3:
+                    self.commands.append(command)
+                    raw = subprocess.CalledProcessError(
+                        1,
+                        command,
+                        stderr=b"mounted codesign mismatch",
+                    )
+                    raise seal.CommandFailedError(raw) from raw
+            if command[0] == str(seal.HDITIL) and command[1] == "detach":
+                detach_calls += 1
+                self.commands.append(command)
+                raw = subprocess.CalledProcessError(
+                    16,
+                    command,
+                    stderr=b"hdiutil: detach failed - Resource busy",
+                )
+                raise seal.CommandFailedError(raw) from raw
+            return self.fake_run(command, env=env)
+
+        def busy_mount_rmtree(path, *args, **kwargs):
+            nonlocal rmtree_busy_calls
+            path_obj = Path(path)
+            if (path_obj / "mount").is_dir():
+                rmtree_busy_calls += 1
+                raise OSError(errno.EBUSY, "Resource busy", str(path_obj / "mount"))
+            return real_rmtree(path, *args, **kwargs)
+
+        stderr_capture = io.StringIO()
+        with mock.patch.object(seal, "run", side_effect=fail_mounted_verify_and_detach):
+            with mock.patch.object(seal.shutil, "rmtree", side_effect=busy_mount_rmtree):
+                with contextlib.redirect_stderr(stderr_capture):
+                    with self.assertRaises(seal.CommandFailedError) as ctx:
+                        seal.seal_and_repackage(self.bundle)
+
+        err = ctx.exception
+        self.assertEqual(verify_calls, 3)
+        self.assertEqual(err.returncode, 1)
+        self.assertIn("--verify", err.cmd)
+        self.assertEqual(Path(err.cmd[-1]).parent.name, "mount")
+        self.assertIn("mounted codesign mismatch", str(err))
+        self.assertEqual(detach_calls, 1)
+        self.assertEqual(rmtree_busy_calls, 1)
+        if hasattr(err, "add_note"):
+            notes = "\n".join(getattr(err, "__notes__", ()))
+            self.assertIn("cleanup detach failed", notes)
+            self.assertIn("hdiutil: detach failed - Resource busy", notes)
+            self.assertIn("cleanup temp dir failed", notes)
+            self.assertIn("Resource busy", notes)
+        else:
+            stderr_text = stderr_capture.getvalue()
+            self.assertIn("cleanup detach failed", stderr_text)
+            self.assertIn("hdiutil: detach failed - Resource busy", stderr_text)
+            self.assertIn("cleanup temp dir failed", stderr_text)
+        self.assertEqual(self.archive.read_bytes(), b"old archive")
+        self.assertEqual(self.dmg.read_bytes(), b"old disk image")
+        self.assertFalse((self.macos / f".{self.archive.name}.sealed.tmp").exists())
+        self.assertFalse((self.dmg_dir / f".{self.dmg.stem}.sealed.tmp.dmg").exists())
+
+        self.commands.clear()
+        normal_detach_calls = 0
+        normal_rmtree_busy_calls = 0
+
+        def fail_normal_detach(command: list[str], *, env=None):
+            nonlocal normal_detach_calls
+            if command[0] == str(seal.HDITIL) and command[1] == "detach":
+                normal_detach_calls += 1
+                self.commands.append(command)
+                raw = subprocess.CalledProcessError(
+                    16,
+                    command,
+                    stderr=b"hdiutil: detach failed - Resource busy",
+                )
+                raise seal.CommandFailedError(raw) from raw
+            return self.fake_run(command, env=env)
+
+        def normal_busy_mount_rmtree(path, *args, **kwargs):
+            nonlocal normal_rmtree_busy_calls
+            path_obj = Path(path)
+            if (path_obj / "mount").is_dir():
+                normal_rmtree_busy_calls += 1
+                raise OSError(errno.EBUSY, "Resource busy", str(path_obj / "mount"))
+            return real_rmtree(path, *args, **kwargs)
+
+        detach_stderr_capture = io.StringIO()
+        with mock.patch.object(seal, "run", side_effect=fail_normal_detach):
+            with mock.patch.object(seal.shutil, "rmtree", side_effect=normal_busy_mount_rmtree):
+                with contextlib.redirect_stderr(detach_stderr_capture):
+                    with self.assertRaises(seal.CommandFailedError) as detach_ctx:
+                        seal.seal_and_repackage(self.bundle)
+
+        detach_err = detach_ctx.exception
+        self.assertEqual(detach_err.returncode, 16)
+        self.assertIn("hdiutil: detach failed - Resource busy", str(detach_err))
+        self.assertEqual(normal_detach_calls, 1)
+        self.assertEqual(normal_rmtree_busy_calls, 1)
+        if hasattr(detach_err, "add_note"):
+            notes = "\n".join(getattr(detach_err, "__notes__", ()))
+            self.assertIn("cleanup temp dir failed", notes)
+            self.assertIn("Resource busy", notes)
+        else:
+            stderr_text = detach_stderr_capture.getvalue()
+            self.assertIn("cleanup temp dir failed", stderr_text)
+            self.assertIn("Resource busy", stderr_text)
+        self.assertEqual(self.archive.read_bytes(), b"old archive")
+        self.assertEqual(self.dmg.read_bytes(), b"old disk image")
+        self.assertFalse((self.macos / f".{self.archive.name}.sealed.tmp").exists())
+        self.assertFalse((self.dmg_dir / f".{self.dmg.stem}.sealed.tmp.dmg").exists())
+
+    def test_cleanup_error_recording_and_temp_dir_clean_exit_fail_closed(self) -> None:
+        if hasattr(RuntimeError, "add_note"):
+            active = RuntimeError("original failure")
+            seal._record_cleanup_error(active, "cleanup detach failed", OSError("busy"))
+            self.assertIn("cleanup detach failed: busy", getattr(active, "__notes__", ()))
+
+        class _NoAddNoteError(RuntimeError):
+            add_note = None
+
+        fallback_error = _NoAddNoteError("original failure")
+        stderr_capture = io.StringIO()
+        with contextlib.redirect_stderr(stderr_capture):
+            seal._record_cleanup_error(fallback_error, "cleanup detach failed", OSError("busy"))
+        self.assertEqual(stderr_capture.getvalue(), "cleanup detach failed: busy\n")
+
+        with mock.patch.object(
+            seal.shutil,
+            "rmtree",
+            side_effect=OSError(errno.EBUSY, "Resource busy"),
+        ):
+            with self.assertRaises(OSError) as ctx:
+                with seal._TempWorkDir(prefix="arc-clean-exit-", parent=self.root) as work:
+                    self.assertTrue(work.is_dir())
+        self.assertEqual(ctx.exception.errno, errno.EBUSY)
 
     @unittest.skipUnless(sys.platform == "darwin", "requires native macOS codesign and hdiutil")
     def test_native_codesign_archive_and_dmg_round_trip(self) -> None:

@@ -16,6 +16,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -28,11 +29,162 @@ VERSION_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9
 CODE_SIGN = Path("/usr/bin/codesign")
 HDITIL = Path("/usr/bin/hdiutil")
 TAR = Path("/usr/bin/tar")
+SUBPROCESS_TIMEOUT_SECONDS = 180
+DIAGNOSTIC_STREAM_LIMIT_BYTES = 4096
 
 
-def run(command: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=180, env=env)
+def format_stream_excerpt(
+    raw: bytes | str | None,
+    *,
+    limit: int = DIAGNOSTIC_STREAM_LIMIT_BYTES,
+) -> str | None:
+    if limit < 2:
+        raise ValueError("diagnostic stream limit must be at least 2 bytes")
+    if raw is None:
+        return None
+    data = raw.encode("utf-8", errors="replace") if isinstance(raw, str) else bytes(raw)
+    trimmed = data.strip()
+    if not trimmed:
+        return None
+    if len(trimmed) <= limit:
+        return trimmed.decode("utf-8", errors="replace")
+    head_len = limit // 2
+    tail_len = limit - head_len
+    omitted = len(trimmed) - limit
+    head = trimmed[:head_len].decode("utf-8", errors="replace").rstrip()
+    tail = trimmed[-tail_len:].decode("utf-8", errors="replace").lstrip()
+    return f"{head}\n... [truncated {omitted} of {len(trimmed)} bytes] ...\n{tail}"
+
+
+def format_subprocess_failure(
+    summary: str,
+    stdout: bytes | str | None,
+    stderr: bytes | str | None,
+    *,
+    limit: int = DIAGNOSTIC_STREAM_LIMIT_BYTES,
+) -> str:
+    parts = [summary]
+    stdout_excerpt = format_stream_excerpt(stdout, limit=limit)
+    stderr_excerpt = format_stream_excerpt(stderr, limit=limit)
+    if stdout_excerpt is not None:
+        parts.append(f"stdout:\n{stdout_excerpt}")
+    if stderr_excerpt is not None:
+        parts.append(f"stderr:\n{stderr_excerpt}")
+    if stdout_excerpt is None and stderr_excerpt is None:
+        parts.append("(no stdout/stderr output)")
+    return "\n".join(parts)
+
+
+class CommandFailedError(subprocess.CalledProcessError):
+    def __init__(self, error: subprocess.CalledProcessError) -> None:
+        super().__init__(
+            error.returncode,
+            error.cmd,
+            output=error.output,
+            stderr=error.stderr,
+        )
+
+    def __str__(self) -> str:
+        return format_subprocess_failure(super().__str__(), self.stdout, self.stderr)
+
+
+class CommandTimedOutError(subprocess.TimeoutExpired):
+    def __init__(self, error: subprocess.TimeoutExpired) -> None:
+        super().__init__(
+            error.cmd,
+            error.timeout,
+            output=error.output,
+            stderr=error.stderr,
+        )
+
+    def __str__(self) -> str:
+        return format_subprocess_failure(super().__str__(), self.stdout, self.stderr)
+
+
+def _record_cleanup_error(
+    active_error: BaseException,
+    label: str,
+    cleanup_error: BaseException,
+) -> None:
+    note = f"{label}: {cleanup_error}"
+    add_note = getattr(active_error, "add_note", None)
+    if callable(add_note):
+        add_note(note)
+    else:
+        sys.stderr.write(f"{note}\n")
+
+
+class _TempWorkDir:
+    def __init__(self, *, prefix: str, parent: Path) -> None:
+        self._prefix = prefix
+        self._parent = parent
+        self._path: Path | None = None
+
+    def __enter__(self) -> Path:
+        self._path = Path(tempfile.mkdtemp(prefix=self._prefix, dir=self._parent))
+        return self._path
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        _traceback: object,
+    ) -> None:
+        if self._path is None:
+            return
+        try:
+            shutil.rmtree(self._path)
+        except OSError as cleanup_error:
+            if exc_value is None:
+                raise
+            _record_cleanup_error(exc_value, "cleanup temp dir failed", cleanup_error)
+
+
+class _MountedDiskImage:
+    def __init__(self, dmg_path: Path, mount_point: Path) -> None:
+        self._dmg_path = dmg_path
+        self._mount_point = mount_point
+
+    def __enter__(self) -> Path:
+        run([
+            str(HDITIL), "attach", "-readonly", "-nobrowse", "-noautoopen",
+            "-mountpoint", str(self._mount_point), str(self._dmg_path),
+        ])
+        return self._mount_point
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        _traceback: object,
+    ) -> None:
+        try:
+            run([str(HDITIL), "detach", str(self._mount_point), "-quiet"])
+        except (subprocess.SubprocessError, OSError) as cleanup_error:
+            if exc_value is None:
+                raise
+            _record_cleanup_error(exc_value, "cleanup detach failed", cleanup_error)
+
+
+def run(
+    command: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float = SUBPROCESS_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            command,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.CalledProcessError as error:
+        raise CommandFailedError(error) from error
+    except subprocess.TimeoutExpired as error:
+        raise CommandTimedOutError(error) from error
 
 
 def one_match(directory: Path, pattern: str, description: str) -> Path:
@@ -130,8 +282,7 @@ def seal_and_repackage(bundle_root: Path) -> dict[str, str]:
     run([str(CODE_SIGN), "--force", "--deep", "--sign", "-", str(app)])
     source_hash = verify_app(app, expected_version)
 
-    with tempfile.TemporaryDirectory(prefix="arc-sealed-macos-", dir=bundle_root) as temp:
-        work = Path(temp)
+    with _TempWorkDir(prefix="arc-sealed-macos-", parent=bundle_root) as work:
         archive_tmp = app_dir / f".{archive.name}.sealed.tmp"
         dmg_tmp = dmg_dir / f".{dmg.stem}.sealed.tmp.dmg"
         stage = work / "dmg-root"
@@ -140,12 +291,10 @@ def seal_and_repackage(bundle_root: Path) -> dict[str, str]:
         (stage / "Applications").symlink_to("/Applications")
         mount = work / "mount"
         mount.mkdir()
-        attached = False
         try:
             run([str(TAR), "-czf", str(archive_tmp), "-C", str(app_dir), APP_NAME],
                 env={**os.environ, "COPYFILE_DISABLE": "1"})
-            with tempfile.TemporaryDirectory(prefix="arc-app-archive-", dir=work) as extract_raw:
-                extracted_root = Path(extract_raw)
+            with _TempWorkDir(prefix="arc-app-archive-", parent=work) as extracted_root:
                 run([str(TAR), "-xzf", str(archive_tmp), "-C", str(extracted_root)],
                     env={**os.environ, "COPYFILE_DISABLE": "1"})
                 archived_app = extracted_root / APP_NAME
@@ -155,26 +304,19 @@ def seal_and_repackage(bundle_root: Path) -> dict[str, str]:
             run([str(HDITIL), "create", "-ov", "-format", "UDZO", "-volname", "ARC Node",
                  "-srcfolder", str(stage), str(dmg_tmp)])
             run([str(HDITIL), "verify", str(dmg_tmp)])
-            run([str(HDITIL), "attach", "-readonly", "-nobrowse", "-noautoopen",
-                 "-mountpoint", str(mount), str(dmg_tmp)])
-            attached = True
-            mounted_apps = sorted(mount.glob("*.app"))
-            if len(mounted_apps) != 1:
-                raise RuntimeError(f"rebuilt DMG must contain exactly one app; found {len(mounted_apps)}")
-            if verify_app(mounted_apps[0], expected_version) != source_hash:
-                raise RuntimeError("DMG app differs from sealed source app")
-            run([str(HDITIL), "detach", str(mount), "-quiet"])
-            attached = False
+            with _MountedDiskImage(dmg_tmp, mount):
+                mounted_apps = sorted(mount.glob("*.app"))
+                if len(mounted_apps) != 1:
+                    raise RuntimeError(f"rebuilt DMG must contain exactly one app; found {len(mounted_apps)}")
+                if verify_app(mounted_apps[0], expected_version) != source_hash:
+                    raise RuntimeError("DMG app differs from sealed source app")
             os.replace(archive_tmp, archive)
             os.replace(dmg_tmp, dmg)
         finally:
-            if attached:
-                run([str(HDITIL), "detach", str(mount), "-quiet"])
             archive_tmp.unlink(missing_ok=True)
             dmg_tmp.unlink(missing_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="arc-final-app-", dir=bundle_root) as temp:
-        root = Path(temp)
+    with _TempWorkDir(prefix="arc-final-app-", parent=bundle_root) as root:
         run([str(TAR), "-xzf", str(archive), "-C", str(root)],
             env={**os.environ, "COPYFILE_DISABLE": "1"})
         if verify_app(root / APP_NAME, expected_version) != source_hash:
