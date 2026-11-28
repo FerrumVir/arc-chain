@@ -29,7 +29,12 @@ unverified header-admission check (`community-shard-worker
 kill-on-close Windows Job Object, requiring exact outer fields with
 `mode="header-admission-only"`, `artifact_verified=false`, and at least 6
 admitted layers) plus a post-preflight memory recheck, it starts the node with
-`--community-shard-worker` (rewards disabled). The launched `arc-node` still
+`--community-shard-worker` (rewards disabled). Unresolved child-process,
+Windows Job Object, or pipe-reader teardown failures during memory probing or
+header-admission preflight propagate as typed fatal cleanup errors and refuse
+node launch in both `auto` and explicit `shard` modes rather than falling back,
+while verified-cleanup timeouts, output-cap overflows, probe unavailability,
+and admission failures preserve `auto` fallback. The launched `arc-node` still
 performs mandatory full-file BLAKE3 model verification after binding early
 `/health` and before worker registration or weight preparation, while
 `install.sh` keeps its full `--check-only` check unchanged. Unsupported

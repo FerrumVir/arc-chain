@@ -174,14 +174,34 @@ pub fn exec(plan: &LaunchPlan) -> Result<i32> {
     Err(anyhow::Error::new(error).context(format!("could not start {}", plan.program.display())))
 }
 
+#[cfg(any(unix, windows))]
+pub(crate) fn wait_for_child_exit_bounded(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let started = std::time::Instant::now();
+    let poll_interval = std::time::Duration::from_millis(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if started.elapsed() >= timeout {
+            return Ok(None);
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        std::thread::sleep(remaining.min(poll_interval));
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod windows_job {
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command, ExitStatus};
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::process::{Child, Command};
+    use std::time::Duration;
+
+    use super::wait_for_child_exit_bounded;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
@@ -262,17 +282,41 @@ pub(crate) mod windows_job {
             Ok(())
         }
 
-        pub(crate) fn terminate(&self) {
-            unsafe {
-                TerminateJobObject(self.handle, 1);
+        pub(crate) fn terminate_and_close(mut self) -> io::Result<()> {
+            let handle = self.handle;
+            self.handle = std::ptr::null_mut();
+            if handle.is_null() {
+                return Ok(());
+            }
+            let terminated = unsafe { TerminateJobObject(handle, 1) };
+            let terminate_error = if terminated == 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            let closed = unsafe { CloseHandle(handle) };
+            let close_error = if closed == 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            match (terminate_error, close_error) {
+                (Some(term_err), Some(close_err)) => Err(io::Error::other(format!(
+                    "TerminateJobObject failed ({term_err}) and CloseHandle failed ({close_err})"
+                ))),
+                (Some(term_err), None) => Err(term_err),
+                (None, Some(close_err)) => Err(close_err),
+                (None, None) => Ok(()),
             }
         }
     }
 
     impl Drop for WindowsJob {
         fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.handle);
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
             }
         }
     }
@@ -340,21 +384,32 @@ pub(crate) mod windows_job {
         Ok(())
     }
 
-    pub(crate) fn wait_for_child_exit_bounded(
-        child: &mut Child,
-        timeout: Duration,
-    ) -> io::Result<Option<ExitStatus>> {
-        let started = Instant::now();
-        let poll_interval = Duration::from_millis(5);
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(Some(status));
+    #[derive(Debug)]
+    pub(crate) enum JobSpawnError {
+        Spawn(io::Error),
+        CleanupFailed {
+            cause: io::Error,
+            cleanup: io::Error,
+        },
+    }
+
+    impl std::fmt::Display for JobSpawnError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Spawn(error) => write!(f, "{error}"),
+                Self::CleanupFailed { cause, cleanup } => {
+                    write!(f, "{cause} (cleanup failed: {cleanup})")
+                }
             }
-            if started.elapsed() >= timeout {
-                return Ok(None);
+        }
+    }
+
+    impl std::error::Error for JobSpawnError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            match self {
+                Self::Spawn(error) => Some(error),
+                Self::CleanupFailed { cause, .. } => Some(cause),
             }
-            let remaining = timeout.saturating_sub(started.elapsed());
-            thread::sleep(remaining.min(poll_interval));
         }
     }
 
@@ -364,22 +419,66 @@ pub(crate) mod windows_job {
         command.spawn()
     }
 
+    pub(crate) fn classify_failed_spawn_cleanup(
+        cause: io::Error,
+        job_teardown: io::Result<()>,
+        reap_result: io::Result<Option<std::process::ExitStatus>>,
+    ) -> JobSpawnError {
+        let mut cleanup_errors: Vec<io::Error> = Vec::new();
+        if let Err(error) = job_teardown {
+            cleanup_errors.push(io::Error::new(
+                error.kind(),
+                format!("job teardown failed: {error}"),
+            ));
+        }
+        match reap_result {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                cleanup_errors.push(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "child did not exit within 5s after cleanup",
+                ));
+            }
+            Err(error) => {
+                cleanup_errors.push(io::Error::new(
+                    error.kind(),
+                    format!("waiting for failed child exited with error: {error}"),
+                ));
+            }
+        }
+        let mut iter = cleanup_errors.into_iter();
+        let Some(first) = iter.next() else {
+            return JobSpawnError::Spawn(cause);
+        };
+        let cleanup = match iter.next() {
+            None => first,
+            Some(second) => {
+                let mut parts = vec![first.to_string(), second.to_string()];
+                parts.extend(iter.map(|error| error.to_string()));
+                io::Error::other(parts.join("; "))
+            }
+        };
+        JobSpawnError::CleanupFailed { cause, cleanup }
+    }
+
+    fn reap_failed_spawn(job: WindowsJob, child: &mut Child, cause: io::Error) -> JobSpawnError {
+        let job_teardown = job.terminate_and_close();
+        let _ = child.kill();
+        let reap_result = wait_for_child_exit_bounded(child, Duration::from_secs(5));
+        classify_failed_spawn_cleanup(cause, job_teardown, reap_result)
+    }
+
     pub(crate) fn spawn_in_kill_on_close_job(
         command: &mut Command,
-    ) -> io::Result<(WindowsJob, Child)> {
-        let job = WindowsJob::create_kill_on_close()?;
+    ) -> std::result::Result<(WindowsJob, Child), JobSpawnError> {
+        let job = WindowsJob::create_kill_on_close().map_err(JobSpawnError::Spawn)?;
         command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let mut child = command.spawn()?;
+        let mut child = command.spawn().map_err(JobSpawnError::Spawn)?;
         if let Err(error) = job.assign_process(child.as_raw_handle()) {
-            let _ = child.kill();
-            let _ = wait_for_child_exit_bounded(&mut child, Duration::from_secs(5));
-            return Err(error);
+            return Err(reap_failed_spawn(job, &mut child, error));
         }
         if let Err(error) = resume_suspended_process(child.id()) {
-            job.terminate();
-            let _ = child.kill();
-            let _ = wait_for_child_exit_bounded(&mut child, Duration::from_secs(5));
-            return Err(error);
+            return Err(reap_failed_spawn(job, &mut child, error));
         }
         Ok((job, child))
     }
@@ -644,5 +743,73 @@ mod tests {
         assert!(args.contains(&"--no-community".to_string()));
         assert!(!args.contains(&"--community-shard-worker".to_string()));
         assert!(!args.contains(&"--model".to_string()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_failed_spawn_cleanup_classifies_unresolved_teardown_separately() {
+        use std::error::Error;
+        use std::io;
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        use windows_job::{JobSpawnError, classify_failed_spawn_cleanup};
+
+        let clean = classify_failed_spawn_cleanup(
+            io::Error::new(io::ErrorKind::PermissionDenied, "assign denied"),
+            Ok(()),
+            Ok(Some(ExitStatus::from_raw(1))),
+        );
+        match clean {
+            JobSpawnError::Spawn(cause) => {
+                assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
+                assert!(cause.to_string().contains("assign denied"));
+            }
+            other => panic!("expected JobSpawnError::Spawn, got {other:?}"),
+        }
+
+        let job_err = classify_failed_spawn_cleanup(
+            io::Error::new(io::ErrorKind::PermissionDenied, "assign denied"),
+            Err(io::Error::other("TerminateJobObject denied")),
+            Ok(Some(ExitStatus::from_raw(1))),
+        );
+        assert!(
+            job_err
+                .source()
+                .expect("original cause must be preserved")
+                .to_string()
+                .contains("assign denied")
+        );
+        match job_err {
+            JobSpawnError::CleanupFailed { cause, cleanup } => {
+                assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
+                assert!(cleanup.to_string().contains("TerminateJobObject denied"));
+            }
+            other => panic!("expected JobSpawnError::CleanupFailed, got {other:?}"),
+        }
+
+        let reap_timeout =
+            classify_failed_spawn_cleanup(io::Error::other("resume failed"), Ok(()), Ok(None));
+        match reap_timeout {
+            JobSpawnError::CleanupFailed { cause, cleanup } => {
+                assert!(cause.to_string().contains("resume failed"));
+                assert_eq!(cleanup.kind(), io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected JobSpawnError::CleanupFailed, got {other:?}"),
+        }
+
+        let both_failed = classify_failed_spawn_cleanup(
+            io::Error::other("resume failed"),
+            Err(io::Error::other("CloseHandle failed")),
+            Err(io::Error::other("try_wait failed")),
+        );
+        match both_failed {
+            JobSpawnError::CleanupFailed { cause, cleanup } => {
+                assert!(cause.to_string().contains("resume failed"));
+                let text = cleanup.to_string();
+                assert!(text.contains("CloseHandle failed"), "{text}");
+                assert!(text.contains("try_wait failed"), "{text}");
+            }
+            other => panic!("expected JobSpawnError::CleanupFailed, got {other:?}"),
+        }
     }
 }

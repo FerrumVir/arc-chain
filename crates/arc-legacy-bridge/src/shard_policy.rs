@@ -23,6 +23,8 @@ use serde::Deserialize;
 use crate::argv::LegacyKind;
 use crate::consent::{self, Compute, WorkerModePreference};
 use crate::exit;
+#[cfg(any(unix, windows))]
+use crate::launch;
 #[cfg(windows)]
 use crate::launch::windows_job;
 use crate::layout::Layout;
@@ -43,6 +45,10 @@ pub const SHARD_MIN_AVAILABLE_BYTES: u64 = 6 * GIB;
 pub const HEADER_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HEADER_CHECK_STDOUT_CAP_BYTES: usize = 256 * 1024;
 pub const HEADER_CHECK_STDERR_CAP_BYTES: usize = 16 * 1024;
+#[cfg(any(unix, windows))]
+const TEARDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(unix, windows))]
+const TEARDOWN_READER_TIMEOUT: Duration = Duration::from_secs(2);
 const CGROUP_FILE_MAX_BYTES: u64 = 4096;
 const CGROUP_V1_UNBOUNDED_THRESHOLD_BYTES: u64 = 1u64 << 60;
 const HEADER_ADMISSION_REPORT_MODE: &str = "header-admission-only";
@@ -154,6 +160,78 @@ pub struct BoundedOutput {
 }
 
 #[derive(Debug)]
+pub struct TeardownFailure {
+    pub operation: String,
+    pub cleanup: io::Error,
+    pub original_cause: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl TeardownFailure {
+    pub fn new(
+        operation: impl Into<String>,
+        cleanup: io::Error,
+        original_cause: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self {
+            operation: operation.into(),
+            cleanup,
+            original_cause,
+        }
+    }
+
+    fn with_operation(mut self, operation: impl Into<String>) -> Self {
+        self.operation = operation.into();
+        self
+    }
+}
+
+impl fmt::Display for TeardownFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.original_cause {
+            Some(cause) => write!(
+                f,
+                "{} teardown failed ({}) after original error: {cause}",
+                self.operation, self.cleanup
+            ),
+            None => write!(f, "{} teardown failed: {}", self.operation, self.cleanup),
+        }
+    }
+}
+
+impl std::error::Error for TeardownFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.original_cause {
+            Some(cause) => Some(cause.as_ref()),
+            None => Some(&self.cleanup),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum MemoryProbeError {
+    Unavailable(String),
+    FatalCleanup(TeardownFailure),
+}
+
+impl fmt::Display for MemoryProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(reason) => f.write_str(reason),
+            Self::FatalCleanup(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for MemoryProbeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unavailable(_) => None,
+            Self::FatalCleanup(error) => Some(error),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum BoundedCommandError {
     UnsupportedPlatform,
     Spawn(io::Error),
@@ -167,6 +245,7 @@ pub enum BoundedCommandError {
         stream: &'static str,
         error: io::Error,
     },
+    Cleanup(TeardownFailure),
 }
 
 impl fmt::Display for BoundedCommandError {
@@ -185,11 +264,20 @@ impl fmt::Display for BoundedCommandError {
             Self::ReadError { stream, error } => {
                 write!(f, "could not read child {stream}: {error}")
             }
+            Self::Cleanup(error) => write!(f, "{error}"),
         }
     }
 }
 
-impl std::error::Error for BoundedCommandError {}
+impl std::error::Error for BoundedCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(error) | Self::Wait(error) | Self::ReadError { error, .. } => Some(error),
+            Self::Cleanup(error) => Some(error),
+            Self::UnsupportedPlatform | Self::Timeout(_) | Self::OutputLimitExceeded { .. } => None,
+        }
+    }
+}
 
 pub fn nominal_ram_gb(visible_bytes: u64) -> u64 {
     for &size_gb in MARKETED_RAM_SIZES_GB {
@@ -758,20 +846,37 @@ pub fn apply_linux_cgroup_memory_limits(
     })
 }
 
+#[cfg(any(
+    target_os = "macos",
+    all(test, any(target_os = "linux", target_os = "windows"))
+))]
+fn map_probe_command_error(operation: &str, error: BoundedCommandError) -> MemoryProbeError {
+    match error {
+        BoundedCommandError::Cleanup(teardown) => {
+            MemoryProbeError::FatalCleanup(teardown.with_operation(operation))
+        }
+        other => MemoryProbeError::Unavailable(format!("{operation} failed: {other}")),
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
-    let meminfo_text = fs::read_to_string("/proc/meminfo")
-        .map_err(|error| format!("cannot read /proc/meminfo: {error}"))?;
-    let host = parse_linux_meminfo(&meminfo_text)?;
-    let cgroup_text = fs::read_to_string("/proc/self/cgroup")
-        .map_err(|error| format!("cannot read /proc/self/cgroup: {error}"))?;
-    let mountinfo_text = fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|error| format!("cannot read /proc/self/mountinfo: {error}"))?;
+pub fn measure_host_memory() -> std::result::Result<HostMemory, MemoryProbeError> {
+    let meminfo_text = fs::read_to_string("/proc/meminfo").map_err(|error| {
+        MemoryProbeError::Unavailable(format!("cannot read /proc/meminfo: {error}"))
+    })?;
+    let host = parse_linux_meminfo(&meminfo_text).map_err(MemoryProbeError::Unavailable)?;
+    let cgroup_text = fs::read_to_string("/proc/self/cgroup").map_err(|error| {
+        MemoryProbeError::Unavailable(format!("cannot read /proc/self/cgroup: {error}"))
+    })?;
+    let mountinfo_text = fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
+        MemoryProbeError::Unavailable(format!("cannot read /proc/self/mountinfo: {error}"))
+    })?;
     apply_linux_cgroup_memory_limits(host, &cgroup_text, &mountinfo_text, Path::new("/"))
+        .map_err(MemoryProbeError::Unavailable)
 }
 
 #[cfg(target_os = "macos")]
-pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
+pub fn measure_host_memory() -> std::result::Result<HostMemory, MemoryProbeError> {
     let memsize_output = run_bounded_command(
         Path::new("/usr/sbin/sysctl"),
         &[OsString::from("-n"), OsString::from("hw.memsize")],
@@ -779,18 +884,23 @@ pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
         SYSTEM_PROBE_OUTPUT_CAP_BYTES,
         HEADER_CHECK_STDERR_CAP_BYTES,
     )
-    .map_err(|error| format!("sysctl hw.memsize failed: {error}"))?;
+    .map_err(|error| map_probe_command_error("sysctl hw.memsize", error))?;
     if !memsize_output.status.success() {
-        return Err(format!(
+        return Err(MemoryProbeError::Unavailable(format!(
             "sysctl hw.memsize exited with {}",
             memsize_output.status
-        ));
+        )));
     }
-    let memsize_text = std::str::from_utf8(&memsize_output.stdout)
-        .map_err(|_| "sysctl hw.memsize output was not UTF-8".to_string())?;
+    let memsize_text = std::str::from_utf8(&memsize_output.stdout).map_err(|_| {
+        MemoryProbeError::Unavailable("sysctl hw.memsize output was not UTF-8".to_string())
+    })?;
     let visible_bytes = parse_canonical_u64(memsize_text.trim())
         .filter(|value| *value > 0)
-        .ok_or_else(|| "sysctl hw.memsize returned an invalid byte count".to_string())?;
+        .ok_or_else(|| {
+            MemoryProbeError::Unavailable(
+                "sysctl hw.memsize returned an invalid byte count".to_string(),
+            )
+        })?;
 
     let vm_output = run_bounded_command(
         Path::new("/usr/bin/vm_stat"),
@@ -799,13 +909,16 @@ pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
         SYSTEM_PROBE_OUTPUT_CAP_BYTES,
         HEADER_CHECK_STDERR_CAP_BYTES,
     )
-    .map_err(|error| format!("vm_stat failed: {error}"))?;
+    .map_err(|error| map_probe_command_error("vm_stat", error))?;
     if !vm_output.status.success() {
-        return Err(format!("vm_stat exited with {}", vm_output.status));
+        return Err(MemoryProbeError::Unavailable(format!(
+            "vm_stat exited with {}",
+            vm_output.status
+        )));
     }
     let vm_text = std::str::from_utf8(&vm_output.stdout)
-        .map_err(|_| "vm_stat output was not UTF-8".to_string())?;
-    let available_bytes = parse_macos_vm_stat(vm_text)?;
+        .map_err(|_| MemoryProbeError::Unavailable("vm_stat output was not UTF-8".to_string()))?;
+    let available_bytes = parse_macos_vm_stat(vm_text).map_err(MemoryProbeError::Unavailable)?;
     Ok(HostMemory {
         visible_bytes,
         available_bytes,
@@ -830,16 +943,21 @@ pub enum WindowsJobMembership {
     InJob,
 }
 
-pub fn apply_windows_memory_limits(
-    snapshot: WindowsMemorySnapshot,
-    job: WindowsJobMembership,
-) -> std::result::Result<HostMemory, String> {
+fn ensure_windows_not_in_job(job: WindowsJobMembership) -> std::result::Result<(), String> {
     if job == WindowsJobMembership::InJob {
         return Err(
             "Windows process is running inside a Job Object whose ancestor limits and aggregate memory headroom cannot be verified"
                 .to_string(),
         );
     }
+    Ok(())
+}
+
+pub fn apply_windows_memory_limits(
+    snapshot: WindowsMemorySnapshot,
+    job: WindowsJobMembership,
+) -> std::result::Result<HostMemory, String> {
+    ensure_windows_not_in_job(job)?;
     if snapshot.total_phys_bytes == 0 {
         return Err("GlobalMemoryStatusEx reported zero total physical memory".to_string());
     }
@@ -876,7 +994,7 @@ pub fn apply_windows_memory_limits(
 }
 
 #[cfg(target_os = "windows")]
-pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
+pub fn measure_host_memory() -> std::result::Result<HostMemory, MemoryProbeError> {
     use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     use windows_sys::Win32::System::Memory::GetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::ProcessStatus::{
@@ -891,38 +1009,43 @@ pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
     let current_process = unsafe { GetCurrentProcess() };
     let mut in_job: BOOL = 0;
     if unsafe { IsProcessInJob(current_process, std::ptr::null_mut(), &mut in_job) } == 0 {
-        return Err(format!(
+        return Err(MemoryProbeError::Unavailable(format!(
             "IsProcessInJob failed: {}",
             io::Error::last_os_error()
-        ));
+        )));
     }
-    if in_job != 0 {
-        return Err(
-            "Windows process is running inside a Job Object whose ancestor limits and aggregate memory headroom cannot be verified"
-                .to_string(),
-        );
-    }
+    let job = if in_job != 0 {
+        WindowsJobMembership::InJob
+    } else {
+        WindowsJobMembership::NotInJob
+    };
+    ensure_windows_not_in_job(job).map_err(MemoryProbeError::Unavailable)?;
 
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    let status_size = u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>())
-        .map_err(|_| "MEMORYSTATUSEX size does not fit in u32".to_string())?;
+    let status_size = u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>()).map_err(|_| {
+        MemoryProbeError::Unavailable("MEMORYSTATUSEX size does not fit in u32".to_string())
+    })?;
     status.dwLength = status_size;
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-        return Err(format!(
+        return Err(MemoryProbeError::Unavailable(format!(
             "GlobalMemoryStatusEx failed: {}",
             io::Error::last_os_error()
-        ));
+        )));
     }
 
     let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
-    let counters_size = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>())
-        .map_err(|_| "PROCESS_MEMORY_COUNTERS size does not fit in u32".to_string())?;
+    let counters_size =
+        u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).map_err(|_| {
+            MemoryProbeError::Unavailable(
+                "PROCESS_MEMORY_COUNTERS size does not fit in u32".to_string(),
+            )
+        })?;
     counters.cb = counters_size;
     if unsafe { K32GetProcessMemoryInfo(current_process, &mut counters, counters_size) } == 0 {
-        return Err(format!(
+        return Err(MemoryProbeError::Unavailable(format!(
             "K32GetProcessMemoryInfo failed: {}",
             io::Error::last_os_error()
-        ));
+        )));
     }
 
     let mut min_ws: usize = 0;
@@ -932,16 +1055,19 @@ pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
         GetProcessWorkingSetSizeEx(current_process, &mut min_ws, &mut max_ws, &mut ws_flags)
     };
     if ws_ok == 0 {
-        return Err(format!(
+        return Err(MemoryProbeError::Unavailable(format!(
             "GetProcessWorkingSetSizeEx failed: {}",
             io::Error::last_os_error()
-        ));
+        )));
     }
-    let hard_max_working_set_bytes = if ws_flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE != 0 {
-        Some(u64::try_from(max_ws).map_err(|_| "working set limit overflow".to_string())?)
-    } else {
-        None
-    };
+    let hard_max_working_set_bytes =
+        if ws_flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE != 0 {
+            Some(u64::try_from(max_ws).map_err(|_| {
+                MemoryProbeError::Unavailable("working set limit overflow".to_string())
+            })?)
+        } else {
+            None
+        };
 
     let snapshot = WindowsMemorySnapshot {
         total_phys_bytes: status.ullTotalPhys,
@@ -950,16 +1076,19 @@ pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
         avail_pagefile_bytes: status.ullAvailPageFile,
         total_virtual_bytes: status.ullTotalVirtual,
         avail_virtual_bytes: status.ullAvailVirtual,
-        process_working_set_bytes: u64::try_from(counters.WorkingSetSize)
-            .map_err(|_| "process working set usage overflow".to_string())?,
+        process_working_set_bytes: u64::try_from(counters.WorkingSetSize).map_err(|_| {
+            MemoryProbeError::Unavailable("process working set usage overflow".to_string())
+        })?,
         hard_max_working_set_bytes,
     };
-    apply_windows_memory_limits(snapshot, WindowsJobMembership::NotInJob)
+    apply_windows_memory_limits(snapshot, job).map_err(MemoryProbeError::Unavailable)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn measure_host_memory() -> std::result::Result<HostMemory, String> {
-    Err("shard worker is not supported on this platform".to_string())
+pub fn measure_host_memory() -> std::result::Result<HostMemory, MemoryProbeError> {
+    Err(MemoryProbeError::Unavailable(
+        "shard worker is not supported on this platform".to_string(),
+    ))
 }
 
 #[cfg(any(unix, windows))]
@@ -967,6 +1096,7 @@ struct StreamStatus {
     done: AtomicBool,
     overflow: AtomicBool,
     read_error: AtomicBool,
+    cancel: AtomicBool,
 }
 
 #[cfg(any(unix, windows))]
@@ -976,6 +1106,7 @@ impl StreamStatus {
             done: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
             read_error: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
         })
     }
 }
@@ -1003,6 +1134,23 @@ enum BoundedWaitOutcome {
 }
 
 #[cfg(any(unix, windows))]
+#[derive(Clone, Copy)]
+struct BoundedLimits {
+    timeout: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+    teardown_grace: Duration,
+}
+
+#[cfg(any(unix, windows))]
+struct ReaderSlot<'a> {
+    stream: &'static str,
+    handle: thread::JoinHandle<io::Result<Vec<u8>>>,
+    status: &'a StreamStatus,
+    cancel_io: &'a dyn Fn() -> io::Result<()>,
+}
+
+#[cfg(any(unix, windows))]
 fn read_capped_stream<R: Read>(
     mut reader: R,
     limit: usize,
@@ -1012,6 +1160,9 @@ fn read_capped_stream<R: Read>(
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        if status.cancel.load(Ordering::Acquire) {
+            return Ok(buffer);
+        }
         match reader.read(&mut chunk) {
             Ok(0) => return Ok(buffer),
             Ok(count) => {
@@ -1022,6 +1173,7 @@ fn read_capped_stream<R: Read>(
                 }
                 buffer.extend_from_slice(&chunk[..count]);
             }
+            Err(_) if status.cancel.load(Ordering::Acquire) => return Ok(buffer),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 status.read_error.store(true, Ordering::Release);
@@ -1031,6 +1183,319 @@ fn read_capped_stream<R: Read>(
     }
 }
 
+#[cfg(windows)]
+struct SendHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for SendHandle {}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipeCancelStatus {
+    CancelledPendingIo,
+    NoPendingIo,
+    HandleClosed,
+}
+
+#[cfg(windows)]
+struct WindowsPipeCanceller {
+    handle: std::sync::Mutex<Option<SendHandle>>,
+}
+
+#[cfg(windows)]
+impl WindowsPipeCanceller {
+    fn new(handle: windows_sys::Win32::Foundation::HANDLE) -> Arc<Self> {
+        Arc::new(Self {
+            handle: std::sync::Mutex::new(Some(SendHandle(handle))),
+        })
+    }
+
+    fn clear(&self) {
+        let mut guard = match self.handle.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
+    }
+
+    fn cancel_io_status(&self) -> io::Result<PipeCancelStatus> {
+        use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+
+        let guard = match self.handle.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(SendHandle(raw)) = *guard else {
+            return Ok(PipeCancelStatus::HandleClosed);
+        };
+        let cancelled = unsafe { CancelIoEx(raw, std::ptr::null()) };
+        if cancelled == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(PipeCancelStatus::NoPendingIo);
+            }
+            return Err(error);
+        }
+        Ok(PipeCancelStatus::CancelledPendingIo)
+    }
+
+    fn cancel_io(&self) -> io::Result<()> {
+        self.cancel_io_status().map(|_| ())
+    }
+}
+
+#[cfg(windows)]
+struct PipeHandleGuard(Arc<WindowsPipeCanceller>);
+
+#[cfg(windows)]
+impl Drop for PipeHandleGuard {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+#[cfg(unix)]
+struct PipeCanceller;
+
+#[cfg(unix)]
+impl PipeCanceller {
+    fn cancel_io(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct PipeCanceller(Arc<WindowsPipeCanceller>);
+
+#[cfg(windows)]
+impl PipeCanceller {
+    fn cancel_io(&self) -> io::Result<()> {
+        self.0.cancel_io()
+    }
+
+    #[cfg(test)]
+    fn cancel_io_status(&self) -> io::Result<PipeCancelStatus> {
+        self.0.cancel_io_status()
+    }
+}
+
+#[cfg(unix)]
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    stream_name: &'static str,
+    pipe: R,
+    cap: usize,
+    status: Arc<StreamStatus>,
+) -> io::Result<(thread::JoinHandle<io::Result<Vec<u8>>>, PipeCanceller)> {
+    let handle = thread::Builder::new()
+        .name(format!("bridge-{stream_name}"))
+        .spawn(move || read_capped_stream(pipe, cap, status))?;
+    Ok((handle, PipeCanceller))
+}
+
+#[cfg(windows)]
+fn spawn_pipe_reader<R: Read + std::os::windows::io::AsRawHandle + Send + 'static>(
+    stream_name: &'static str,
+    pipe: R,
+    cap: usize,
+    status: Arc<StreamStatus>,
+) -> io::Result<(thread::JoinHandle<io::Result<Vec<u8>>>, PipeCanceller)> {
+    let canceller = WindowsPipeCanceller::new(pipe.as_raw_handle());
+    let thread_canceller = Arc::clone(&canceller);
+    let handle = thread::Builder::new()
+        .name(format!("bridge-{stream_name}"))
+        .spawn(move || {
+            let mut owned_pipe = pipe;
+            let _handle_guard = PipeHandleGuard(thread_canceller);
+            read_capped_stream(&mut owned_pipe, cap, status)
+        })?;
+    Ok((handle, PipeCanceller(canceller)))
+}
+
+#[cfg(any(unix, windows))]
+fn teardown_reader(
+    slot: ReaderSlot<'_>,
+    grace: Duration,
+) -> std::result::Result<io::Result<Vec<u8>>, io::Error> {
+    if !slot.status.done.load(Ordering::Acquire) {
+        slot.status.cancel.store(true, Ordering::Release);
+        let started = Instant::now();
+        let poll_interval = Duration::from_millis(5);
+        let mut cancel_error: Option<io::Error> = None;
+        while !slot.status.done.load(Ordering::Acquire) {
+            if let Err(error) = (slot.cancel_io)() {
+                cancel_error.get_or_insert(error);
+            }
+            if slot.status.done.load(Ordering::Acquire) {
+                break;
+            }
+            if started.elapsed() >= grace {
+                return Err(match cancel_error {
+                    Some(error) => io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "{} reader did not exit within {} ms after teardown (I/O cancellation error: {error})",
+                            slot.stream,
+                            grace.as_millis()
+                        ),
+                    ),
+                    None => io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "{} reader did not exit within {} ms after teardown",
+                            slot.stream,
+                            grace.as_millis()
+                        ),
+                    ),
+                });
+            }
+            let remaining = grace.saturating_sub(started.elapsed());
+            thread::sleep(remaining.min(poll_interval));
+        }
+    }
+    let stream = slot.stream;
+    match slot.handle.join() {
+        Ok(result) => Ok(result),
+        Err(_) => Err(io::Error::other(format!("{stream} reader thread panicked"))),
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn combine_cleanup_errors(errors: Vec<io::Error>) -> Option<io::Error> {
+    let mut iter = errors.into_iter();
+    let first = iter.next()?;
+    match iter.next() {
+        None => Some(first),
+        Some(second) => {
+            let mut parts = vec![first.to_string(), second.to_string()];
+            parts.extend(iter.map(|error| error.to_string()));
+            Some(io::Error::other(parts.join("; ")))
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn bounded_read_error(
+    stdout_result: Option<io::Result<Vec<u8>>>,
+    stderr_result: Option<io::Result<Vec<u8>>>,
+) -> BoundedCommandError {
+    if let Some(Err(error)) = stdout_result {
+        return BoundedCommandError::ReadError {
+            stream: "stdout",
+            error,
+        };
+    }
+    if let Some(Err(error)) = stderr_result {
+        return BoundedCommandError::ReadError {
+            stream: "stderr",
+            error,
+        };
+    }
+    BoundedCommandError::ReadError {
+        stream: "stdout",
+        error: io::Error::other("reader thread aborted"),
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn finalize_bounded_outcome(
+    outcome: BoundedWaitOutcome,
+    terminate_result: io::Result<()>,
+    limits: BoundedLimits,
+    stdout: ReaderSlot<'_>,
+    stderr: ReaderSlot<'_>,
+) -> std::result::Result<BoundedOutput, BoundedCommandError> {
+    let stdout_status = stdout.status;
+    let stderr_status = stderr.status;
+    let stdout_teardown = teardown_reader(stdout, limits.teardown_grace);
+    let stderr_teardown = teardown_reader(stderr, limits.teardown_grace);
+
+    let mut cleanup_errors: Vec<io::Error> = Vec::new();
+    if let Err(error) = terminate_result {
+        cleanup_errors.push(error);
+    }
+    let stdout_result = match stdout_teardown {
+        Ok(result) => Some(result),
+        Err(error) => {
+            cleanup_errors.push(error);
+            None
+        }
+    };
+    let stderr_result = match stderr_teardown {
+        Ok(result) => Some(result),
+        Err(error) => {
+            cleanup_errors.push(error);
+            None
+        }
+    };
+
+    if let Some(cleanup) = combine_cleanup_errors(cleanup_errors) {
+        let original_cause: Option<Box<dyn std::error::Error + Send + Sync>> = match outcome {
+            BoundedWaitOutcome::Timeout => {
+                Some(Box::new(BoundedCommandError::Timeout(limits.timeout)))
+            }
+            BoundedWaitOutcome::Overflow(stream, limit) => {
+                Some(Box::new(BoundedCommandError::OutputLimitExceeded {
+                    stream,
+                    limit,
+                }))
+            }
+            BoundedWaitOutcome::WaitError(error) => {
+                Some(Box::new(BoundedCommandError::Wait(error)))
+            }
+            BoundedWaitOutcome::ReadError => {
+                Some(Box::new(bounded_read_error(stdout_result, stderr_result)))
+            }
+            BoundedWaitOutcome::Exited(_) => None,
+        };
+        return Err(BoundedCommandError::Cleanup(TeardownFailure::new(
+            "bounded child process",
+            cleanup,
+            original_cause,
+        )));
+    }
+
+    match outcome {
+        BoundedWaitOutcome::Timeout => Err(BoundedCommandError::Timeout(limits.timeout)),
+        BoundedWaitOutcome::Overflow(stream, limit) => {
+            Err(BoundedCommandError::OutputLimitExceeded { stream, limit })
+        }
+        BoundedWaitOutcome::WaitError(error) => Err(BoundedCommandError::Wait(error)),
+        BoundedWaitOutcome::ReadError => Err(bounded_read_error(stdout_result, stderr_result)),
+        BoundedWaitOutcome::Exited(status) => {
+            if stdout_status.overflow.load(Ordering::Acquire) {
+                return Err(BoundedCommandError::OutputLimitExceeded {
+                    stream: "stdout",
+                    limit: limits.stdout_cap,
+                });
+            }
+            if stderr_status.overflow.load(Ordering::Acquire) {
+                return Err(BoundedCommandError::OutputLimitExceeded {
+                    stream: "stderr",
+                    limit: limits.stderr_cap,
+                });
+            }
+            let stdout = stdout_result
+                .unwrap_or_else(|| Err(io::Error::other("stdout reader missing")))
+                .map_err(|error| BoundedCommandError::ReadError {
+                    stream: "stdout",
+                    error,
+                })?;
+            let stderr = stderr_result
+                .unwrap_or_else(|| Err(io::Error::other("stderr reader missing")))
+                .map_err(|error| BoundedCommandError::ReadError {
+                    stream: "stderr",
+                    error,
+                })?;
+            Ok(BoundedOutput {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+    }
+}
+
 #[cfg(unix)]
 struct SupervisedChild {
     child: Child,
@@ -1038,7 +1503,7 @@ struct SupervisedChild {
 
 #[cfg(unix)]
 impl SupervisedChild {
-    fn spawn(program: &Path, args: &[OsString]) -> io::Result<Self> {
+    fn spawn(program: &Path, args: &[OsString]) -> std::result::Result<Self, BoundedCommandError> {
         use std::os::unix::process::CommandExt;
 
         let mut command = release::quiet_command(program);
@@ -1048,11 +1513,15 @@ impl SupervisedChild {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        let child = command.spawn()?;
+        let child = command.spawn().map_err(BoundedCommandError::Spawn)?;
         Ok(Self { child })
     }
 
-    fn terminate(&mut self) {
+    fn close_job_on_exit(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn terminate(&mut self) -> io::Result<()> {
         if let Some(pgid) = libc::pid_t::try_from(self.child.id())
             .ok()
             .filter(|pgid| *pgid > 0)
@@ -1062,40 +1531,94 @@ impl SupervisedChild {
             }
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        match launch::wait_for_child_exit_bounded(&mut self.child, TEARDOWN_WAIT_TIMEOUT) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for terminated Unix child to exit",
+            )),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn map_windows_job_spawn_error(error: windows_job::JobSpawnError) -> BoundedCommandError {
+    match error {
+        windows_job::JobSpawnError::Spawn(err) => BoundedCommandError::Spawn(err),
+        windows_job::JobSpawnError::CleanupFailed { cause, cleanup } => {
+            BoundedCommandError::Cleanup(TeardownFailure::new(
+                "bounded child spawn",
+                cleanup,
+                Some(Box::new(cause)),
+            ))
+        }
     }
 }
 
 #[cfg(windows)]
 struct SupervisedChild {
-    job: windows_job::WindowsJob,
+    job: Option<windows_job::WindowsJob>,
     child: Child,
 }
 
 #[cfg(windows)]
 impl SupervisedChild {
-    fn spawn(program: &Path, args: &[OsString]) -> io::Result<Self> {
+    fn spawn(program: &Path, args: &[OsString]) -> std::result::Result<Self, BoundedCommandError> {
         let mut command = release::quiet_command(program);
         command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (job, child) = windows_job::spawn_in_kill_on_close_job(&mut command)?;
-        Ok(Self { job, child })
+        let (job, child) = windows_job::spawn_in_kill_on_close_job(&mut command)
+            .map_err(map_windows_job_spawn_error)?;
+        Ok(Self {
+            job: Some(job),
+            child,
+        })
     }
 
-    fn terminate(&mut self) {
-        self.job.terminate();
+    fn close_job_on_exit(&mut self) -> io::Result<()> {
+        if let Some(job) = self.job.take() {
+            job.terminate_and_close()?;
+        }
+        Ok(())
+    }
+
+    fn terminate(&mut self) -> io::Result<()> {
+        let mut cleanup_errors: Vec<io::Error> = Vec::new();
+        if let Some(job) = self.job.take()
+            && let Err(error) = job.terminate_and_close()
+        {
+            cleanup_errors.push(error);
+        }
         let _ = self.child.kill();
-        let _ = windows_job::wait_for_child_exit_bounded(&mut self.child, Duration::from_secs(5));
+        match launch::wait_for_child_exit_bounded(&mut self.child, TEARDOWN_WAIT_TIMEOUT) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                cleanup_errors.push(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for terminated Windows child to exit",
+                ));
+            }
+            Err(error) => {
+                cleanup_errors.push(error);
+            }
+        }
+        match combine_cleanup_errors(cleanup_errors) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
 #[cfg(windows)]
 impl Drop for SupervisedChild {
     fn drop(&mut self) {
-        self.job.terminate();
+        if let Some(job) = self.job.take() {
+            let _ = job.terminate_and_close();
+        }
     }
 }
 
@@ -1118,145 +1641,153 @@ pub fn run_bounded_command(
     stdout_cap: usize,
     stderr_cap: usize,
 ) -> std::result::Result<BoundedOutput, BoundedCommandError> {
-    let mut supervised =
-        SupervisedChild::spawn(program, args).map_err(BoundedCommandError::Spawn)?;
+    let mut supervised = SupervisedChild::spawn(program, args)?;
     let Some(stdout_pipe) = supervised.child.stdout.take() else {
-        supervised.terminate();
-        return Err(BoundedCommandError::Spawn(io::Error::other(
-            "child stdout pipe unavailable",
-        )));
+        let cause = io::Error::other("child stdout pipe unavailable");
+        if let Err(cleanup_error) = supervised.terminate() {
+            return Err(BoundedCommandError::Cleanup(TeardownFailure::new(
+                "bounded child process",
+                cleanup_error,
+                Some(Box::new(cause)),
+            )));
+        }
+        return Err(BoundedCommandError::Spawn(cause));
     };
     let Some(stderr_pipe) = supervised.child.stderr.take() else {
-        supervised.terminate();
-        return Err(BoundedCommandError::Spawn(io::Error::other(
-            "child stderr pipe unavailable",
-        )));
+        drop(stdout_pipe);
+        let cause = io::Error::other("child stderr pipe unavailable");
+        if let Err(cleanup_error) = supervised.terminate() {
+            return Err(BoundedCommandError::Cleanup(TeardownFailure::new(
+                "bounded child process",
+                cleanup_error,
+                Some(Box::new(cause)),
+            )));
+        }
+        return Err(BoundedCommandError::Spawn(cause));
     };
 
     let stdout_status = StreamStatus::new();
     let stderr_status = StreamStatus::new();
-    let stdout_thread_status = Arc::clone(&stdout_status);
-    let stderr_thread_status = Arc::clone(&stderr_status);
-
-    let stdout_handle = match thread::Builder::new()
-        .name("bridge-stdout".to_string())
-        .spawn(move || read_capped_stream(stdout_pipe, stdout_cap, stdout_thread_status))
-    {
-        Ok(handle) => handle,
+    let (stdout_handle, stdout_canceller) = match spawn_pipe_reader(
+        "stdout",
+        stdout_pipe,
+        stdout_cap,
+        Arc::clone(&stdout_status),
+    ) {
+        Ok(pair) => pair,
         Err(error) => {
-            supervised.terminate();
+            drop(stderr_pipe);
+            if let Err(cleanup_error) = supervised.terminate() {
+                return Err(BoundedCommandError::Cleanup(TeardownFailure::new(
+                    "bounded child process",
+                    cleanup_error,
+                    Some(Box::new(error)),
+                )));
+            }
             return Err(BoundedCommandError::Spawn(error));
         }
     };
-    let stderr_handle = match thread::Builder::new()
-        .name("bridge-stderr".to_string())
-        .spawn(move || read_capped_stream(stderr_pipe, stderr_cap, stderr_thread_status))
-    {
-        Ok(handle) => handle,
+    let (stderr_handle, stderr_canceller) = match spawn_pipe_reader(
+        "stderr",
+        stderr_pipe,
+        stderr_cap,
+        Arc::clone(&stderr_status),
+    ) {
+        Ok(pair) => pair,
         Err(error) => {
-            supervised.terminate();
-            let _ = stdout_handle.join();
+            let mut cleanup_errors: Vec<io::Error> = Vec::new();
+            if let Err(cleanup_error) = supervised.terminate() {
+                cleanup_errors.push(cleanup_error);
+            }
+            let cancel_stdout = || stdout_canceller.cancel_io();
+            let reader_result = teardown_reader(
+                ReaderSlot {
+                    stream: "stdout",
+                    handle: stdout_handle,
+                    status: &stdout_status,
+                    cancel_io: &cancel_stdout,
+                },
+                TEARDOWN_READER_TIMEOUT,
+            );
+            if let Err(cleanup_error) = reader_result {
+                cleanup_errors.push(cleanup_error);
+            }
+            if let Some(cleanup_error) = combine_cleanup_errors(cleanup_errors) {
+                return Err(BoundedCommandError::Cleanup(TeardownFailure::new(
+                    "bounded child process",
+                    cleanup_error,
+                    Some(Box::new(error)),
+                )));
+            }
             return Err(BoundedCommandError::Spawn(error));
         }
     };
 
     let started = Instant::now();
     let poll_interval = Duration::from_millis(5);
-    let outcome = loop {
+    let (outcome, terminate_result) = loop {
         let stdout_done = stdout_status.done.load(Ordering::Acquire);
         let stderr_done = stderr_status.done.load(Ordering::Acquire);
         let both_done = stdout_done && stderr_done;
         if stdout_status.overflow.load(Ordering::Acquire) {
-            supervised.terminate();
-            break BoundedWaitOutcome::Overflow("stdout", stdout_cap);
+            let term = supervised.terminate();
+            break (BoundedWaitOutcome::Overflow("stdout", stdout_cap), term);
         }
         if stderr_status.overflow.load(Ordering::Acquire) {
-            supervised.terminate();
-            break BoundedWaitOutcome::Overflow("stderr", stderr_cap);
+            let term = supervised.terminate();
+            break (BoundedWaitOutcome::Overflow("stderr", stderr_cap), term);
         }
         if stdout_status.read_error.load(Ordering::Acquire)
             || stderr_status.read_error.load(Ordering::Acquire)
         {
-            supervised.terminate();
-            break BoundedWaitOutcome::ReadError;
+            let term = supervised.terminate();
+            break (BoundedWaitOutcome::ReadError, term);
         }
         if both_done {
             match supervised.child.try_wait() {
-                Ok(Some(status)) => break BoundedWaitOutcome::Exited(status),
+                Ok(Some(status)) => {
+                    let close_res = supervised.close_job_on_exit();
+                    break (BoundedWaitOutcome::Exited(status), close_res);
+                }
                 Ok(None) => {}
                 Err(error) => {
-                    supervised.terminate();
-                    break BoundedWaitOutcome::WaitError(error);
+                    let term = supervised.terminate();
+                    break (BoundedWaitOutcome::WaitError(error), term);
                 }
             }
         }
         if started.elapsed() >= timeout {
-            supervised.terminate();
-            break BoundedWaitOutcome::Timeout;
+            let term = supervised.terminate();
+            break (BoundedWaitOutcome::Timeout, term);
         }
         let remaining = timeout.saturating_sub(started.elapsed());
         thread::sleep(remaining.min(poll_interval));
     };
 
-    let stdout_result = stdout_handle
-        .join()
-        .unwrap_or_else(|_| Err(io::Error::other("stdout reader thread panicked")));
-    let stderr_result = stderr_handle
-        .join()
-        .unwrap_or_else(|_| Err(io::Error::other("stderr reader thread panicked")));
-
-    match outcome {
-        BoundedWaitOutcome::Timeout => Err(BoundedCommandError::Timeout(timeout)),
-        BoundedWaitOutcome::Overflow(stream, limit) => {
-            Err(BoundedCommandError::OutputLimitExceeded { stream, limit })
-        }
-        BoundedWaitOutcome::WaitError(error) => Err(BoundedCommandError::Wait(error)),
-        BoundedWaitOutcome::ReadError => {
-            if let Err(error) = stdout_result {
-                return Err(BoundedCommandError::ReadError {
-                    stream: "stdout",
-                    error,
-                });
-            }
-            if let Err(error) = stderr_result {
-                return Err(BoundedCommandError::ReadError {
-                    stream: "stderr",
-                    error,
-                });
-            }
-            Err(BoundedCommandError::ReadError {
-                stream: "stdout",
-                error: io::Error::other("reader thread aborted"),
-            })
-        }
-        BoundedWaitOutcome::Exited(status) => {
-            if stdout_status.overflow.load(Ordering::Acquire) {
-                return Err(BoundedCommandError::OutputLimitExceeded {
-                    stream: "stdout",
-                    limit: stdout_cap,
-                });
-            }
-            if stderr_status.overflow.load(Ordering::Acquire) {
-                return Err(BoundedCommandError::OutputLimitExceeded {
-                    stream: "stderr",
-                    limit: stderr_cap,
-                });
-            }
-            let stdout = stdout_result.map_err(|error| BoundedCommandError::ReadError {
-                stream: "stdout",
-                error,
-            })?;
-            let stderr = stderr_result.map_err(|error| BoundedCommandError::ReadError {
-                stream: "stderr",
-                error,
-            })?;
-            Ok(BoundedOutput {
-                status,
-                stdout,
-                stderr,
-            })
-        }
-    }
+    let cancel_stdout = || stdout_canceller.cancel_io();
+    let cancel_stderr = || stderr_canceller.cancel_io();
+    finalize_bounded_outcome(
+        outcome,
+        terminate_result,
+        BoundedLimits {
+            timeout,
+            stdout_cap,
+            stderr_cap,
+            teardown_grace: TEARDOWN_READER_TIMEOUT,
+        },
+        ReaderSlot {
+            stream: "stdout",
+            handle: stdout_handle,
+            status: &stdout_status,
+            cancel_io: &cancel_stdout,
+        },
+        ReaderSlot {
+            stream: "stderr",
+            handle: stderr_handle,
+            status: &stderr_status,
+            cancel_io: &cancel_stderr,
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -1394,68 +1925,115 @@ fn ensure_regular_model_file(model: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+enum ShardQualificationError {
+    NotQualified(String),
+    FatalCleanup(TeardownFailure),
+}
+
+impl From<MemoryProbeError> for ShardQualificationError {
+    fn from(error: MemoryProbeError) -> Self {
+        match error {
+            MemoryProbeError::Unavailable(reason) => Self::NotQualified(reason),
+            MemoryProbeError::FatalCleanup(teardown) => Self::FatalCleanup(teardown),
+        }
+    }
+}
+
+struct PreflightTarget<'a> {
+    pins: &'a Pins,
+    node_binary: &'a Path,
+    model: &'a Path,
+    timeout: Duration,
+}
+
 fn try_qualify_shard(
-    pins: &Pins,
-    node_binary: &Path,
-    model: &Path,
-    preflight_timeout: Duration,
-    mut measure_memory: impl FnMut() -> std::result::Result<HostMemory, String>,
-) -> std::result::Result<WorkerLaunchRole, String> {
+    target: PreflightTarget<'_>,
+    mut measure_memory: impl FnMut() -> std::result::Result<HostMemory, MemoryProbeError>,
+    run_command: impl FnOnce(
+        &Path,
+        &[OsString],
+        Duration,
+        usize,
+        usize,
+    ) -> std::result::Result<BoundedOutput, BoundedCommandError>,
+) -> std::result::Result<WorkerLaunchRole, ShardQualificationError> {
     if !cfg!(any(
         target_os = "linux",
         target_os = "macos",
         target_os = "windows"
     )) {
-        return Err("shard worker is not supported on this platform".to_string());
+        return Err(ShardQualificationError::NotQualified(
+            "shard worker is not supported on this platform".to_string(),
+        ));
     }
-    let Some(pin) = pins.shard_worker.as_ref() else {
-        return Err("the pinned release does not include a shard worker configuration".to_string());
+    let Some(pin) = target.pins.shard_worker.as_ref() else {
+        return Err(ShardQualificationError::NotQualified(
+            "the pinned release does not include a shard worker configuration".to_string(),
+        ));
     };
 
     let preflight_memory = measure_memory()?;
-    let preflight_budget = qualify_host_memory(preflight_memory)?;
+    let preflight_budget =
+        qualify_host_memory(preflight_memory).map_err(ShardQualificationError::NotQualified)?;
 
     let required_layers = pin
         .required_admitted_layers
         .max(SHARD_REQUIRED_ADMITTED_LAYERS_FLOOR);
-    let args = header_check_args(pin, model, preflight_budget, required_layers);
-    let output = run_bounded_command(
-        node_binary,
+    let args = header_check_args(pin, target.model, preflight_budget, required_layers);
+    let output = run_command(
+        target.node_binary,
         &args,
-        preflight_timeout,
+        target.timeout,
         HEADER_CHECK_STDOUT_CAP_BYTES,
         HEADER_CHECK_STDERR_CAP_BYTES,
     )
-    .map_err(|error| format!("community-shard-worker --check-header-only failed: {error}"))?;
+    .map_err(|error| match error {
+        BoundedCommandError::Cleanup(teardown) => ShardQualificationError::FatalCleanup(
+            teardown.with_operation("community-shard-worker --check-header-only"),
+        ),
+        other => ShardQualificationError::NotQualified(format!(
+            "community-shard-worker --check-header-only failed: {other}"
+        )),
+    })?;
     if !output.status.success() {
-        return Err(match first_stderr_line(&output.stderr) {
-            Some(line) => format!(
-                "community-shard-worker --check-header-only exited with {}: {line}",
-                output.status
-            ),
-            None => format!(
-                "community-shard-worker --check-header-only exited with {}",
-                output.status
-            ),
-        });
+        return Err(ShardQualificationError::NotQualified(
+            match first_stderr_line(&output.stderr) {
+                Some(line) => format!(
+                    "community-shard-worker --check-header-only exited with {}: {line}",
+                    output.status
+                ),
+                None => format!(
+                    "community-shard-worker --check-header-only exited with {}",
+                    output.status
+                ),
+            },
+        ));
     }
     let admitted_layers =
-        parse_and_verify_header_admission_report(&output.stdout, pin, preflight_budget)?;
+        parse_and_verify_header_admission_report(&output.stdout, pin, preflight_budget)
+            .map_err(ShardQualificationError::NotQualified)?;
 
     let launch_memory = measure_memory()?;
-    let launch_budget = qualify_host_memory(launch_memory)?;
+    let launch_budget =
+        qualify_host_memory(launch_memory).map_err(ShardQualificationError::NotQualified)?;
     if launch_budget < preflight_budget {
-        return Err(format!(
+        return Err(ShardQualificationError::NotQualified(format!(
             "available host memory budget dropped from {preflight_budget} to {launch_budget} bytes after preflight"
-        ));
+        )));
     }
 
     Ok(WorkerLaunchRole::CommunityShardWorker {
-        model: model.to_path_buf(),
+        model: target.model.to_path_buf(),
         pin: Box::new(pin.clone()),
         max_working_set_bytes: preflight_budget,
         admitted_max_resident_layers: admitted_layers,
     })
+}
+
+fn fatal_cleanup_launch_refusal(teardown: TeardownFailure) -> anyhow::Error {
+    anyhow::Error::new(teardown)
+        .context("refusing node launch: preflight process or reader cleanup failed")
 }
 
 pub fn resolve_worker_role(
@@ -1493,32 +2071,69 @@ pub(crate) fn resolve_worker_role_with(
     model: &Path,
     log: &mut Log,
     preflight_timeout: Duration,
-    measure_memory: impl FnMut() -> std::result::Result<HostMemory, String>,
+    measure_memory: impl FnMut() -> std::result::Result<HostMemory, MemoryProbeError>,
 ) -> Result<WorkerLaunchRole> {
-    ensure_regular_model_file(model)?;
+    resolve_worker_role_with_runner(
+        mode,
+        PreflightTarget {
+            pins,
+            node_binary,
+            model,
+            timeout: preflight_timeout,
+        },
+        log,
+        measure_memory,
+        run_bounded_command,
+    )
+}
+
+fn resolve_worker_role_with_runner(
+    mode: WorkerModePreference,
+    target: PreflightTarget<'_>,
+    log: &mut Log,
+    measure_memory: impl FnMut() -> std::result::Result<HostMemory, MemoryProbeError>,
+    run_command: impl FnOnce(
+        &Path,
+        &[OsString],
+        Duration,
+        usize,
+        usize,
+    ) -> std::result::Result<BoundedOutput, BoundedCommandError>,
+) -> Result<WorkerLaunchRole> {
+    ensure_regular_model_file(target.model)?;
     match mode {
         WorkerModePreference::Full => Ok(WorkerLaunchRole::FullIntegerWorker {
-            model: model.to_path_buf(),
+            model: target.model.to_path_buf(),
             fallback_reason: None,
         }),
         WorkerModePreference::Auto => {
-            match try_qualify_shard(pins, node_binary, model, preflight_timeout, measure_memory) {
+            let model = target.model.to_path_buf();
+            match try_qualify_shard(target, measure_memory, run_command) {
                 Ok(role) => Ok(role),
-                Err(reason) => {
+                Err(ShardQualificationError::NotQualified(reason)) => {
                     log.warn(&format!(
                         "partial-shard worker qualification fell back to full integer worker: {reason}"
                     ));
                     Ok(WorkerLaunchRole::FullIntegerWorker {
-                        model: model.to_path_buf(),
+                        model,
                         fallback_reason: Some(reason),
                     })
+                }
+                Err(ShardQualificationError::FatalCleanup(teardown)) => {
+                    Err(fatal_cleanup_launch_refusal(teardown))
                 }
             }
         }
         WorkerModePreference::Shard => {
-            try_qualify_shard(pins, node_binary, model, preflight_timeout, measure_memory).map_err(
-                |reason| exit::refused(format!("explicit shard worker mode refused: {reason}")),
-            )
+            match try_qualify_shard(target, measure_memory, run_command) {
+                Ok(role) => Ok(role),
+                Err(ShardQualificationError::NotQualified(reason)) => Err(exit::refused(format!(
+                    "explicit shard worker mode refused: {reason}"
+                ))),
+                Err(ShardQualificationError::FatalCleanup(teardown)) => {
+                    Err(fatal_cleanup_launch_refusal(teardown))
+                }
+            }
         }
     }
 }
@@ -2314,7 +2929,9 @@ Pages inactive: 2000.
             Duration::from_secs(1),
             || {
                 probe_calls += 1;
-                Err("memory probe must not run in full mode".to_string())
+                Err(MemoryProbeError::Unavailable(
+                    "memory probe must not run in full mode".to_string(),
+                ))
             },
         )
         .unwrap();
@@ -2683,6 +3300,600 @@ Pages inactive: 2000.
         assert!(!sentinel.exists());
     }
 
+    #[cfg(any(unix, windows))]
+    struct BlockingReaderState {
+        entered: bool,
+        released: bool,
+    }
+
+    #[cfg(any(unix, windows))]
+    type BlockingReaderGate = Arc<(std::sync::Mutex<BlockingReaderState>, std::sync::Condvar)>;
+
+    #[cfg(any(unix, windows))]
+    struct BlockingTestReader {
+        gate: BlockingReaderGate,
+    }
+
+    #[cfg(any(unix, windows))]
+    impl Read for BlockingTestReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            let (lock, condvar) = self.gate.as_ref();
+            let mut state = match lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            state.entered = true;
+            condvar.notify_all();
+            while !state.released {
+                state = match condvar.wait(state) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            Err(io::Error::other("cancelled test reader"))
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn new_blocking_reader_gate() -> BlockingReaderGate {
+        Arc::new((
+            std::sync::Mutex::new(BlockingReaderState {
+                entered: false,
+                released: false,
+            }),
+            std::sync::Condvar::new(),
+        ))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn wait_until_reader_entered(gate: &BlockingReaderGate) {
+        let (lock, condvar) = gate.as_ref();
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !state.entered {
+            state = match condvar.wait(state) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn release_blocking_reader(gate: &BlockingReaderGate) {
+        let (lock, condvar) = gate.as_ref();
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.released = true;
+        condvar.notify_all();
+    }
+
+    #[cfg(any(unix, windows))]
+    fn spawn_test_reader<R: Read + Send + 'static>(
+        reader: R,
+        status: &Arc<StreamStatus>,
+    ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+        let thread_status = Arc::clone(status);
+        thread::spawn(move || read_capped_stream(reader, 1024, thread_status))
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn bounded_teardown_surfaces_termination_failure_and_cancels_readers() {
+        let stdout_gate = new_blocking_reader_gate();
+        let stderr_gate = new_blocking_reader_gate();
+        let stdout_status = StreamStatus::new();
+        let stderr_status = StreamStatus::new();
+
+        let stdout_reader = BlockingTestReader {
+            gate: Arc::clone(&stdout_gate),
+        };
+        let stderr_reader = BlockingTestReader {
+            gate: Arc::clone(&stderr_gate),
+        };
+        let stdout_handle = spawn_test_reader(stdout_reader, &stdout_status);
+        let stderr_handle = spawn_test_reader(stderr_reader, &stderr_status);
+
+        wait_until_reader_entered(&stdout_gate);
+        wait_until_reader_entered(&stderr_gate);
+
+        let stdout_cancelled = AtomicBool::new(false);
+        let stderr_cancelled = AtomicBool::new(false);
+        let cancel_stdout = || {
+            stdout_cancelled.store(true, Ordering::Release);
+            release_blocking_reader(&stdout_gate);
+            Ok(())
+        };
+        let cancel_stderr = || {
+            stderr_cancelled.store(true, Ordering::Release);
+            release_blocking_reader(&stderr_gate);
+            Ok(())
+        };
+
+        let result = finalize_bounded_outcome(
+            BoundedWaitOutcome::Timeout,
+            Err(io::Error::other("injected TerminateJobObject failure")),
+            BoundedLimits {
+                timeout: Duration::from_secs(1),
+                stdout_cap: 1024,
+                stderr_cap: 1024,
+                teardown_grace: Duration::from_secs(2),
+            },
+            ReaderSlot {
+                stream: "stdout",
+                handle: stdout_handle,
+                status: &stdout_status,
+                cancel_io: &cancel_stdout,
+            },
+            ReaderSlot {
+                stream: "stderr",
+                handle: stderr_handle,
+                status: &stderr_status,
+                cancel_io: &cancel_stderr,
+            },
+        );
+        let err = result.unwrap_err();
+        let BoundedCommandError::Cleanup(teardown) = err else {
+            panic!("expected BoundedCommandError::Cleanup, got {err:?}");
+        };
+        let message = teardown.to_string();
+        assert!(
+            message.contains("injected TerminateJobObject failure"),
+            "unexpected cleanup error: {message}"
+        );
+        let cause = std::error::Error::source(&teardown).expect("original cause must be preserved");
+        assert!(matches!(
+            cause.downcast_ref::<BoundedCommandError>(),
+            Some(BoundedCommandError::Timeout(duration)) if *duration == Duration::from_secs(1)
+        ));
+        assert!(stdout_status.done.load(Ordering::Acquire));
+        assert!(stderr_status.done.load(Ordering::Acquire));
+        assert!(stdout_cancelled.load(Ordering::Acquire));
+        assert!(stderr_cancelled.load(Ordering::Acquire));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn bounded_teardown_bounds_non_closing_reader_and_surfaces_cleanup_error() {
+        let stdout_gate = new_blocking_reader_gate();
+        let stdout_status = StreamStatus::new();
+        let stderr_status = StreamStatus::new();
+
+        let stdout_reader = BlockingTestReader {
+            gate: Arc::clone(&stdout_gate),
+        };
+        let stdout_handle = spawn_test_reader(stdout_reader, &stdout_status);
+        let stderr_handle = spawn_test_reader(io::Cursor::new(Vec::new()), &stderr_status);
+
+        wait_until_reader_entered(&stdout_gate);
+
+        let cancel_stdout = || Err(io::Error::other("injected CancelIoEx failure"));
+        let cancel_stderr = || Ok(());
+
+        let started = Instant::now();
+        let result = finalize_bounded_outcome(
+            BoundedWaitOutcome::Timeout,
+            Ok(()),
+            BoundedLimits {
+                timeout: Duration::from_secs(1),
+                stdout_cap: 1024,
+                stderr_cap: 1024,
+                teardown_grace: Duration::from_millis(80),
+            },
+            ReaderSlot {
+                stream: "stdout",
+                handle: stdout_handle,
+                status: &stdout_status,
+                cancel_io: &cancel_stdout,
+            },
+            ReaderSlot {
+                stream: "stderr",
+                handle: stderr_handle,
+                status: &stderr_status,
+                cancel_io: &cancel_stderr,
+            },
+        );
+        let elapsed = started.elapsed();
+
+        release_blocking_reader(&stdout_gate);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while !stdout_status.done.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < cleanup_deadline,
+                "mock reader thread did not exit after test gate release"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let err = result.unwrap_err();
+        let BoundedCommandError::Cleanup(teardown) = err else {
+            panic!("expected BoundedCommandError::Cleanup, got {err:?}");
+        };
+        assert_eq!(teardown.cleanup.kind(), io::ErrorKind::TimedOut);
+        let message = teardown.to_string();
+        assert!(
+            message.contains("did not exit within 80 ms after teardown"),
+            "unexpected cleanup message: {message}"
+        );
+        assert!(
+            message.contains("injected CancelIoEx failure"),
+            "cleanup error must preserve cancellation error: {message}"
+        );
+        let cause = std::error::Error::source(&teardown).expect("original cause must be preserved");
+        assert!(matches!(
+            cause.downcast_ref::<BoundedCommandError>(),
+            Some(BoundedCommandError::Timeout(duration)) if *duration == Duration::from_secs(1)
+        ));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "non-closing reader teardown exceeded bounded grace ({elapsed:?})"
+        );
+        assert!(stderr_status.done.load(Ordering::Acquire));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn success_exit_status() -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(0)
+    }
+
+    #[cfg(windows)]
+    fn success_exit_status() -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(0)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn cleanup_failure_during_header_check_refuses_launch_in_auto_and_shard_without_fallback() {
+        use crate::layout::test_support::TempDir;
+
+        let temp = TempDir::new("shard-cleanup-header-refuse");
+        let model = temp.path().join("model.gguf");
+        fs::write(&model, b"regular-model").unwrap();
+        let pins = pins_with_shard();
+        let binary = PathBuf::from("/nonexistent/arc-node");
+        let mut log = Log::stderr_only();
+        let healthy = HostMemory {
+            visible_bytes: 16 * GIB,
+            available_bytes: 8 * GIB,
+        };
+
+        for mode in [WorkerModePreference::Auto, WorkerModePreference::Shard] {
+            let mut probe_calls = 0usize;
+            let mut runner_calls = 0usize;
+            let err = resolve_worker_role_with_runner(
+                mode,
+                PreflightTarget {
+                    pins: &pins,
+                    node_binary: &binary,
+                    model: &model,
+                    timeout: Duration::from_secs(10),
+                },
+                &mut log,
+                || {
+                    probe_calls += 1;
+                    Ok(healthy)
+                },
+                |_, _, _, _, _| {
+                    runner_calls += 1;
+                    Err(BoundedCommandError::Cleanup(TeardownFailure::new(
+                        "bounded child process",
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "stdout reader did not exit within 2000 ms after teardown",
+                        ),
+                        Some(Box::new(BoundedCommandError::Timeout(Duration::from_secs(
+                            10,
+                        )))),
+                    )))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(probe_calls, 1, "{mode:?} must not run post-preflight probe");
+            assert_eq!(runner_calls, 1, "{mode:?}");
+            assert_eq!(exit::code_for(&err), exit::EX_SOFTWARE, "{mode:?}: {err:#}");
+            let teardown = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TeardownFailure>())
+                .expect("fatal cleanup refusal must carry TeardownFailure");
+            assert_eq!(
+                teardown.operation,
+                "community-shard-worker --check-header-only"
+            );
+            assert_eq!(teardown.cleanup.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                err.chain().any(|cause| matches!(
+                    cause.downcast_ref::<BoundedCommandError>(),
+                    Some(BoundedCommandError::Timeout(d)) if *d == Duration::from_secs(10)
+                )),
+                "original Timeout cause must remain in error chain: {err:#}"
+            );
+        }
+
+        let mut full_probe_calls = 0usize;
+        let mut full_runner_calls = 0usize;
+        let full_role = resolve_worker_role_with_runner(
+            WorkerModePreference::Full,
+            PreflightTarget {
+                pins: &pins,
+                node_binary: &binary,
+                model: &model,
+                timeout: Duration::from_secs(10),
+            },
+            &mut log,
+            || {
+                full_probe_calls += 1;
+                Err(MemoryProbeError::FatalCleanup(TeardownFailure::new(
+                    "sysctl hw.memsize",
+                    io::Error::other("must not run in full mode"),
+                    None,
+                )))
+            },
+            |_, _, _, _, _| {
+                full_runner_calls += 1;
+                Err(BoundedCommandError::Cleanup(TeardownFailure::new(
+                    "bounded child process",
+                    io::Error::other("must not run in full mode"),
+                    None,
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(full_probe_calls, 0);
+        assert_eq!(full_runner_calls, 0);
+        assert_eq!(
+            full_role,
+            WorkerLaunchRole::FullIntegerWorker {
+                model,
+                fallback_reason: None,
+            }
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn cleanup_failure_during_memory_probe_refuses_launch_in_auto_and_shard_without_fallback() {
+        use crate::layout::test_support::TempDir;
+
+        let temp = TempDir::new("shard-cleanup-probe-refuse");
+        let model = temp.path().join("model.gguf");
+        fs::write(&model, b"regular-model").unwrap();
+        let pins = pins_with_shard();
+        let pin = pins.shard_worker.as_ref().unwrap();
+        let valid_report =
+            serde_json::to_vec(&valid_header_admission_report_json(pin, 8 * GIB, 6)).unwrap();
+        let binary = PathBuf::from("/nonexistent/arc-node");
+        let mut log = Log::stderr_only();
+        let healthy = HostMemory {
+            visible_bytes: 16 * GIB,
+            available_bytes: 8 * GIB,
+        };
+
+        for mode in [WorkerModePreference::Auto, WorkerModePreference::Shard] {
+            let mut runner_calls = 0usize;
+            let err = resolve_worker_role_with_runner(
+                mode,
+                PreflightTarget {
+                    pins: &pins,
+                    node_binary: &binary,
+                    model: &model,
+                    timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                || {
+                    Err(map_probe_command_error(
+                        "sysctl hw.memsize",
+                        BoundedCommandError::Cleanup(TeardownFailure::new(
+                            "bounded child process",
+                            io::Error::new(io::ErrorKind::TimedOut, "reader did not exit"),
+                            Some(Box::new(BoundedCommandError::Timeout(Duration::from_secs(
+                                5,
+                            )))),
+                        )),
+                    ))
+                },
+                |_, _, _, _, _| {
+                    runner_calls += 1;
+                    panic!("preflight child must not run after fatal memory-probe cleanup error");
+                },
+            )
+            .unwrap_err();
+            assert_eq!(runner_calls, 0, "{mode:?}");
+            assert_eq!(exit::code_for(&err), exit::EX_SOFTWARE, "{mode:?}: {err:#}");
+            let teardown = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TeardownFailure>())
+                .expect("fatal probe cleanup must carry TeardownFailure");
+            assert_eq!(teardown.operation, "sysctl hw.memsize");
+            assert!(err.chain().any(|cause| matches!(
+                cause.downcast_ref::<BoundedCommandError>(),
+                Some(BoundedCommandError::Timeout(d)) if *d == Duration::from_secs(5)
+            )));
+
+            let mut probe_calls = 0usize;
+            let mut post_runner_calls = 0usize;
+            let post_err = resolve_worker_role_with_runner(
+                mode,
+                PreflightTarget {
+                    pins: &pins,
+                    node_binary: &binary,
+                    model: &model,
+                    timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                || {
+                    probe_calls += 1;
+                    if probe_calls == 1 {
+                        Ok(healthy)
+                    } else {
+                        Err(map_probe_command_error(
+                            "vm_stat",
+                            BoundedCommandError::Cleanup(TeardownFailure::new(
+                                "bounded child process",
+                                io::Error::other("child reap timed out"),
+                                Some(Box::new(BoundedCommandError::OutputLimitExceeded {
+                                    stream: "stdout",
+                                    limit: 65_536,
+                                })),
+                            )),
+                        ))
+                    }
+                },
+                |_, _, _, _, _| {
+                    post_runner_calls += 1;
+                    Ok(BoundedOutput {
+                        status: success_exit_status(),
+                        stdout: valid_report.clone(),
+                        stderr: Vec::new(),
+                    })
+                },
+            )
+            .unwrap_err();
+            assert_eq!(probe_calls, 2, "{mode:?}");
+            assert_eq!(post_runner_calls, 1, "{mode:?}");
+            assert_eq!(
+                exit::code_for(&post_err),
+                exit::EX_SOFTWARE,
+                "{mode:?}: {post_err:#}"
+            );
+            let post_teardown = post_err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TeardownFailure>())
+                .expect("post-preflight fatal probe cleanup must carry TeardownFailure");
+            assert_eq!(post_teardown.operation, "vm_stat");
+            assert!(post_err.chain().any(|cause| matches!(
+                cause.downcast_ref::<BoundedCommandError>(),
+                Some(BoundedCommandError::OutputLimitExceeded {
+                    stream: "stdout",
+                    limit: 65_536
+                })
+            )));
+        }
+
+        let probe_timeout_err = map_probe_command_error(
+            "sysctl hw.memsize",
+            BoundedCommandError::Timeout(Duration::from_secs(5)),
+        );
+        assert!(matches!(
+            probe_timeout_err,
+            MemoryProbeError::Unavailable(_)
+        ));
+
+        let auto_fallback = resolve_worker_role_with_runner(
+            WorkerModePreference::Auto,
+            PreflightTarget {
+                pins: &pins,
+                node_binary: &binary,
+                model: &model,
+                timeout: Duration::from_secs(5),
+            },
+            &mut log,
+            || {
+                Err(map_probe_command_error(
+                    "sysctl hw.memsize",
+                    BoundedCommandError::Timeout(Duration::from_secs(5)),
+                ))
+            },
+            |_, _, _, _, _| panic!("runner must not execute when memory probe fails"),
+        )
+        .unwrap();
+        assert!(matches!(
+            auto_fallback,
+            WorkerLaunchRole::FullIntegerWorker {
+                fallback_reason: Some(_),
+                ..
+            }
+        ));
+
+        let shard_refused = resolve_worker_role_with_runner(
+            WorkerModePreference::Shard,
+            PreflightTarget {
+                pins: &pins,
+                node_binary: &binary,
+                model: &model,
+                timeout: Duration::from_secs(5),
+            },
+            &mut log,
+            || {
+                Err(map_probe_command_error(
+                    "sysctl hw.memsize",
+                    BoundedCommandError::Timeout(Duration::from_secs(5)),
+                ))
+            },
+            |_, _, _, _, _| panic!("runner must not execute when memory probe fails"),
+        )
+        .unwrap_err();
+        assert_eq!(exit::code_for(&shard_refused), exit::EX_CONFIG);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn verified_cleanup_timeout_and_overflow_still_fall_back_in_auto_and_refuse_in_shard() {
+        use crate::layout::test_support::TempDir;
+
+        let temp = TempDir::new("shard-verified-cleanup-fallback");
+        let model = temp.path().join("model.gguf");
+        fs::write(&model, b"regular-model").unwrap();
+        let pins = pins_with_shard();
+        let binary = PathBuf::from("/nonexistent/arc-node");
+        let mut log = Log::stderr_only();
+        let healthy = || {
+            Ok(HostMemory {
+                visible_bytes: 16 * GIB,
+                available_bytes: 8 * GIB,
+            })
+        };
+
+        let error_factories: [fn() -> BoundedCommandError; 2] = [
+            || BoundedCommandError::Timeout(Duration::from_secs(10)),
+            || BoundedCommandError::OutputLimitExceeded {
+                stream: "stdout",
+                limit: HEADER_CHECK_STDOUT_CAP_BYTES,
+            },
+        ];
+        for make_error in error_factories {
+            let auto_role = resolve_worker_role_with_runner(
+                WorkerModePreference::Auto,
+                PreflightTarget {
+                    pins: &pins,
+                    node_binary: &binary,
+                    model: &model,
+                    timeout: Duration::from_secs(10),
+                },
+                &mut log,
+                healthy,
+                |_, _, _, _, _| Err(make_error()),
+            )
+            .unwrap();
+            assert!(matches!(
+                auto_role,
+                WorkerLaunchRole::FullIntegerWorker {
+                    fallback_reason: Some(_),
+                    ..
+                }
+            ));
+
+            let shard_err = resolve_worker_role_with_runner(
+                WorkerModePreference::Shard,
+                PreflightTarget {
+                    pins: &pins,
+                    node_binary: &binary,
+                    model: &model,
+                    timeout: Duration::from_secs(10),
+                },
+                &mut log,
+                healthy,
+                |_, _, _, _, _| Err(make_error()),
+            )
+            .unwrap_err();
+            assert_eq!(exit::code_for(&shard_err), exit::EX_CONFIG);
+        }
+    }
+
     #[cfg(windows)]
     mod windows_preflight_tests {
         use super::*;
@@ -2741,7 +3952,30 @@ Pages inactive: 2000.
             );
         }
 
-        fn write_helper_wrapper(path: &Path, mode: &str, pid_file: Option<&Path>) {
+        fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
+            let started = Instant::now();
+            loop {
+                if let Ok(raw) = fs::read_to_string(path)
+                    && let Ok(pid) = raw.trim().parse::<u32>()
+                    && pid > 0
+                {
+                    return pid;
+                }
+                assert!(
+                    started.elapsed() < timeout,
+                    "timed out waiting for helper pid file {}",
+                    path.display()
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn write_helper_wrapper(
+            path: &Path,
+            mode: &str,
+            pid_file: Option<&Path>,
+            ready_file: Option<&Path>,
+        ) {
             let exe = std::env::current_exe().unwrap();
             let mut script = format!("@echo off\nset \"ARC_BRIDGE_WIN_TEST_HELPER={mode}\"\n");
             if let Some(pid_file) = pid_file {
@@ -2750,11 +3984,30 @@ Pages inactive: 2000.
                     pid_file.display()
                 ));
             }
+            if let Some(ready_file) = ready_file {
+                script.push_str(&format!(
+                    "set \"ARC_BRIDGE_WIN_READY_FILE={}\"\n",
+                    ready_file.display()
+                ));
+            }
             script.push_str(&format!(
                 "\"{}\" --exact {HELPER_TEST_NAME} --nocapture\n",
                 exe.display()
             ));
             write_cmd(path, &script);
+        }
+
+        fn terminate_and_close_jobs(jobs: Vec<windows_job::WindowsJob>) -> io::Result<()> {
+            let mut first_error: Option<io::Error> = None;
+            for owned in jobs {
+                if let Err(error) = owned.terminate_and_close() {
+                    first_error.get_or_insert(error);
+                }
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
         }
 
         fn run_in_jobs_and_read_result(
@@ -2771,58 +4024,43 @@ Pages inactive: 2000.
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             let mut child = windows_job::spawn_suspended(&mut cmd).unwrap();
+            let reap_timeout = Duration::from_secs(2);
+            let mut assign_error = None;
             for job in &jobs {
                 if let Err(error) = job.assign_process(child.as_raw_handle()) {
-                    for owned in &jobs {
-                        owned.terminate();
-                    }
-                    let _ = child.kill();
-                    let _ = windows_job::wait_for_child_exit_bounded(
-                        &mut child,
-                        Duration::from_secs(2),
-                    );
-                    panic!("failed to assign helper child to job: {error}");
+                    assign_error = Some(error);
+                    break;
                 }
+            }
+            if let Some(error) = assign_error {
+                let cleanup = terminate_and_close_jobs(jobs);
+                let _ = child.kill();
+                let _ = launch::wait_for_child_exit_bounded(&mut child, reap_timeout);
+                panic!("failed to assign helper child: {error} (cleanup: {cleanup:?})");
             }
             if let Err(error) = windows_job::resume_suspended_process(child.id()) {
-                for owned in &jobs {
-                    owned.terminate();
-                }
+                let cleanup = terminate_and_close_jobs(jobs);
                 let _ = child.kill();
-                let _ =
-                    windows_job::wait_for_child_exit_bounded(&mut child, Duration::from_secs(2));
-                panic!("failed to resume helper child: {error}");
+                let _ = launch::wait_for_child_exit_bounded(&mut child, reap_timeout);
+                panic!("failed to resume helper child: {error} (cleanup: {cleanup:?})");
             }
             let wait_timeout = Duration::from_secs(10);
-            let status = match windows_job::wait_for_child_exit_bounded(&mut child, wait_timeout) {
+            let status = match launch::wait_for_child_exit_bounded(&mut child, wait_timeout) {
                 Ok(Some(status)) => status,
                 Ok(None) => {
-                    for owned in &jobs {
-                        owned.terminate();
-                    }
+                    let cleanup = terminate_and_close_jobs(jobs);
                     let _ = child.kill();
-                    let _ = windows_job::wait_for_child_exit_bounded(
-                        &mut child,
-                        Duration::from_secs(2),
-                    );
-                    panic!("job helper child timed out after 10s");
+                    let _ = launch::wait_for_child_exit_bounded(&mut child, reap_timeout);
+                    panic!("job helper child timed out after 10s (cleanup: {cleanup:?})");
                 }
                 Err(error) => {
-                    for owned in &jobs {
-                        owned.terminate();
-                    }
+                    let cleanup = terminate_and_close_jobs(jobs);
                     let _ = child.kill();
-                    let _ = windows_job::wait_for_child_exit_bounded(
-                        &mut child,
-                        Duration::from_secs(2),
-                    );
-                    panic!("failed waiting for job helper child: {error}");
+                    let _ = launch::wait_for_child_exit_bounded(&mut child, reap_timeout);
+                    panic!("failed waiting for helper child: {error} (cleanup: {cleanup:?})");
                 }
             };
-            for owned in &jobs {
-                owned.terminate();
-            }
-            drop(jobs);
+            terminate_and_close_jobs(jobs).unwrap();
             assert!(status.success(), "helper exited with {status}");
             fs::read_to_string(result_file).unwrap()
         }
@@ -2834,21 +4072,30 @@ Pages inactive: 2000.
             };
             match mode.as_str() {
                 "sleep_hold" => {
+                    if let Some(pid_file) = std::env::var_os("ARC_BRIDGE_WIN_PID_FILE") {
+                        write_pid_atomic(&PathBuf::from(pid_file), std::process::id());
+                    }
                     thread::sleep(Duration::from_secs(30));
                     std::process::exit(0);
                 }
                 "orphan_pipes" => {
                     let pid_file =
                         PathBuf::from(std::env::var_os("ARC_BRIDGE_WIN_PID_FILE").unwrap());
+                    let ready_file =
+                        PathBuf::from(std::env::var_os("ARC_BRIDGE_WIN_READY_FILE").unwrap());
                     let exe = std::env::current_exe().unwrap();
                     let grandchild = Command::new(exe)
                         .args(["--exact", HELPER_TEST_NAME, "--nocapture"])
                         .env("ARC_BRIDGE_WIN_TEST_HELPER", "sleep_hold")
+                        .env("ARC_BRIDGE_WIN_PID_FILE", &ready_file)
+                        .env_remove("ARC_BRIDGE_WIN_READY_FILE")
                         .stdin(Stdio::null())
                         .stdout(Stdio::inherit())
                         .stderr(Stdio::inherit())
                         .spawn()
                         .unwrap();
+                    let ready_pid = wait_for_pid_file(&ready_file, Duration::from_secs(4));
+                    assert_eq!(ready_pid, grandchild.id());
                     write_pid_atomic(&pid_file, grandchild.id());
                     let _ = io::stdout().write_all(b"parent-exiting\n");
                     let _ = io::stdout().flush();
@@ -2859,17 +4106,23 @@ Pages inactive: 2000.
                 "overflow_descendant" => {
                     let pid_file =
                         PathBuf::from(std::env::var_os("ARC_BRIDGE_WIN_PID_FILE").unwrap());
+                    let ready_file =
+                        PathBuf::from(std::env::var_os("ARC_BRIDGE_WIN_READY_FILE").unwrap());
                     let exe = std::env::current_exe().unwrap();
                     let grandchild = Command::new(exe)
                         .args(["--exact", HELPER_TEST_NAME, "--nocapture"])
                         .env("ARC_BRIDGE_WIN_TEST_HELPER", "sleep_hold")
+                        .env("ARC_BRIDGE_WIN_PID_FILE", &ready_file)
+                        .env_remove("ARC_BRIDGE_WIN_READY_FILE")
                         .stdin(Stdio::null())
                         .stdout(Stdio::inherit())
                         .stderr(Stdio::inherit())
                         .spawn()
                         .unwrap();
+                    let ready_pid = wait_for_pid_file(&ready_file, Duration::from_secs(5));
+                    assert_eq!(ready_pid, grandchild.id());
                     write_pid_atomic(&pid_file, grandchild.id());
-                    let _ = io::stdout().write_all(&[b'x'; 1025]);
+                    let _ = io::stdout().write_all(&[b'x'; 2048]);
                     let _ = io::stdout().flush();
                     std::process::exit(0);
                 }
@@ -2897,7 +4150,10 @@ Pages inactive: 2000.
                             }
                             Err(err) => err,
                         };
-                        if !probe_err.contains("Job Object") {
+                        if !matches!(
+                            probe_err,
+                            MemoryProbeError::Unavailable(ref msg) if msg.contains("Job Object")
+                        ) {
                             return Err(format!("unexpected probe error: {probe_err}"));
                         }
                         let auto_role = resolve_worker_role_with(
@@ -3008,7 +4264,13 @@ Pages inactive: 2000.
                 assert!(host.available_bytes <= host.visible_bytes);
             } else {
                 let err = measure_host_memory().unwrap_err();
-                assert!(err.contains("Job Object"), "{err}");
+                assert!(
+                    matches!(
+                        err,
+                        MemoryProbeError::Unavailable(ref msg) if msg.contains("Job Object")
+                    ),
+                    "{err}"
+                );
             }
 
             let temp = TempDir::new("win-job-fail-closed");
@@ -3287,7 +4549,11 @@ Pages inactive: 2000.
                 &probe_sentinel_script,
                 &format!("@echo off\necho bad > \"{}\"\n", sentinel.display()),
             );
-            let fail_probe = || Err("QueryInformationJobObject failed".to_string());
+            let fail_probe = || {
+                Err(MemoryProbeError::Unavailable(
+                    "QueryInformationJobObject failed".to_string(),
+                ))
+            };
             let auto_probe_fallback = resolve_worker_role_with(
                 WorkerModePreference::Auto,
                 &pins,
@@ -3330,7 +4596,9 @@ Pages inactive: 2000.
                 Duration::from_secs(5),
                 || {
                     full_probe_calls += 1;
-                    Err("probe must not run in full mode".to_string())
+                    Err(MemoryProbeError::Unavailable(
+                        "probe must not run in full mode".to_string(),
+                    ))
                 },
             )
             .unwrap();
@@ -3516,22 +4784,29 @@ Pages inactive: 2000.
             assert_eq!(dual_output.stdout.len(), 128 * 1024);
             assert_eq!(dual_output.stderr.len(), HEADER_CHECK_STDERR_CAP_BYTES);
 
+            let sleeper_pid_file = temp.path().join("sleeper.pid");
             let sleeper = temp.path().join("sleep-child.cmd");
-            write_helper_wrapper(&sleeper, "sleep_hold", None);
+            write_helper_wrapper(&sleeper, "sleep_hold", Some(&sleeper_pid_file), None);
             let started = Instant::now();
             let timeout_err = run_bounded_command(
                 &sleeper,
                 &[],
-                Duration::from_millis(400),
+                Duration::from_secs(3),
                 HEADER_CHECK_STDOUT_CAP_BYTES,
                 HEADER_CHECK_STDERR_CAP_BYTES,
             )
             .unwrap_err();
             assert!(matches!(timeout_err, BoundedCommandError::Timeout(_)));
             assert!(
-                started.elapsed() < Duration::from_secs(6),
+                started.elapsed() < Duration::from_secs(10),
                 "timeout must terminate and reap job object promptly"
             );
+            let sleeper_pid: u32 = fs::read_to_string(&sleeper_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_pid_exited(sleeper_pid);
         }
 
         #[test]
@@ -3539,39 +4814,53 @@ Pages inactive: 2000.
             let temp = TempDir::new("win-bounded-descendant");
 
             let orphan_pid_file = temp.path().join("orphan.pid");
+            let orphan_ready_file = temp.path().join("orphan-ready.pid");
             let orphan_script = temp.path().join("orphan-pipes.cmd");
-            write_helper_wrapper(&orphan_script, "orphan_pipes", Some(&orphan_pid_file));
+            write_helper_wrapper(
+                &orphan_script,
+                "orphan_pipes",
+                Some(&orphan_pid_file),
+                Some(&orphan_ready_file),
+            );
             let started = Instant::now();
             let timeout_err = run_bounded_command(
                 &orphan_script,
                 &[],
-                Duration::from_millis(1_500),
+                Duration::from_secs(5),
                 HEADER_CHECK_STDOUT_CAP_BYTES,
                 HEADER_CHECK_STDERR_CAP_BYTES,
             )
             .unwrap_err();
             assert!(matches!(timeout_err, BoundedCommandError::Timeout(_)));
             assert!(
-                started.elapsed() < Duration::from_secs(8),
+                started.elapsed() < Duration::from_secs(12),
                 "deadline must cover both child exit and reader joins"
             );
+            let orphan_ready_pid: u32 = fs::read_to_string(&orphan_ready_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
             let orphan_pid: u32 = fs::read_to_string(&orphan_pid_file)
                 .unwrap()
                 .trim()
                 .parse()
                 .unwrap();
+            assert_eq!(orphan_pid, orphan_ready_pid);
             assert_pid_exited(orphan_pid);
 
             let overflow_pid_file = temp.path().join("overflow.pid");
+            let overflow_ready_file = temp.path().join("overflow-ready.pid");
             let overflow_script = temp.path().join("overflow-descendant.cmd");
             write_helper_wrapper(
                 &overflow_script,
                 "overflow_descendant",
                 Some(&overflow_pid_file),
+                Some(&overflow_ready_file),
             );
             let started = Instant::now();
             let overflow_err =
-                run_bounded_command(&overflow_script, &[], Duration::from_secs(10), 1024, 256)
+                run_bounded_command(&overflow_script, &[], Duration::from_secs(15), 1024, 256)
                     .unwrap_err();
             assert!(matches!(
                 overflow_err,
@@ -3581,15 +4870,213 @@ Pages inactive: 2000.
                 }
             ));
             assert!(
-                started.elapsed() < Duration::from_secs(6),
+                started.elapsed() < Duration::from_secs(10),
                 "overflow must terminate descendants promptly instead of waiting for timeout"
             );
+            let overflow_ready_pid: u32 = fs::read_to_string(&overflow_ready_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
             let overflow_pid: u32 = fs::read_to_string(&overflow_pid_file)
                 .unwrap()
                 .trim()
                 .parse()
                 .unwrap();
+            assert_eq!(overflow_pid, overflow_ready_pid);
             assert_pid_exited(overflow_pid);
+        }
+
+        #[test]
+        fn windows_pipe_canceller_distinguishes_no_pending_io_and_cleared_handle() {
+            let (read_end, write_end) = io::pipe().unwrap();
+            let canceller = WindowsPipeCanceller::new(read_end.as_raw_handle());
+
+            assert_eq!(
+                canceller.cancel_io_status().unwrap(),
+                PipeCancelStatus::NoPendingIo
+            );
+            canceller.cancel_io().unwrap();
+
+            canceller.clear();
+            drop(read_end);
+            drop(write_end);
+
+            assert_eq!(
+                canceller.cancel_io_status().unwrap(),
+                PipeCancelStatus::HandleClosed
+            );
+            canceller.cancel_io().unwrap();
+        }
+
+        #[test]
+        fn windows_pipe_canceller_unblocks_open_pipe_reader_via_cancel_io_ex() {
+            use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
+
+            let (read_end, write_end) = io::pipe().unwrap();
+            let status = StreamStatus::new();
+            let (handle, canceller) =
+                spawn_pipe_reader("stdout", read_end, 1024, Arc::clone(&status)).unwrap();
+
+            let cancel_started = Instant::now();
+            let cancel_deadline = Duration::from_secs(5);
+            let mut cancelled_pending_io = false;
+            while cancel_started.elapsed() < cancel_deadline {
+                assert!(
+                    !status.done.load(Ordering::Acquire),
+                    "open pipe reader exited before CancelIoEx cancelled pending I/O"
+                );
+                match canceller.cancel_io_status().unwrap() {
+                    PipeCancelStatus::CancelledPendingIo => {
+                        cancelled_pending_io = true;
+                        break;
+                    }
+                    PipeCancelStatus::NoPendingIo => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    PipeCancelStatus::HandleClosed => {
+                        panic!("pipe handle closed before CancelIoEx cancelled pending I/O");
+                    }
+                }
+            }
+            assert!(
+                cancelled_pending_io,
+                "CancelIoEx did not observe a pending ReadFile within {cancel_deadline:?}"
+            );
+
+            let exit_started = Instant::now();
+            let exit_deadline = Duration::from_secs(2);
+            while !status.done.load(Ordering::Acquire) {
+                assert!(
+                    exit_started.elapsed() < exit_deadline,
+                    "open pipe reader did not exit after CancelIoEx succeeded"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            let read_err = handle
+                .join()
+                .expect("cancelled reader thread should not panic")
+                .expect_err("cancelled open pipe read must return native OS error");
+            assert!(status.done.load(Ordering::Acquire));
+            assert!(status.read_error.load(Ordering::Acquire));
+            assert_eq!(
+                read_err.raw_os_error(),
+                Some(ERROR_OPERATION_ABORTED as i32),
+                "unexpected OS error after CancelIoEx: {read_err}"
+            );
+            assert_eq!(
+                canceller.cancel_io_status().unwrap(),
+                PipeCancelStatus::HandleClosed
+            );
+            drop(write_end);
+        }
+
+        #[test]
+        fn windows_failed_job_spawn_cleanup_refuses_launch_in_auto_and_shard_without_fallback() {
+            use std::os::windows::process::ExitStatusExt;
+
+            let temp = TempDir::new("win-spawn-cleanup-refuse");
+            let model = temp.path().join("model.gguf");
+            fs::write(&model, b"regular-model").unwrap();
+            let pins = pins_with_shard();
+            let binary = PathBuf::from(r"C:\nonexistent\arc-node.exe");
+            let mut log = Log::stderr_only();
+            let healthy = || {
+                Ok(HostMemory {
+                    visible_bytes: 16 * GIB,
+                    available_bytes: 8 * GIB,
+                })
+            };
+
+            for mode in [WorkerModePreference::Auto, WorkerModePreference::Shard] {
+                let err = resolve_worker_role_with_runner(
+                    mode,
+                    PreflightTarget {
+                        pins: &pins,
+                        node_binary: &binary,
+                        model: &model,
+                        timeout: Duration::from_secs(5),
+                    },
+                    &mut log,
+                    healthy,
+                    |_, _, _, _, _| {
+                        let job_err = windows_job::classify_failed_spawn_cleanup(
+                            io::Error::new(io::ErrorKind::PermissionDenied, "assign denied"),
+                            Err(io::Error::other("TerminateJobObject denied")),
+                            Ok(None),
+                        );
+                        Err(map_windows_job_spawn_error(job_err))
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(exit::code_for(&err), exit::EX_SOFTWARE, "{mode:?}: {err:#}");
+                let teardown = err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<TeardownFailure>())
+                    .expect("failed spawn cleanup must carry TeardownFailure");
+                assert_eq!(
+                    teardown.operation,
+                    "community-shard-worker --check-header-only"
+                );
+                let cleanup_msg = teardown.cleanup.to_string();
+                assert!(cleanup_msg.contains("TerminateJobObject denied"));
+                assert!(err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
+                }));
+            }
+
+            let auto_clean_spawn_fallback = resolve_worker_role_with_runner(
+                WorkerModePreference::Auto,
+                PreflightTarget {
+                    pins: &pins,
+                    node_binary: &binary,
+                    model: &model,
+                    timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                healthy,
+                |_, _, _, _, _| {
+                    let job_err = windows_job::classify_failed_spawn_cleanup(
+                        io::Error::new(io::ErrorKind::PermissionDenied, "assign denied"),
+                        Ok(()),
+                        Ok(Some(ExitStatus::from_raw(1))),
+                    );
+                    Err(map_windows_job_spawn_error(job_err))
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                auto_clean_spawn_fallback,
+                WorkerLaunchRole::FullIntegerWorker {
+                    fallback_reason: Some(_),
+                    ..
+                }
+            ));
+
+            let shard_clean_spawn_refused = resolve_worker_role_with_runner(
+                WorkerModePreference::Shard,
+                PreflightTarget {
+                    pins: &pins,
+                    node_binary: &binary,
+                    model: &model,
+                    timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                healthy,
+                |_, _, _, _, _| {
+                    let job_err = windows_job::classify_failed_spawn_cleanup(
+                        io::Error::new(io::ErrorKind::PermissionDenied, "assign denied"),
+                        Ok(()),
+                        Ok(Some(ExitStatus::from_raw(1))),
+                    );
+                    Err(map_windows_job_spawn_error(job_err))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(exit::code_for(&shard_clean_spawn_refused), exit::EX_CONFIG);
         }
     }
 
