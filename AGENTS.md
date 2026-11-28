@@ -612,7 +612,13 @@ Installer regressions run in the remote release-contract gate for this release.
 
 The macOS bundle sealer reads the release version from the repository Tauri
 configuration and rejects mismatched app identity or version before modifying
-packages. Archive and DMG verification use the same captured version.
+packages. Archive and DMG verification use the same captured version. Its
+subprocess helper wraps non-zero exits and timeouts in compatible subclasses
+(`CommandFailedError`, `CommandTimedOutError`) that preserve the original cause
+and append bounded decoded `stdout` and `stderr` diagnostics without exposing
+environment variables, and mounted DMG and temporary-directory cleanup preserve
+the original operation error while surfacing cleanup failures if `hdiutil detach`
+or directory removal also fails.
 
 - The version is in `Cargo.toml:28`, `desktop/package.json:4`,
   `desktop/src-tauri/tauri.conf.json:4` and `desktop/src-tauri/Cargo.toml:3`
