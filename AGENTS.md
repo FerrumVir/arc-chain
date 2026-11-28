@@ -570,6 +570,14 @@ v0.7 Windows desktops remain observer-only until the v0.8 desktop update, and
 the checked-in `v0.8.27` pin lacks `--check-header-only`, so `auto` falls back
 to `--full-integer-worker` until `v0.8.28` is published and repinned. Explicit
 `full` bypasses preflight, and explicit `shard` fails closed.
+The legacy workflow also accepts a published bridge tag and its expected Linux
+x86_64 SHA-256 from the qualified handoff. This separate read-only canary
+checks the immutable non-Latest release against the exact checked-out tag,
+compiled pins and signed node manifest, then gives the downloaded launcher
+to the unmodified previous-bridge headless updater acceptance on an isolated
+Linux runner. It builds no replacement launcher and records published-asset
+evidence separately. Promote the bridge to Latest only after that canary
+passes; its runner does not count as an independent operator.
 Rollback and original-binary preservation classify exact version output and
 reject every bridge executable, including an older bridge version. An existing
 preserved original is never replaced by a later updater's previous binary.

@@ -13,10 +13,18 @@ on:
         description: Also run the macOS desktop leg (uses a scarce macOS runner)
         type: boolean
         default: false
+      published_bridge_tag:
+        description: Exact non-Latest v0.7.x published bridge tag for isolated published-asset canary
+        type: string
+        default: ''
+      expected_linux_sha256:
+        description: Exact 64-hex SHA-256 of published arc-node-linux-x86_64 from verified handoff SHA256SUMS
+        type: string
+        default: ''
 
 concurrency:
-  group: legacy-bridge-${{ github.ref }}
-  cancel-in-progress: true
+  group: legacy-bridge-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && (inputs.published_bridge_tag != '' || inputs.expected_linux_sha256 != '') && 'published-canary' || 'ci' }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.published_bridge_tag != '' || inputs.expected_linux_sha256 != '')) }}
 
 permissions:
   contents: read
@@ -28,6 +36,9 @@ env:
 jobs:
   unit:
     name: bridge unit tests (${{ matrix.os }})
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (inputs.published_bridge_tag == '' && inputs.expected_linux_sha256 == '')
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +66,9 @@ jobs:
 
   scripts:
     name: harness syntax and source fidelity
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (inputs.published_bridge_tag == '' && inputs.expected_linux_sha256 == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -64,11 +78,13 @@ jobs:
       - name: ShellCheck and Python syntax
         run: |
           shellcheck -S warning tests/legacy-bridge/headless-v07-acceptance.sh tests/legacy-bridge/fake-github/curl
-          python3 -m py_compile tests/legacy-bridge/desktop_v07_harness.py tests/legacy-bridge/snapshot_tree.py tests/legacy-bridge/check_v07_fixtures.py tests/legacy-bridge/fetch_release_metadata.py tests/legacy-bridge/worker_startup_readiness.py tests/legacy-bridge/test_desktop_harness.py
+          python3 -m py_compile tests/legacy-bridge/desktop_v07_harness.py tests/legacy-bridge/snapshot_tree.py tests/legacy-bridge/check_v07_fixtures.py tests/legacy-bridge/fetch_release_metadata.py tests/legacy-bridge/fetch_published_bridge_canary.py tests/legacy-bridge/worker_startup_readiness.py tests/legacy-bridge/test_desktop_harness.py tests/legacy-bridge/test_published_bridge_canary.py
       - name: Offline privacy boolean parsing under errexit (no node)
         run: python3 tests/legacy-bridge/test_privacy_flag.py -v
       - name: Release metadata authentication boundaries
         run: python3 tests/legacy-bridge/test_pin_release_metadata.py -v
+      - name: Published bridge canary verifier boundaries
+        run: python3 tests/legacy-bridge/test_published_bridge_canary.py -v
       - name: Desktop harness port probe, fixture and headless metadata checks
         run: python3 tests/legacy-bridge/test_desktop_harness.py -v
       - name: The harness reproduces the released v0.7.11 desktop source
@@ -84,6 +100,9 @@ jobs:
 
   build-linux:
     name: build static Linux launcher
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (inputs.published_bridge_tag == '' && inputs.expected_linux_sha256 == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -122,6 +141,9 @@ jobs:
 
   headless-linux:
     name: headless ${{ matrix.scenario }} consumes the bridge (systemd, real updater)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (inputs.published_bridge_tag == '' && inputs.expected_linux_sha256 == '')
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -156,6 +178,9 @@ jobs:
 
   desktop-linux:
     name: v0.7.11 desktop ${{ matrix.scenario }} consumes the bridge (Linux)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (inputs.published_bridge_tag == '' && inputs.expected_linux_sha256 == '')
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -248,6 +273,9 @@ jobs:
 
   desktop-windows:
     name: v0.7.11 desktop consumes the bridge (Windows)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      (inputs.published_bridge_tag == '' && inputs.expected_linux_sha256 == '')
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -331,7 +359,7 @@ jobs:
   desktop-macos:
     name: v0.7.11 desktop consumes the bridge (macOS, opt-in)
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.macos) ||
+      (github.event_name == 'workflow_dispatch' && inputs.macos && inputs.published_bridge_tag == '' && inputs.expected_linux_sha256 == '') ||
       (github.event_name == 'push' && contains(github.event.head_commit.message, '[macos-acceptance]'))
     runs-on: macos-15
     timeout-minutes: 50
@@ -392,5 +420,61 @@ jobs:
         with:
           name: evidence-desktop-macos
           path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+  published-canary-linux:
+    name: published non-Latest bridge canary (Linux, real updater)
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.published_bridge_tag != '' || inputs.expected_linux_sha256 != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Isolate the runner from every live-network address
+        run: |
+          set -euo pipefail
+          read -r -a live_ips <<< "$LIVE_NETWORK_IPS"
+          for ip in "${live_ips[@]}"; do
+            sudo iptables -I OUTPUT -d "$ip" -j REJECT
+          done
+          if curl -s --noproxy '*' --max-redirs 0 -m 5 -o /dev/null "https://149.28.32.76/health"; then
+            echo "the live network is still reachable" >&2
+            exit 1
+          fi
+      - name: Authenticate and download the published non-Latest Linux launcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_BRIDGE_TAG: ${{ inputs.published_bridge_tag }}
+          EXPECTED_LINUX_SHA256: ${{ inputs.expected_linux_sha256 }}
+          INPUT_MACOS: ${{ inputs.macos }}
+        run: |
+          set -euo pipefail
+          python3 tests/legacy-bridge/fetch_published_bridge_canary.py \
+            --repo . \
+            --pins crates/arc-legacy-bridge/pins/active.json \
+            --tag "$PUBLISHED_BRIDGE_TAG" \
+            --expected-linux-sha256 "$EXPECTED_LINUX_SHA256" \
+            --macos-input "$INPUT_MACOS" \
+            --out-binary published/arc-node-linux-x86_64 \
+            --receipt evidence/published-canary/published-asset.json \
+            --error-out evidence/published-canary/fetch-error.json
+      - name: Run the unmodified real v0.7 updater acceptance on published bytes
+        env:
+          ARC_BRIDGE_ACCEPTANCE_SCENARIO: previous-bridge
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          chmod 0755 published/arc-node-linux-x86_64
+          bash tests/legacy-bridge/headless-v07-acceptance.sh published/arc-node-linux-x86_64 evidence/published-canary/headless
+      - name: Keep the published canary evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: evidence-published-canary-linux
+          path: evidence/published-canary/
           if-no-files-found: warn
           retention-days: 30

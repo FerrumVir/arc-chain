@@ -33,10 +33,12 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlparse
 import urllib.request
 from pathlib import Path
 
 REPOSITORY = "FerrumVir/arc-chain"
+DOWNLOAD_BASE = f"https://github.com/{REPOSITORY}/releases/download"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PINS = REPO_ROOT / "crates" / "arc-legacy-bridge" / "pins" / "active.json"
 SIGNER = "arc-release"
@@ -58,12 +60,102 @@ PLATFORM_ASSETS = [
 HOSTNAME_REGISTRATION = 'format!("{} ({})", public_node_name_c, hostname_c)'
 MODEL_SIZE = 4_081_004_224
 SHARD_REQUIRED_ADMITTED_LAYERS_FLOOR = 6
+TOKEN_ENV_NAMES = ("GH_TOKEN", "GITHUB_TOKEN")
+MAX_METADATA_BYTES = 4 * 1024 * 1024
+MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_SIGNATURE_BYTES = 64 * 1024
+MAX_ASSET_REDIRECTS = 5
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
+GIT_TIMEOUT_SECONDS = 60
+VERIFY_TIMEOUT_SECONDS = 30
 
 
-def fetch(url: str) -> bytes:
+def env_without_tokens() -> dict[str, str]:
+    env = dict(os.environ)
+    for name in TOKEN_ENV_NAMES:
+        env.pop(name, None)
+    return env
+
+
+def scrub_tokens() -> None:
+    for name in TOKEN_ENV_NAMES:
+        os.environ.pop(name, None)
+
+
+def is_allowed_download_url(url: str) -> bool:
+    parsed = urlparse(url)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+    ):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host == "github.com":
+        return parsed.path.startswith(f"/{REPOSITORY}/releases/download/")
+    suffix = ".githubusercontent.com"
+    if not host.endswith(suffix):
+        return False
+    prefix = host[: -len(suffix)]
+    return bool(prefix) and all(
+        label
+        and len(label) <= 63
+        and label.isascii()
+        and not label.startswith("-")
+        and not label.endswith("-")
+        and all(ch.isalnum() or ch == "-" for ch in label)
+        for label in prefix.split(".")
+    )
+
+
+class SafeAssetRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, max_redirects: int = MAX_ASSET_REDIRECTS) -> None:
+        super().__init__()
+        self.max_redirects = max_redirects
+        self.redirect_count = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.redirect_count += 1
+        if self.redirect_count > self.max_redirects:
+            return None
+        if not is_allowed_download_url(newurl):
+            return None
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        for header_name in list(redirected.headers):
+            if header_name.lower() in ("authorization", "cookie"):
+                del redirected.headers[header_name]
+        for header_name in list(redirected.unredirected_hdrs):
+            if header_name.lower() in ("authorization", "cookie"):
+                del redirected.unredirected_hdrs[header_name]
+        return redirected
+
+
+def fetch(url: str, max_bytes: int = MAX_MANIFEST_BYTES) -> bytes:
+    if not url.startswith(DOWNLOAD_BASE + "/"):
+        raise ValueError(f"Release asset download must target {DOWNLOAD_BASE}, got {url!r}")
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
     request = urllib.request.Request(url, headers={"User-Agent": "arc-legacy-bridge-pin-release"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return response.read()
+    opener = urllib.request.build_opener(SafeAssetRedirectHandler())
+    chunks: list[bytes] = []
+    total = 0
+    with opener.open(request, timeout=60) as response:
+        while True:
+            chunk = response.read(min(DOWNLOAD_CHUNK_BYTES, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Release asset exceeds {max_bytes} bytes: {url}")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class RejectMetadataRedirects(urllib.request.HTTPRedirectHandler):
@@ -82,8 +174,8 @@ def release_metadata(tag: str) -> dict:
     )
     opener = urllib.request.build_opener(RejectMetadataRedirects())
     with opener.open(request, timeout=60) as response:
-        payload = response.read(4 * 1024 * 1024 + 1)
-    if len(payload) > 4 * 1024 * 1024:
+        payload = response.read(MAX_METADATA_BYTES + 1)
+    if len(payload) > MAX_METADATA_BYTES:
         raise ValueError("Release metadata exceeds 4 MiB; inspect the release assets before pinning")
     return json.loads(payload)
 
@@ -91,8 +183,11 @@ def release_metadata(tag: str) -> dict:
 def git_show(tag: str, path: str) -> str:
     return subprocess.run(
         ["git", "-C", str(REPO_ROOT), "show", f"{tag}:{path}"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        timeout=GIT_TIMEOUT_SECONDS,
+        env=env_without_tokens(),
         check=True,
     ).stdout
 
@@ -120,6 +215,8 @@ def verify_manifest(manifest: bytes, signature: bytes, key: str) -> None:
             ],
             input=manifest,
             capture_output=True,
+            timeout=VERIFY_TIMEOUT_SECONDS,
+            env=env_without_tokens(),
         )
         if result.returncode != 0:
             raise SystemExit(f"SHA256SUMS.sig does not verify: {result.stderr.decode(errors='replace')}")
@@ -270,6 +367,7 @@ def model_pin(tag: str, previous: dict | None) -> dict:
 
 def build_pins(tag: str, bridge_version: str, previous: dict | None) -> dict:
     release = release_metadata(tag)
+    scrub_tokens()
     problems = []
     if release.get("draft") or release.get("prerelease"):
         problems.append("draft or prerelease")
@@ -281,12 +379,18 @@ def build_pins(tag: str, bridge_version: str, previous: dict | None) -> dict:
         raise SystemExit(f"{tag} cannot be pinned: {', '.join(problems)}")
     assets = {asset["name"]: asset for asset in release["assets"]}
     base = f"https://github.com/{REPOSITORY}/releases/download/{tag}"
-    manifest = fetch(f"{base}/SHA256SUMS")
-    signature = fetch(f"{base}/SHA256SUMS.sig")
+    manifest = fetch(f"{base}/SHA256SUMS", max_bytes=MAX_MANIFEST_BYTES)
+    signature = fetch(f"{base}/SHA256SUMS.sig", max_bytes=MAX_SIGNATURE_BYTES)
     verify_manifest(manifest, signature, release_key())
     lines = manifest.decode("utf-8").splitlines()
     commit = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "rev-list", "-n", "1", tag], capture_output=True, text=True, check=True
+        ["git", "-C", str(REPO_ROOT), "rev-list", "-n", "1", tag],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=GIT_TIMEOUT_SECONDS,
+        env=env_without_tokens(),
+        check=True,
     ).stdout.strip()
     expected_header = ["# ARC release manifest v1", f"# repository={REPOSITORY}", f"# tag={tag}", f"# commit={commit}"]
     if lines[:4] != expected_header:
@@ -337,8 +441,11 @@ def main() -> int:
     tag = args.tag or previous["node_release"]["tag"]
     subprocess.run(
         ["git", "-C", str(REPO_ROOT), "fetch", "--no-tags", "--depth=1", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
+        stdin=subprocess.DEVNULL,
         check=False,
         capture_output=True,
+        timeout=GIT_TIMEOUT_SECONDS,
+        env=env_without_tokens(),
     )
     pins = build_pins(tag, args.bridge_version or previous["bridge_version"], previous)
     rendered = json.dumps(pins, indent=2) + "\n"

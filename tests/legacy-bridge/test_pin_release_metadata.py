@@ -2,6 +2,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -24,9 +25,14 @@ class ReleaseMetadataTests(unittest.TestCase):
                 self.assertEqual(request.full_url, "https://api.github.com/repos/FerrumVir/arc-chain/releases/tags/v0.8.27")
                 self.assertEqual(request.get_header("Authorization"), "Bearer fixture-metadata-credential")
                 self.assertIsInstance(build.call_args.args[0], PIN_RELEASE.RejectMetadataRedirects)
-            with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(b"manifest")) as fetch:
-                self.assertEqual(PIN_RELEASE.fetch("https://github.com/FerrumVir/arc-chain/releases/download/v0.8.27/SHA256SUMS"), b"manifest")
-                self.assertIsNone(fetch.call_args.args[0].get_header("Authorization"))
+            with patch.object(urllib.request, "build_opener") as build:
+                build.return_value.open.return_value = io.BytesIO(b"manifest")
+                self.assertEqual(
+                    PIN_RELEASE.fetch("https://github.com/FerrumVir/arc-chain/releases/download/v0.8.27/SHA256SUMS"),
+                    b"manifest",
+                )
+                self.assertIsNone(build.return_value.open.call_args.args[0].get_header("Authorization"))
+                self.assertIsInstance(build.call_args.args[0], PIN_RELEASE.SafeAssetRedirectHandler)
 
     def test_anonymous_metadata_and_api_failure_remain_explicit(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -51,6 +57,87 @@ class ReleaseMetadataTests(unittest.TestCase):
             build.return_value.open.return_value = io.BytesIO(b" " * (4 * 1024 * 1024 + 1))
             with self.assertRaisesRegex(ValueError, "exceeds 4 MiB"):
                 PIN_RELEASE.release_metadata("v0.8.27")
+
+    def test_asset_fetch_enforces_origin_size_cap_and_safe_redirects(self):
+        valid_url = "https://github.com/FerrumVir/arc-chain/releases/download/v0.8.27/SHA256SUMS"
+        for bad_url in (
+            "http://github.com/FerrumVir/arc-chain/releases/download/v0.8.27/SHA256SUMS",
+            "https://github.com/OtherOrg/arc-chain/releases/download/v0.8.27/SHA256SUMS",
+            "https://example.invalid/SHA256SUMS",
+        ):
+            with self.subTest(url=bad_url):
+                with self.assertRaisesRegex(ValueError, "Release asset download must target"):
+                    PIN_RELEASE.fetch(bad_url)
+
+        with patch.object(urllib.request, "build_opener") as build:
+            build.return_value.open.return_value = io.BytesIO(b"x" * 65)
+            with self.assertRaisesRegex(ValueError, "exceeds 64 bytes"):
+                PIN_RELEASE.fetch(valid_url, max_bytes=64)
+
+        handler = PIN_RELEASE.SafeAssetRedirectHandler(max_redirects=2)
+        orig = urllib.request.Request(
+            valid_url,
+            headers={"Authorization": "Bearer leak", "Cookie": "sid=leak", "User-Agent": "ua"},
+        )
+        for ok_target in (
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123",
+            "https://github.com/FerrumVir/arc-chain/releases/download/v0.8.27/SHA256SUMS",
+        ):
+            redirected = handler.redirect_request(orig, None, 302, "Found", {}, ok_target)
+            self.assertIsNotNone(redirected)
+            self.assertIsNone(redirected.get_header("Authorization"))
+            self.assertIsNone(redirected.get_header("Cookie"))
+        self.assertIsNone(
+            handler.redirect_request(
+                orig,
+                None,
+                302,
+                "Found",
+                {},
+                "https://objects.githubusercontent.com/exceeds-hop-cap",
+            )
+        )
+        for bad_target in (
+            "http://objects.githubusercontent.com/asset",
+            "https://evil.example/asset",
+            "https://github.com/OtherOrg/arc-chain/releases/download/v0.8.27/SHA256SUMS",
+            "https://github.com/FerrumVir/arc-chain/archive/main.tar.gz",
+            "https://user:pass@objects.githubusercontent.com/asset",
+            "https://objects.githubusercontent.com:8443/asset",
+            "https://objects.githubusercontent.com:bad/asset",
+            "https://\uff41\uff42\uff43.githubusercontent.com/asset",
+            "/relative/path",
+        ):
+            with self.subTest(target=bad_target):
+                strict = PIN_RELEASE.SafeAssetRedirectHandler()
+                self.assertIsNone(strict.redirect_request(orig, None, 302, "Found", {}, bad_target))
+
+    def test_non_api_subprocesses_strip_tokens_and_set_timeouts(self):
+        seen_calls: list[dict[str, object]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen_calls.append({"cmd": list(cmd), **kwargs})
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"" if kwargs.get("text") is not True else "ok", stderr=b"")
+
+        with patch.dict(os.environ, {"GH_TOKEN": "secret-1", "GITHUB_TOKEN": "secret-2"}, clear=False):
+            with patch.object(PIN_RELEASE.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(PIN_RELEASE.git_show("v0.8.27", "install.sh"), "ok")
+                PIN_RELEASE.verify_manifest(b"manifest", b"sig", "ssh-ed25519 AAAAfixture")
+
+        self.assertEqual(len(seen_calls), 2)
+        git_call, verify_call = seen_calls
+        self.assertEqual(git_call["stdin"], subprocess.DEVNULL)
+        self.assertEqual(git_call["timeout"], PIN_RELEASE.GIT_TIMEOUT_SECONDS)
+        self.assertNotIn("GH_TOKEN", git_call["env"])
+        self.assertNotIn("GITHUB_TOKEN", git_call["env"])
+        self.assertEqual(verify_call["timeout"], PIN_RELEASE.VERIFY_TIMEOUT_SECONDS)
+        self.assertNotIn("GH_TOKEN", verify_call["env"])
+        self.assertNotIn("GITHUB_TOKEN", verify_call["env"])
+
+        with patch.dict(os.environ, {"GH_TOKEN": "secret-1", "GITHUB_TOKEN": "secret-2"}, clear=False):
+            PIN_RELEASE.scrub_tokens()
+            self.assertNotIn("GH_TOKEN", os.environ)
+            self.assertNotIn("GITHUB_TOKEN", os.environ)
 
 
 class ShardWorkerPinExtractionTests(unittest.TestCase):

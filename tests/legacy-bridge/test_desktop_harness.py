@@ -725,5 +725,99 @@ class FixtureAndHeadlessContractTests(unittest.TestCase):
             self.assertIn(field, auto_block)
 
 
+class PublishedCanaryWorkflowContractTests(unittest.TestCase):
+    def workflow_job(self, workflow: str, name: str) -> str:
+        match = re.search(
+            rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            workflow,
+        )
+        self.assertIsNotNone(match, f"missing workflow job {name}")
+        return match.group(0)
+
+    def test_legacy_bridge_workflow_published_canary_boundaries(self):
+        workflow = (REPO_ROOT / ".github/workflows/legacy-bridge.yml").read_text(encoding="utf-8")
+        for required in (
+            "published_bridge_tag:",
+            "expected_linux_sha256:",
+            "permissions:\n  contents: read",
+            "'published-canary' || 'ci'",
+            "cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.published_bridge_tag != '' || inputs.expected_linux_sha256 != '')) }}",
+            "tests/legacy-bridge/fetch_published_bridge_canary.py",
+            "tests/legacy-bridge/test_published_bridge_canary.py",
+            "python3 tests/legacy-bridge/test_published_bridge_canary.py -v",
+        ):
+            self.assertIn(required, workflow)
+
+        for forbidden in (
+            "contents: write",
+            "${{ secrets.",
+            "environment: release",
+            "gh release create",
+            "gh release edit",
+        ):
+            self.assertNotIn(forbidden, workflow)
+
+        for job_name in (
+            "unit",
+            "scripts",
+            "build-linux",
+            "headless-linux",
+            "desktop-linux",
+            "desktop-windows",
+            "desktop-macos",
+        ):
+            block = self.workflow_job(workflow, job_name)
+            self.assertIn(
+                "inputs.published_bridge_tag == '' && inputs.expected_linux_sha256 == ''",
+                block,
+                job_name,
+            )
+
+        canary = self.workflow_job(workflow, "published-canary-linux")
+        self.assertIn("github.event_name == 'workflow_dispatch'", canary)
+        self.assertIn("(inputs.published_bridge_tag != '' || inputs.expected_linux_sha256 != '')", canary)
+        self.assertIn("runs-on: ubuntu-24.04", canary)
+        self.assertNotIn("needs:", canary)
+        self.assertNotIn("matrix:", canary)
+        self.assertNotIn("cargo build", canary)
+        self.assertNotIn("cargo test", canary)
+        self.assertIn(
+            "- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+            "        with:\n"
+            "          persist-credentials: false",
+            canary,
+        )
+        self.assertIn(
+            "- name: Keep the published canary evidence\n"
+            "        if: always()\n"
+            "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
+            "        with:\n"
+            "          name: evidence-published-canary-linux\n"
+            "          path: evidence/published-canary/",
+            canary,
+        )
+        self.assertIn('sudo iptables -I OUTPUT -d "$ip" -j REJECT', canary)
+        self.assertIn("ARC_BRIDGE_ACCEPTANCE_SCENARIO: previous-bridge", canary)
+        self.assertIn("--expected-linux-sha256 \"$EXPECTED_LINUX_SHA256\"", canary)
+        self.assertIn("--out-binary published/arc-node-linux-x86_64", canary)
+        self.assertIn("--receipt evidence/published-canary/published-asset.json", canary)
+        self.assertIn("--error-out evidence/published-canary/fetch-error.json", canary)
+        self.assertIn(
+            "bash tests/legacy-bridge/headless-v07-acceptance.sh published/arc-node-linux-x86_64 evidence/published-canary/headless",
+            canary,
+        )
+
+        isolate_pos = canary.index('sudo iptables -I OUTPUT -d "$ip" -j REJECT')
+        fetch_pos = canary.index("python3 tests/legacy-bridge/fetch_published_bridge_canary.py")
+        accept_pos = canary.index("bash tests/legacy-bridge/headless-v07-acceptance.sh")
+        self.assertLess(isolate_pos, fetch_pos)
+        self.assertLess(fetch_pos, accept_pos)
+
+        run_blocks = re.findall(r"(?ms)^        run: \|\n(.*?)(?=^      - |\Z)", canary)
+        self.assertEqual(len(run_blocks), 3)
+        for run_block in run_blocks:
+            self.assertNotIn("${{ inputs.", run_block)
+
+
 if __name__ == "__main__":
     unittest.main()

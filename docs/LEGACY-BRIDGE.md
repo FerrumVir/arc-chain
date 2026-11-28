@@ -76,6 +76,18 @@ or treat its update attestation as authorization to migrate old chain state
 through `install.sh`. The bridge uses its existing separate preserved-data
 path; it does not supply missing cutover or validator-retirement evidence.
 
+The published-asset canary is a separate dispatch mode of
+`legacy-bridge.yml`: set `published_bridge_tag` to the non-Latest bridge tag
+and `expected_linux_sha256` to the qualified handoff digest, using that
+exact tag as the workflow ref. It verifies immutable release metadata, the
+checked-out tag and pins, every bridge checksum, the owner-signed node
+manifest and the launcher's exact bridge and embedded node versions. It
+then runs the existing `previous-bridge` headless acceptance against the
+downloaded Linux x86_64 launcher, with all six production IPs blocked and
+no source rebuild. The read-only job keeps its evidence separately and
+cannot promote Latest. This canary qualifies the published Linux launcher;
+source-build desktop acceptance remains required for the other platforms.
+
 The remaining sections document the published v0.7.14 rollout and its older
 pins. Their release commands are historical, not instructions to republish
 an immutable release or evidence that the new candidate has qualified.
