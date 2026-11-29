@@ -67,7 +67,7 @@ manifest.
 | `crates/arc-legacy-bridge` | One-time launcher that moves a v0.7 install onto a pinned v0.8 stake-0 node |
 | `crates/arc-olm` | Deterministic reasoning by typed DAG search |
 | `agents/`, `relayer/` | Example agents; the Ethereum bridge relayer |
-| `vendor/` | Vendored and patched dependencies (`stwo`, `wasmer-compiler`, `wasmer-derive`, `shared-buffer`, `third_party/glib-0.18.5`) |
+| `vendor/` | Vendored and patched dependencies (`stwo`, `wasmer-compiler`, `wasmer-derive`, `shared-buffer`, `third_party/glib-0.18.5`, `third_party/curve25519-dalek-4.1.3`) |
 | `desktop/` | Tauri desktop app (TypeScript UI; Rust side in `desktop/src-tauri`) |
 | `shared/` | Code both node and desktop use (`keep_awake.rs`) and front-end network config |
 | `dashboard/`, `explorer/`, `wallet/` | Static web front ends |
@@ -244,6 +244,15 @@ the unit tests (`scripts/ci_check.sh:219-242`), so it is heavy too.
   one-bit difference would split consensus
   (`crates/arc-crypto/src/lib.rs:1-4`). The allowed-lints list is deliberate
   (`Cargo.toml:182-205`).
+  Both workspace lockfiles resolve Curve25519 4.1.3 through the vendored upstream
+  RUSTSEC-2026-0620 backport. Its IFMA negation uses the upstream 32p bias;
+  APIs, wire formats and backend selection remain unchanged. The source contract
+  reconstructs the original archive's file tree and pins the two changed files. Registry-shadow
+  auditing retains the advisory and rejects source drift, suppression and new
+  findings. The public arithmetic regression pins the upstream answer across
+  platforms; the remote IFMA qualification also requires the vulnerable original
+  to fail and the original serial backend to pass. Earlier native qualification
+  does not qualify a binary built with changed cryptographic source.
 - **Test-only features.** `benchmark-tools` exposes predictable signing keys
   and must never reach a default or release build
   (`crates/arc-crypto/Cargo.toml:10-12`; `crates/arc-node/Cargo.toml:20`).
@@ -363,12 +372,19 @@ weights, or network state. It cannot authorize inference; the launched worker
 still verifies the complete artifact before registration or execution. The
 existing `--check-only` command retains full artifact verification. Both check
 modes omit the worker key requirement and are mutually exclusive.
-An ordinary cleanly stopped desktop node can prepare an unattended update only
-with launch-on-start disabled. The idle path takes a lifecycle fence, rechecks
-the data lock and never signals detached or legacy nodes. Contention remains
-retryable; pending recovery and manual-stop intent are preserved. Successful
-preparation cancels startup retries, while Busy leaves them intact. The existing
-fenced durability-repair path retains its separate recovery behavior.
+An ordinary cleanly stopped desktop node can prepare an unattended update with
+launch-on-start disabled or a positively identified active startup retry. The
+idle path takes a lifecycle fence, rechecks the data lock and never signals
+detached or legacy nodes. Contention remains retryable; pending recovery and
+manual-stop intent are preserved. Preparation suspends the current startup
+retry; a safe abort restores only that still-valid intent, and a committed
+update handoff cancels it. Manual lifecycle and settings actions invalidate
+stale retry generations. The existing fenced durability-repair path retains
+its separate recovery behavior. Managed crash recovery retries proven-clean
+pre-spawn port and transient process-creation failures under the existing bounded
+backoff, preserving its launch plan and lifecycle lease. Pending shutdown
+receipts still require authenticated observer recovery; ownership, identity,
+durability and cleanup failures remain fail-closed.
 All desktop update schedules use the `UpdateDeadline` wrapper for wall-clock
 deadlines and callback identity. Native ticks recover suspended startup,
 periodic, failed-check, install and shutdown-reconciliation waits exactly once.
@@ -505,6 +521,19 @@ when local resource limits prohibit compilation.
 
 ### Whole-model compatibility path
 
+- Whole-model community workers reserve a durable certificate nonce before
+  signing through `worker_attestation_nonce.rs`. A private, exclusively locked
+  per-identity record under `community-worker/` survives ordinary restarts;
+  each reservation persists the next counter before producing a signature.
+  New records begin at `2^63`, separating them from the ordinary legacy
+  low-counter sequence. This does not protect against restored older records,
+  deleted worker data, cloned identities, or arbitrary historic high nonces;
+  the unchanged chain certificate-replay guard remains authoritative.
+  Invalid records and reservation failures stop worker registration and claims.
+  Compute-only nodes drain before returning a fatal error, and a worker failure
+  discovered during clean shutdown withholds the desktop shutdown receipt after
+  the WAL barrier. Chain participants stop this worker path without stopping
+  consensus. Partial workers do not use these whole-job certificates.
 - Whole-model public jobs retain the two-permit compute limit described at
   `8949910b` (`rpc.rs:179`). The partial pipeline above has separate admission.
 - A whole-model worker job is not split. One stake-0 worker runs every layer
@@ -668,10 +697,36 @@ while that user's transaction snapshots stay in a separate private directory;
 the release staging directory remains private to the installer. Signed release
 verification, legacy migration fences and data preservation remain required.
 Installer regressions run in the remote release-contract gate for this release.
+During `--update-only`, captured service state distinguishes an automatic
+restart from an intentionally stopped installation. System and user services
+retain enablement, recover enabled failed units, and leave inactive units
+stopped; disabled failed units remain stopped. Recovering a failed system or
+user unit first clears its scoped start-limit state; failure to do so rolls back.
+Unloaded or disabled launchd
+jobs and stopped or disabled updater schedules retain their prior state.
+The unprivileged `system-user` updater waits through bounded automatic-restart
+transitions and verifies the replacement process identity without acquiring
+additional privileges. A failed root-owned unit requires explicit operator
+recovery, and an unprivileged request to disable its updater is refused before
+changing files. Rollback unloads newly activated launchd jobs and reports any
+service state it cannot restore. Health verification remains mandatory when a service is expected to
+run; staging files for a positively identified stopped service is reported as
+staged, never as serving inference.
 
 The macOS bundle sealer reads the release version from the repository Tauri
 configuration and rejects mismatched app identity or version before modifying
-packages. Archive and DMG verification use the same captured version.
+packages. Archive and DMG verification use the same captured version. Its
+subprocess helper wraps non-zero exits and timeouts in compatible subclasses
+(`CommandFailedError`, `CommandTimedOutError`) that preserve the original cause
+and append bounded decoded `stdout` and `stderr` diagnostics without exposing
+environment variables, and mounted DMG and temporary-directory cleanup preserve
+the original operation error while surfacing cleanup failures if `hdiutil detach`
+or directory removal also fails. Read-only DMG verification retries only the
+exact native image-recognition `EAGAIN` failure, with at most three production
+attempts within one 180-second deadline. It rechecks the same nonempty regular
+image before retries, retains prior diagnostics, and still requires mounted
+bundle signature and executable-hash verification before replacing packages.
+Other packaging commands remain single-attempt.
 
 - The version is in `Cargo.toml:28`, `desktop/package.json:4`,
   `desktop/src-tauri/tauri.conf.json:4` and `desktop/src-tauri/Cargo.toml:3`

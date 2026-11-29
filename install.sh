@@ -2640,6 +2640,11 @@ case "$SERVICE_SCOPE" in
             command -v sudo >/dev/null 2>&1 \
                 || die "The one-time legacy system-unit migration requires sudo"
             sudo -v || die "sudo authorization failed before the one-time legacy migration"
+        elif [ "$UNINSTALL" = false ] \
+            && [ "$SYSTEM_USER_BOOTSTRAP" = false ] \
+            && [ "$INSTALL_UPDATER" = false ] \
+            && [ "$CURRENT_UID" -ne 0 ]; then
+            die "Cannot disable the root-owned arc-node-update.timer from unprivileged system-user mode without root. Run as an administrator: sudo systemctl disable --now arc-node-update.timer && sudo rm -f $SYSTEMD_UNIT_DIR/arc-node-update.service $SYSTEMD_UNIT_DIR/arc-node-update.timer && sudo systemctl daemon-reload"
         fi ;;
     user)
         command -v systemctl >/dev/null 2>&1 \
@@ -4478,6 +4483,8 @@ TRANSACTION_EXISTED=()
 TRANSACTION_EXECUTORS=()
 TRANSACTION_COPY_COUNT=0
 PRIOR_NODE_ACTIVE=false
+PRIOR_NODE_ACTIVE_STATE=""
+PRIOR_NODE_SUB_STATE=""
 PRIOR_NODE_ENABLED=false
 PRIOR_UPDATER_ACTIVE=false
 PRIOR_UPDATER_ENABLED=false
@@ -4485,6 +4492,16 @@ PRIOR_LAUNCHD_NODE_LOADED=false
 PRIOR_LAUNCHD_NODE_DISABLED=false
 PRIOR_LAUNCHD_UPDATER_LOADED=false
 PRIOR_LAUNCHD_UPDATER_DISABLED=false
+LAUNCHD_NODE_MUTATED=false
+LAUNCHD_UPDATER_MUTATED=false
+EXPECT_NODE_HEALTH=false
+NODE_STAGED_STOPPED=false
+SYSTEM_USER_RESTART_FAILURE_REASON=""
+SYSTEM_USER_NODE_SIGNALED_OR_REPLACED=false
+SYSTEM_USER_RESTART_ABORTED=false
+SNAP_MAIN_PID=""
+SNAP_ACTIVE_STATE=""
+SNAP_SUB_STATE=""
 LAUNCHD_DOMAIN=""
 USER_UNIT_DIR="$TARGET_HOME/.config/systemd/user"
 LAUNCH_AGENT_DIR="$TARGET_HOME/Library/LaunchAgents"
@@ -4542,51 +4559,87 @@ snapshot_transaction_path() {
     fi
 }
 
+run_systemctl_readonly_for_scope() {
+    case "$SERVICE_SCOPE" in
+        system) as_root systemctl "$@" ;;
+        system-user) systemctl "$@" ;;
+        user) systemctl --user "$@" ;;
+        *) return 1 ;;
+    esac
+}
+
+systemd_state_is_live() {
+    case "$1" in
+        active|activating|deactivating|reloading) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+capture_systemd_unit_state() {
+    local raw_active="" raw_sub="" show_ok=true
+    PRIOR_NODE_ACTIVE=false
+    PRIOR_NODE_ACTIVE_STATE=""
+    PRIOR_NODE_SUB_STATE=""
+    PRIOR_NODE_ENABLED=false
+    PRIOR_UPDATER_ACTIVE=false
+    PRIOR_UPDATER_ENABLED=false
+
+    if raw_active="$(run_systemctl_readonly_for_scope show --property=ActiveState --value arc-node.service 2>/dev/null)"; then
+        raw_active="${raw_active#ActiveState=}"
+        PRIOR_NODE_ACTIVE_STATE="$(printf '%s' "$raw_active" | tr -d '[:space:]')"
+    else
+        show_ok=false
+    fi
+    if raw_sub="$(run_systemctl_readonly_for_scope show --property=SubState --value arc-node.service 2>/dev/null)"; then
+        raw_sub="${raw_sub#SubState=}"
+        PRIOR_NODE_SUB_STATE="$(printf '%s' "$raw_sub" | tr -d '[:space:]')"
+    else
+        show_ok=false
+    fi
+    if [ "$show_ok" = false ] || [ -z "$PRIOR_NODE_ACTIVE_STATE" ] || [ -z "$PRIOR_NODE_SUB_STATE" ]; then
+        if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+            die "Could not capture arc-node.service ActiveState/SubState from systemd; refusing --update-only"
+        elif run_systemctl_readonly_for_scope is-active --quiet arc-node.service 2>/dev/null; then
+            PRIOR_NODE_ACTIVE_STATE=active
+            PRIOR_NODE_SUB_STATE=running
+        else
+            PRIOR_NODE_ACTIVE_STATE=inactive
+            PRIOR_NODE_SUB_STATE=dead
+        fi
+    fi
+    if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+        case "$PRIOR_NODE_ACTIVE_STATE" in
+            active|activating|deactivating|reloading|inactive|failed) ;;
+            *)
+                die "arc-node.service reported unexpected ActiveState '$PRIOR_NODE_ACTIVE_STATE'; refusing --update-only" ;;
+        esac
+    fi
+    if systemd_state_is_live "$PRIOR_NODE_ACTIVE_STATE"; then
+        PRIOR_NODE_ACTIVE=true
+    fi
+    if run_systemctl_readonly_for_scope is-enabled --quiet arc-node.service 2>/dev/null; then
+        PRIOR_NODE_ENABLED=true
+    fi
+    if run_systemctl_readonly_for_scope is-active --quiet arc-node-update.timer 2>/dev/null; then
+        PRIOR_UPDATER_ACTIVE=true
+    fi
+    if run_systemctl_readonly_for_scope is-enabled --quiet arc-node-update.timer 2>/dev/null; then
+        PRIOR_UPDATER_ENABLED=true
+    fi
+}
+
 capture_service_state() {
     case "$SERVICE_SCOPE" in
-        system)
-            if as_root systemctl is-active --quiet arc-node.service; then
-                PRIOR_NODE_ACTIVE=true
-            fi
-            if as_root systemctl is-enabled --quiet arc-node.service; then
-                PRIOR_NODE_ENABLED=true
-            fi
-            if as_root systemctl is-active --quiet arc-node-update.timer; then
-                PRIOR_UPDATER_ACTIVE=true
-            fi
-            if as_root systemctl is-enabled --quiet arc-node-update.timer; then
-                PRIOR_UPDATER_ENABLED=true
-            fi
-            ;;
-        system-user)
-            if systemctl is-active --quiet arc-node.service; then
-                PRIOR_NODE_ACTIVE=true
-            fi
-            if systemctl is-enabled --quiet arc-node.service; then
-                PRIOR_NODE_ENABLED=true
-            fi
-            if systemctl is-active --quiet arc-node-update.timer; then
-                PRIOR_UPDATER_ACTIVE=true
-            fi
-            if systemctl is-enabled --quiet arc-node-update.timer; then
-                PRIOR_UPDATER_ENABLED=true
-            fi
-            ;;
-        user)
-            if systemctl --user is-active --quiet arc-node.service; then
-                PRIOR_NODE_ACTIVE=true
-            fi
-            if systemctl --user is-enabled --quiet arc-node.service; then
-                PRIOR_NODE_ENABLED=true
-            fi
-            if systemctl --user is-active --quiet arc-node-update.timer; then
-                PRIOR_UPDATER_ACTIVE=true
-            fi
-            if systemctl --user is-enabled --quiet arc-node-update.timer; then
-                PRIOR_UPDATER_ENABLED=true
-            fi
+        system|system-user|user)
+            capture_systemd_unit_state
             ;;
         launchd)
+            PRIOR_LAUNCHD_NODE_LOADED=false
+            PRIOR_LAUNCHD_NODE_DISABLED=false
+            PRIOR_LAUNCHD_UPDATER_LOADED=false
+            PRIOR_LAUNCHD_UPDATER_DISABLED=false
+            LAUNCHD_NODE_MUTATED=false
+            LAUNCHD_UPDATER_MUTATED=false
             LAUNCHD_DOMAIN="user/$TARGET_UID"
             if launchctl print "gui/$TARGET_UID" >/dev/null 2>&1; then
                 LAUNCHD_DOMAIN="gui/$TARGET_UID"
@@ -4601,10 +4654,12 @@ capture_service_state() {
             disabled_state="$(launchctl print-disabled "$LAUNCHD_DOMAIN" 2>/dev/null)" \
                 || die "Could not capture the prior launchd enablement state"
             case "$disabled_state" in
-                *'"network.arc.node" => true'*) PRIOR_LAUNCHD_NODE_DISABLED=true ;;
+                *'"network.arc.node" => true'*|*'"network.arc.node" => disabled'*)
+                    PRIOR_LAUNCHD_NODE_DISABLED=true ;;
             esac
             case "$disabled_state" in
-                *'"network.arc.update" => true'*) PRIOR_LAUNCHD_UPDATER_DISABLED=true ;;
+                *'"network.arc.update" => true'*|*'"network.arc.update" => disabled'*)
+                    PRIOR_LAUNCHD_UPDATER_DISABLED=true ;;
             esac
             ;;
     esac
@@ -4907,47 +4962,208 @@ restore_transaction_path() {
     fi
 }
 
-restart_managed_system_user_node() {
-    local old_pid new_pid command_line active_state sub_state elapsed
-    old_pid="$(systemctl show --property=MainPID --value arc-node.service 2>/dev/null)" \
-        || return 1
-    case "$old_pid" in ''|0|*[!0-9]*) return 1 ;; esac
-    active_state="$(systemctl show --property=ActiveState --value arc-node.service 2>/dev/null)" \
-        || return 1
-    sub_state="$(systemctl show --property=SubState --value arc-node.service 2>/dev/null)" \
-        || return 1
-    [ "$active_state" = active ] && [ "$sub_state" = running ] || return 1
-    command_line="$(ps -ww -p "$old_pid" -o command= 2>/dev/null)" || return 1
-    case "$command_line" in
-        "$ARC_DIR/bin/arc-node"|"$ARC_DIR/bin/arc-node "*) ;;
+pid_is_provably_absent() {
+    local pid="$1" kill_err=""
+    if kill -0 "$pid" 2>/dev/null; then
+        return 1
+    fi
+    if [ -d /proc ] && [ -e "/proc/$pid" ]; then
+        return 1
+    fi
+    kill_err="$(export LC_ALL=C; kill -0 "$pid" 2>&1 || true)"
+    case "$kill_err" in
+        *'No such process'*) return 0 ;;
         *) return 1 ;;
     esac
-    kill -TERM "$old_pid" 2>/dev/null || return 1
-    for ((elapsed=0; elapsed<SYSTEM_USER_RESTART_TIMEOUT_SECS; elapsed++)); do
-        new_pid="$(systemctl show --property=MainPID --value arc-node.service 2>/dev/null || true)"
-        active_state="$(systemctl show --property=ActiveState --value arc-node.service 2>/dev/null || true)"
-        sub_state="$(systemctl show --property=SubState --value arc-node.service 2>/dev/null || true)"
-        case "$active_state" in
+}
+
+verify_managed_arc_node_pid() {
+    local pid="$1" allow_wrapper="${2:-false}" process_uid command_line
+    canonical_uint "$pid" && [ "$pid" -gt 1 ] || return 1
+    if pid_is_provably_absent "$pid"; then
+        return 3
+    fi
+    process_uid="$(ps -p "$pid" -o uid= 2>/dev/null | tr -d '[:space:]')" || {
+        if pid_is_provably_absent "$pid"; then
+            return 3
+        fi
+        return 1
+    }
+    if [ -z "$process_uid" ]; then
+        if pid_is_provably_absent "$pid"; then
+            return 3
+        fi
+        return 1
+    fi
+    canonical_uint "$process_uid" && [ "$process_uid" -eq "$TARGET_UID" ] || return 1
+    command_line="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || {
+        if pid_is_provably_absent "$pid"; then
+            return 3
+        fi
+        return 1
+    }
+    if [ -z "$command_line" ]; then
+        if pid_is_provably_absent "$pid"; then
+            return 3
+        fi
+        return 1
+    fi
+    case "$command_line" in
+        "$ARC_DIR/bin/arc-node"|"$ARC_DIR/bin/arc-node "*)
+            if kill -0 "$pid" 2>/dev/null; then
+                return 0
+            fi
+            if pid_is_provably_absent "$pid"; then
+                return 3
+            fi
+            return 1 ;;
+        "$ARC_DIR/bin/run-arc-node"|"$ARC_DIR/bin/run-arc-node "*|\
+        "bash $ARC_DIR/bin/run-arc-node"|"bash $ARC_DIR/bin/run-arc-node "*|\
+        "/bin/bash $ARC_DIR/bin/run-arc-node"|"/bin/bash $ARC_DIR/bin/run-arc-node "*|\
+        "/usr/bin/bash $ARC_DIR/bin/run-arc-node"|"/usr/bin/bash $ARC_DIR/bin/run-arc-node "*|\
+        "/usr/bin/env bash $ARC_DIR/bin/run-arc-node"|"/usr/bin/env bash $ARC_DIR/bin/run-arc-node "*|\
+        "/bin/env bash $ARC_DIR/bin/run-arc-node"|"/bin/env bash $ARC_DIR/bin/run-arc-node "*)
+            [ "$allow_wrapper" = true ] && return 2
+            return 1 ;;
+        *) return 1 ;;
+    esac
+}
+
+read_systemd_node_runtime_snapshot() {
+    local raw_pid raw_active raw_sub
+    SNAP_MAIN_PID=""
+    SNAP_ACTIVE_STATE=""
+    SNAP_SUB_STATE=""
+    raw_pid="$(systemctl show --property=MainPID --value arc-node.service 2>/dev/null)" || return 1
+    raw_active="$(systemctl show --property=ActiveState --value arc-node.service 2>/dev/null)" || return 1
+    raw_sub="$(systemctl show --property=SubState --value arc-node.service 2>/dev/null)" || return 1
+    raw_pid="${raw_pid#MainPID=}"
+    raw_active="${raw_active#ActiveState=}"
+    raw_sub="${raw_sub#SubState=}"
+    SNAP_MAIN_PID="$(printf '%s' "$raw_pid" | tr -d '[:space:]')"
+    SNAP_ACTIVE_STATE="$(printf '%s' "$raw_active" | tr -d '[:space:]')"
+    SNAP_SUB_STATE="$(printf '%s' "$raw_sub" | tr -d '[:space:]')"
+    case "$SNAP_MAIN_PID" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$SNAP_ACTIVE_STATE" ] && [ -n "$SNAP_SUB_STATE" ] || return 1
+}
+
+restart_managed_system_user_node() {
+    local signaled_old_pid="" saw_post_swap_restart=false
+    local elapsed verify_status
+    SYSTEM_USER_RESTART_FAILURE_REASON=""
+
+    for ((elapsed=0; elapsed<=SYSTEM_USER_RESTART_TIMEOUT_SECS; elapsed++)); do
+        if ! read_systemd_node_runtime_snapshot; then
+            SYSTEM_USER_RESTART_FAILURE_REASON="Could not read arc-node.service runtime state from systemd"
+            SYSTEM_USER_RESTART_ABORTED=true
+            return 1
+        fi
+        case "$SNAP_ACTIVE_STATE" in
             active)
-                if [ "$sub_state" = running ]; then
-                    case "$new_pid" in ''|0|*[!0-9]*) return 1 ;; esac
-                    if [ "$new_pid" != "$old_pid" ] && kill -0 "$new_pid" 2>/dev/null; then
-                        command_line="$(ps -ww -p "$new_pid" -o command= 2>/dev/null)" \
-                            || return 1
-                        case "$command_line" in
-                            "$ARC_DIR/bin/arc-node"|"$ARC_DIR/bin/arc-node "*) return 0 ;;
-                            *) return 1 ;;
-                        esac
+                if [ "$SNAP_SUB_STATE" = running ]; then
+                    if [ "$SNAP_MAIN_PID" -le 1 ]; then
+                        SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service reported active/running without a valid MainPID"
+                        SYSTEM_USER_RESTART_ABORTED=true
+                        return 1
                     fi
-                elif [ "$sub_state" != stop-sigterm ] && [ "$sub_state" != stop-sigkill ]; then
+                    if [ -z "$signaled_old_pid" ] && [ "$saw_post_swap_restart" = false ]; then
+                        verify_status=0
+                        verify_managed_arc_node_pid "$SNAP_MAIN_PID" true || verify_status=$?
+                        if [ "$verify_status" -eq 0 ]; then
+                            if ! kill -TERM "$SNAP_MAIN_PID" 2>/dev/null; then
+                                if pid_is_provably_absent "$SNAP_MAIN_PID"; then
+                                    :
+                                else
+                                    SYSTEM_USER_RESTART_FAILURE_REASON="Could not send SIGTERM to verified arc-node PID $SNAP_MAIN_PID"
+                                    SYSTEM_USER_RESTART_ABORTED=true
+                                    return 1
+                                fi
+                            else
+                                signaled_old_pid="$SNAP_MAIN_PID"
+                                SYSTEM_USER_NODE_SIGNALED_OR_REPLACED=true
+                            fi
+                        elif [ "$verify_status" -eq 2 ] || [ "$verify_status" -eq 3 ]; then
+                            :
+                        else
+                            SYSTEM_USER_RESTART_FAILURE_REASON="Refusing to signal unverified or foreign arc-node.service MainPID $SNAP_MAIN_PID"
+                            SYSTEM_USER_RESTART_ABORTED=true
+                            return 1
+                        fi
+                    elif [ "$SNAP_MAIN_PID" != "$signaled_old_pid" ]; then
+                        verify_status=0
+                        verify_managed_arc_node_pid "$SNAP_MAIN_PID" true || verify_status=$?
+                        if [ "$verify_status" -eq 0 ]; then
+                            SYSTEM_USER_NODE_SIGNALED_OR_REPLACED=true
+                            return 0
+                        elif [ "$verify_status" -eq 2 ] || [ "$verify_status" -eq 3 ]; then
+                            :
+                        else
+                            SYSTEM_USER_RESTART_FAILURE_REASON="Respawned arc-node.service MainPID $SNAP_MAIN_PID failed process ownership verification"
+                            SYSTEM_USER_RESTART_ABORTED=true
+                            return 1
+                        fi
+                    fi
+                elif [ "$SNAP_SUB_STATE" = stop-sigterm ] || [ "$SNAP_SUB_STATE" = stop-sigkill ]; then
+                    :
+                else
+                    SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service entered unexpected active substate: $SNAP_SUB_STATE"
+                    SYSTEM_USER_RESTART_ABORTED=true
                     return 1
                 fi
                 ;;
-            activating|deactivating|reloading) ;;
-            inactive|failed|*) return 1 ;;
+            activating)
+                case "$SNAP_SUB_STATE" in
+                    auto-restart)
+                        if [ "$SNAP_MAIN_PID" -eq 0 ]; then
+                            saw_post_swap_restart=true
+                        fi ;;
+                    start-pre|start|start-post|condition) ;;
+                    *)
+                        SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service entered unexpected activating substate: $SNAP_SUB_STATE"
+                        SYSTEM_USER_RESTART_ABORTED=true
+                        return 1 ;;
+                esac
+                ;;
+            deactivating)
+                case "$SNAP_SUB_STATE" in
+                    stop|stop-watchdog|stop-sigterm|stop-sigkill|stop-post|final-sigterm|final-sigkill) ;;
+                    *)
+                        SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service entered unexpected deactivating substate: $SNAP_SUB_STATE"
+                        SYSTEM_USER_RESTART_ABORTED=true
+                        return 1 ;;
+                esac
+                ;;
+            reloading)
+                case "$SNAP_SUB_STATE" in
+                    reload|reload-signal|reload-notify) ;;
+                    *)
+                        SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service entered unexpected reloading substate: $SNAP_SUB_STATE"
+                        SYSTEM_USER_RESTART_ABORTED=true
+                        return 1 ;;
+                esac
+                ;;
+            failed)
+                SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service entered failed state; the unprivileged system-user updater cannot restart a failed root-owned unit. Inspect logs and run: sudo systemctl reset-failed arc-node.service && sudo systemctl restart arc-node.service"
+                SYSTEM_USER_RESTART_ABORTED=true
+                return 1
+                ;;
+            inactive)
+                SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service transitioned to inactive during managed restart"
+                SYSTEM_USER_RESTART_ABORTED=true
+                return 1
+                ;;
+            *)
+                SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service reported unexpected ActiveState: $SNAP_ACTIVE_STATE"
+                SYSTEM_USER_RESTART_ABORTED=true
+                return 1
+                ;;
         esac
-        sleep 1
+        if [ "$elapsed" -lt "$SYSTEM_USER_RESTART_TIMEOUT_SECS" ]; then
+            sleep 1
+        fi
     done
+    SYSTEM_USER_RESTART_FAILURE_REASON="Timed out after ${SYSTEM_USER_RESTART_TIMEOUT_SECS}s waiting for arc-node.service to run a fresh verified arc-node process"
+    SYSTEM_USER_RESTART_ABORTED=true
     return 1
 }
 
@@ -4978,7 +5194,15 @@ restore_systemd_state() {
         fi
     elif [ "$SERVICE_SCOPE" = system-user ]; then
         if [ "$PRIOR_NODE_ACTIVE" = true ]; then
-            restart_managed_system_user_node || status=1
+            if [ "$SYSTEM_USER_NODE_SIGNALED_OR_REPLACED" = true ]; then
+                if [ "$SYSTEM_USER_RESTART_ABORTED" = true ]; then
+                    status=1
+                else
+                    restart_managed_system_user_node || status=1
+                fi
+            elif [ "$SNAP_ACTIVE_STATE" = failed ] || [ "$SNAP_ACTIVE_STATE" = inactive ]; then
+                status=1
+            fi
         fi
     else
         systemctl --user daemon-reload || status=1
@@ -5007,40 +5231,78 @@ restore_systemd_state() {
 }
 
 restore_launchd_state() {
-    local status=0 node_unloaded=true
-    if launchctl print "$LAUNCHD_DOMAIN/network.arc.node" >/dev/null 2>&1; then
-        launchctl disable "$LAUNCHD_DOMAIN/network.arc.node" || status=1
-        if ! stop_launchd_node_gracefully network.arc.node \
-            "$ARC_DIR/bin/arc-node" "$ARC_DIR/bin/run-arc-node"; then
-            node_unloaded=false
-            status=1
-        elif ! launchctl bootout "$LAUNCHD_DOMAIN/network.arc.node" 2>/dev/null; then
-            node_unloaded=false
-            status=1
-        fi
-    fi
-    if [ "$node_unloaded" = true ] && [ "$PRIOR_LAUNCHD_NODE_LOADED" = true ]; then
-        launchctl enable "$LAUNCHD_DOMAIN/network.arc.node" || status=1
-        launchctl bootstrap "$LAUNCHD_DOMAIN" "$NODE_PLIST" || status=1
-    fi
+    local status=0 node_unloaded=true updater_unloaded=true
     if [ "$PRIOR_LAUNCHD_NODE_DISABLED" = true ]; then
+        if [ "$LAUNCHD_NODE_MUTATED" = true ] || [ "$PRIOR_LAUNCHD_NODE_LOADED" = false ]; then
+            if launchctl print "$LAUNCHD_DOMAIN/network.arc.node" >/dev/null 2>&1; then
+                launchctl disable "$LAUNCHD_DOMAIN/network.arc.node" || status=1
+                if ! stop_launchd_node_gracefully network.arc.node \
+                    "$ARC_DIR/bin/arc-node" "$ARC_DIR/bin/run-arc-node"; then
+                    status=1
+                elif ! launchctl bootout "$LAUNCHD_DOMAIN/network.arc.node" 2>/dev/null; then
+                    status=1
+                fi
+            fi
+            if [ "$PRIOR_LAUNCHD_NODE_LOADED" = true ] && [ "$LAUNCHD_NODE_MUTATED" = true ]; then
+                warn "Prior disabled+loaded network.arc.node cannot be re-bootstrapped without enabling it; unloaded mutated job and left label disabled"
+                status=1
+            fi
+        fi
         launchctl disable "$LAUNCHD_DOMAIN/network.arc.node" || status=1
     else
-        launchctl enable "$LAUNCHD_DOMAIN/network.arc.node" || status=1
+        if launchctl print "$LAUNCHD_DOMAIN/network.arc.node" >/dev/null 2>&1; then
+            launchctl disable "$LAUNCHD_DOMAIN/network.arc.node" || status=1
+            if ! stop_launchd_node_gracefully network.arc.node \
+                "$ARC_DIR/bin/arc-node" "$ARC_DIR/bin/run-arc-node"; then
+                node_unloaded=false
+                status=1
+            elif ! launchctl bootout "$LAUNCHD_DOMAIN/network.arc.node" 2>/dev/null; then
+                node_unloaded=false
+                status=1
+            fi
+        fi
+        if [ "$node_unloaded" = true ]; then
+            if [ "$PRIOR_LAUNCHD_NODE_LOADED" = true ]; then
+                launchctl enable "$LAUNCHD_DOMAIN/network.arc.node" || status=1
+                launchctl bootstrap "$LAUNCHD_DOMAIN" "$NODE_PLIST" || status=1
+            else
+                launchctl enable "$LAUNCHD_DOMAIN/network.arc.node" || status=1
+            fi
+        fi
     fi
 
-    if [ "$PRIOR_LAUNCHD_UPDATER_LOADED" = true ]; then
-        if ! launchctl print "$LAUNCHD_DOMAIN/network.arc.update" >/dev/null 2>&1; then
-            launchctl enable "$LAUNCHD_DOMAIN/network.arc.update" || status=1
-            launchctl bootstrap "$LAUNCHD_DOMAIN" "$UPDATE_PLIST" || status=1
-        fi
-    else
-        launchctl bootout "$LAUNCHD_DOMAIN/network.arc.update" 2>/dev/null || true
-    fi
     if [ "$PRIOR_LAUNCHD_UPDATER_DISABLED" = true ]; then
+        if [ "$LAUNCHD_UPDATER_MUTATED" = true ] || [ "$PRIOR_LAUNCHD_UPDATER_LOADED" = false ]; then
+            if launchctl print "$LAUNCHD_DOMAIN/network.arc.update" >/dev/null 2>&1; then
+                launchctl bootout "$LAUNCHD_DOMAIN/network.arc.update" 2>/dev/null || status=1
+            fi
+            if [ "$PRIOR_LAUNCHD_UPDATER_LOADED" = true ] && [ "$LAUNCHD_UPDATER_MUTATED" = true ]; then
+                warn "Prior disabled+loaded network.arc.update cannot be re-bootstrapped without enabling it; unloaded mutated job and left label disabled"
+                status=1
+            fi
+        fi
         launchctl disable "$LAUNCHD_DOMAIN/network.arc.update" || status=1
     else
-        launchctl enable "$LAUNCHD_DOMAIN/network.arc.update" || status=1
+        if [ "$PRIOR_LAUNCHD_UPDATER_LOADED" = true ]; then
+            if ! launchctl print "$LAUNCHD_DOMAIN/network.arc.update" >/dev/null 2>&1; then
+                launchctl enable "$LAUNCHD_DOMAIN/network.arc.update" || status=1
+                launchctl bootstrap "$LAUNCHD_DOMAIN" "$UPDATE_PLIST" || status=1
+            else
+                launchctl enable "$LAUNCHD_DOMAIN/network.arc.update" || status=1
+            fi
+        else
+            if launchctl print "$LAUNCHD_DOMAIN/network.arc.update" >/dev/null 2>&1; then
+                if ! launchctl bootout "$LAUNCHD_DOMAIN/network.arc.update" 2>/dev/null; then
+                    updater_unloaded=false
+                    status=1
+                fi
+            fi
+            if [ "$updater_unloaded" = true ]; then
+                launchctl enable "$LAUNCHD_DOMAIN/network.arc.update" || status=1
+            else
+                launchctl disable "$LAUNCHD_DOMAIN/network.arc.update" || status=1
+            fi
+        fi
     fi
     return "$status"
 }
@@ -5342,13 +5604,37 @@ write_exec_start() {
 
 install_systemd_system() {
     local restart_policy=on-failure
+    SYSTEM_USER_RESTART_FAILURE_REASON=""
+    SYSTEM_USER_NODE_SIGNALED_OR_REPLACED=false
+    SYSTEM_USER_RESTART_ABORTED=false
+    SNAP_ACTIVE_STATE=""
     command -v systemctl >/dev/null 2>&1 || {
         warn "systemctl is unavailable; use --no-service for an install-only setup"
         return 1
     }
     if [ "$SERVICE_SCOPE" = system-user ] && [ "$SYSTEM_USER_BOOTSTRAP" = false ]; then
-        restart_managed_system_user_node
-        return
+        case "$PRIOR_NODE_ACTIVE_STATE" in
+            active|activating|deactivating|reloading)
+                EXPECT_NODE_HEALTH=true
+                NODE_STAGED_STOPPED=false
+                restart_managed_system_user_node
+                return ;;
+            inactive)
+                if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+                    EXPECT_NODE_HEALTH=false
+                    NODE_STAGED_STOPPED=true
+                    info "Preserving stopped arc-node.service state under system-user; updated verified files without signaling or health-checking"
+                    return 0
+                fi
+                SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service is inactive; the unprivileged system-user installer cannot start a stopped root-owned unit. Run: sudo systemctl start arc-node.service"
+                return 1 ;;
+            failed)
+                SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service is in failed state; the unprivileged system-user updater cannot restart a failed root-owned unit. Inspect logs and run: sudo systemctl reset-failed arc-node.service && sudo systemctl restart arc-node.service"
+                return 1 ;;
+            *)
+                SYSTEM_USER_RESTART_FAILURE_REASON="arc-node.service reported unexpected ActiveState '${PRIOR_NODE_ACTIVE_STATE:-unknown}'; refusing unprivileged update"
+                return 1 ;;
+        esac
     fi
     [ "$SERVICE_SCOPE" != system-user ] || restart_policy=always
     {
@@ -5386,8 +5672,40 @@ install_systemd_system() {
     transactional_copy "$TMP_DIR/arc-node.service" \
         "$SYSTEMD_UNIT_DIR/arc-node.service" 644 root root || return 1
     as_root systemctl daemon-reload || return 1
-    as_root systemctl enable arc-node.service >/dev/null || return 1
-    as_root systemctl restart arc-node.service || return 1
+    if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+        case "$PRIOR_NODE_ACTIVE_STATE" in
+            active|activating|deactivating|reloading)
+                EXPECT_NODE_HEALTH=true
+                NODE_STAGED_STOPPED=false
+                as_root systemctl restart arc-node.service || return 1 ;;
+            failed)
+                if [ "$PRIOR_NODE_ENABLED" = true ]; then
+                    EXPECT_NODE_HEALTH=true
+                    NODE_STAGED_STOPPED=false
+                    as_root systemctl reset-failed arc-node.service || return 1
+                    as_root systemctl restart arc-node.service || return 1
+                else
+                    EXPECT_NODE_HEALTH=false
+                    NODE_STAGED_STOPPED=true
+                    info "Preserving disabled failed arc-node.service state; updated verified files and unit without re-enabling or starting"
+                fi ;;
+            inactive)
+                EXPECT_NODE_HEALTH=false
+                NODE_STAGED_STOPPED=true
+                info "Preserving stopped arc-node.service state; updated verified files and unit without enabling or starting" ;;
+            *)
+                warn "arc-node.service reported unexpected ActiveState '${PRIOR_NODE_ACTIVE_STATE:-unknown}'"
+                return 1 ;;
+        esac
+    else
+        EXPECT_NODE_HEALTH=true
+        NODE_STAGED_STOPPED=false
+        as_root systemctl enable arc-node.service >/dev/null || return 1
+        if [ "$PRIOR_NODE_ACTIVE_STATE" = failed ]; then
+            as_root systemctl reset-failed arc-node.service || return 1
+        fi
+        as_root systemctl restart arc-node.service || return 1
+    fi
 }
 
 install_systemd_user() {
@@ -5432,8 +5750,40 @@ install_systemd_user() {
     } > "$TMP_DIR/arc-node.service" || return 1
     transactional_copy "$TMP_DIR/arc-node.service" "$USER_UNIT_DIR/arc-node.service" 600 || return 1
     systemctl --user daemon-reload || return 1
-    systemctl --user enable arc-node.service >/dev/null || return 1
-    systemctl --user restart arc-node.service || return 1
+    if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+        case "$PRIOR_NODE_ACTIVE_STATE" in
+            active|activating|deactivating|reloading)
+                EXPECT_NODE_HEALTH=true
+                NODE_STAGED_STOPPED=false
+                systemctl --user restart arc-node.service || return 1 ;;
+            failed)
+                if [ "$PRIOR_NODE_ENABLED" = true ]; then
+                    EXPECT_NODE_HEALTH=true
+                    NODE_STAGED_STOPPED=false
+                    systemctl --user reset-failed arc-node.service || return 1
+                    systemctl --user restart arc-node.service || return 1
+                else
+                    EXPECT_NODE_HEALTH=false
+                    NODE_STAGED_STOPPED=true
+                    info "Preserving disabled failed arc-node.service state; updated verified files and unit without re-enabling or starting"
+                fi ;;
+            inactive)
+                EXPECT_NODE_HEALTH=false
+                NODE_STAGED_STOPPED=true
+                info "Preserving stopped arc-node.service state; updated verified files and unit without enabling or starting" ;;
+            *)
+                warn "arc-node.service reported unexpected ActiveState '${PRIOR_NODE_ACTIVE_STATE:-unknown}'"
+                return 1 ;;
+        esac
+    else
+        EXPECT_NODE_HEALTH=true
+        NODE_STAGED_STOPPED=false
+        systemctl --user enable arc-node.service >/dev/null || return 1
+        if [ "$PRIOR_NODE_ACTIVE_STATE" = failed ]; then
+            systemctl --user reset-failed arc-node.service || return 1
+        fi
+        systemctl --user restart arc-node.service || return 1
+    fi
 }
 
 xml_escape() {
@@ -5472,6 +5822,29 @@ install_launchd() {
         plutil -lint "$TMP_DIR/network.arc.node.plist" >/dev/null || return 1
     fi
     transactional_copy "$TMP_DIR/network.arc.node.plist" "$NODE_PLIST" 600 || return 1
+    if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+        if [ "$PRIOR_LAUNCHD_NODE_LOADED" = true ] \
+            && [ "$PRIOR_LAUNCHD_NODE_DISABLED" = false ]; then
+            EXPECT_NODE_HEALTH=true
+            NODE_STAGED_STOPPED=false
+            LAUNCHD_NODE_MUTATED=true
+            launchctl disable "$LAUNCHD_DOMAIN/network.arc.node" || return 1
+            stop_launchd_node_gracefully network.arc.node \
+                "$ARC_DIR/bin/arc-node" "$ARC_DIR/bin/run-arc-node" || return 1
+            launchctl bootout "$LAUNCHD_DOMAIN/network.arc.node" 2>/dev/null || return 1
+            launchctl enable "$LAUNCHD_DOMAIN/network.arc.node" || return 1
+            launchctl bootstrap "$LAUNCHD_DOMAIN" "$NODE_PLIST" || return 1
+            launchctl kickstart "$LAUNCHD_DOMAIN/network.arc.node" || return 1
+        else
+            EXPECT_NODE_HEALTH=false
+            NODE_STAGED_STOPPED=true
+            info "Preserving unloaded/disabled network.arc.node state; updated verified files and plist without enabling, bootstrapping, or kickstarting"
+        fi
+        return 0
+    fi
+    EXPECT_NODE_HEALTH=true
+    NODE_STAGED_STOPPED=false
+    LAUNCHD_NODE_MUTATED=true
     if launchctl print "$LAUNCHD_DOMAIN/network.arc.node" >/dev/null 2>&1; then
         launchctl disable "$LAUNCHD_DOMAIN/network.arc.node" || return 1
         stop_launchd_node_gracefully network.arc.node \
@@ -5524,7 +5897,13 @@ install_systemd_updater_system() {
     transactional_copy "$TMP_DIR/arc-node-update.timer" \
         "$SYSTEMD_UNIT_DIR/arc-node-update.timer" 644 root root || return 1
     as_root systemctl daemon-reload || return 1
-    as_root systemctl enable --now arc-node-update.timer >/dev/null || return 1
+    if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+        if [ "$PRIOR_UPDATER_ACTIVE" = true ]; then
+            as_root systemctl restart arc-node-update.timer || return 1
+        fi
+    else
+        as_root systemctl enable --now arc-node-update.timer >/dev/null || return 1
+    fi
 }
 
 install_systemd_updater_user() {
@@ -5549,7 +5928,13 @@ install_systemd_updater_user() {
     transactional_copy "$TMP_DIR/arc-node-update.service" "$unit_dir/arc-node-update.service" 600 || return 1
     transactional_copy "$TMP_DIR/arc-node-update.timer" "$unit_dir/arc-node-update.timer" 600 || return 1
     systemctl --user daemon-reload || return 1
-    systemctl --user enable --now arc-node-update.timer >/dev/null || return 1
+    if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+        if [ "$PRIOR_UPDATER_ACTIVE" = true ]; then
+            systemctl --user restart arc-node-update.timer || return 1
+        fi
+    else
+        systemctl --user enable --now arc-node-update.timer >/dev/null || return 1
+    fi
 }
 
 install_launchd_updater() {
@@ -5573,6 +5958,18 @@ install_launchd_updater() {
         plutil -lint "$TMP_DIR/network.arc.update.plist" >/dev/null || return 1
     fi
     transactional_copy "$TMP_DIR/network.arc.update.plist" "$UPDATE_PLIST" 600 || return 1
+    if [ "$UPDATE_ONLY" = true ] && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
+        if [ "$PRIOR_LAUNCHD_UPDATER_LOADED" = true ] \
+            && [ "$PRIOR_LAUNCHD_UPDATER_DISABLED" = false ]; then
+            LAUNCHD_UPDATER_MUTATED=true
+            if ! launchctl print "$LAUNCHD_DOMAIN/network.arc.update" >/dev/null 2>&1; then
+                launchctl bootstrap "$LAUNCHD_DOMAIN" "$UPDATE_PLIST" || return 1
+            fi
+            launchctl enable "$LAUNCHD_DOMAIN/network.arc.update" || return 1
+        fi
+        return 0
+    fi
+    LAUNCHD_UPDATER_MUTATED=true
     if ! launchctl print "$LAUNCHD_DOMAIN/network.arc.update" >/dev/null 2>&1; then
         launchctl bootstrap "$LAUNCHD_DOMAIN" "$UPDATE_PLIST" || return 1
     fi
@@ -5592,6 +5989,7 @@ disable_updater() {
             systemctl --user daemon-reload || return 1 ;;
         launchd)
             [ -n "$LAUNCHD_DOMAIN" ] || LAUNCHD_DOMAIN="user/$TARGET_UID"
+            LAUNCHD_UPDATER_MUTATED=true
             launchctl bootout "$LAUNCHD_DOMAIN/network.arc.update" 2>/dev/null || true
             rm -f -- "$UPDATE_PLIST" || return 1 ;;
     esac
@@ -5610,7 +6008,8 @@ fi
 if [ "$SERVICE_SCOPE" != none ]; then
     info "Installing $SERVICE_SCOPE service for $TARGET_USER"
     case "$SERVICE_SCOPE" in
-        system|system-user) install_systemd_system || rollback_and_die "Could not install/start the system service" ;;
+        system|system-user)
+            install_systemd_system || rollback_and_die "${SYSTEM_USER_RESTART_FAILURE_REASON:-Could not install/start the system service}" ;;
         user) install_systemd_user || rollback_and_die "Could not install/start the user service" ;;
         launchd) install_launchd || rollback_and_die "Could not install/start the launchd service" ;;
     esac
@@ -5625,32 +6024,38 @@ if [ "$SERVICE_SCOPE" != none ]; then
         disable_updater || rollback_and_die "Could not disable the previous update schedule"
     fi
 
-    HEALTH_TIMEOUT="${ARC_HEALTH_TIMEOUT:-180}"
-    if [ -n "$MODEL_PATH" ] && [ "${ARC_HEALTH_TIMEOUT+x}" != x ]; then HEALTH_TIMEOUT=600; fi
-    case "$HEALTH_TIMEOUT" in ''|*[!0-9]*) rollback_and_die "ARC_HEALTH_TIMEOUT must be an integer" ;; esac
-    info "Waiting up to ${HEALTH_TIMEOUT}s for http://127.0.0.1:$RPC_PORT/health"
-    health_ready=false
-    health_status=""
-    elapsed=0
-    while [ "$elapsed" -lt "$HEALTH_TIMEOUT" ]; do
-        if health_status="$("$ARC_DIR/bin/arc-cli" \
-            --rpc "http://127.0.0.1:$RPC_PORT" health 2>/dev/null)"; then
-            case "$health_status" in
-                ok|degraded)
-                    health_ready=true
-                    break
-                    ;;
-            esac
+    if [ "$EXPECT_NODE_HEALTH" = true ]; then
+        HEALTH_TIMEOUT="${ARC_HEALTH_TIMEOUT:-180}"
+        if [ -n "$MODEL_PATH" ] && [ "${ARC_HEALTH_TIMEOUT+x}" != x ]; then HEALTH_TIMEOUT=600; fi
+        case "$HEALTH_TIMEOUT" in ''|*[!0-9]*) rollback_and_die "ARC_HEALTH_TIMEOUT must be an integer" ;; esac
+        info "Waiting up to ${HEALTH_TIMEOUT}s for http://127.0.0.1:$RPC_PORT/health"
+        health_ready=false
+        health_status=""
+        elapsed=0
+        while [ "$elapsed" -lt "$HEALTH_TIMEOUT" ]; do
+            if health_status="$("$ARC_DIR/bin/arc-cli" \
+                --rpc "http://127.0.0.1:$RPC_PORT" health 2>/dev/null)"; then
+                case "$health_status" in
+                    ok|degraded)
+                        health_ready=true
+                        break
+                        ;;
+                esac
+            fi
+            sleep 2
+            elapsed=$((elapsed + 2))
+        done
+        [ "$health_ready" = true ] \
+            || rollback_and_die "Node service did not return an ok/degraded health status on RPC port $RPC_PORT"
+        if [ "$health_status" = ok ]; then
+            ok "ARC node v$VERSION is reachable and reports status=ok on RPC port $RPC_PORT"
+        else
+            warn "ARC node v$VERSION is reachable but reports status=degraded on RPC port $RPC_PORT. Inspect /health before claiming chain or inference readiness."
         fi
-        sleep 2
-        elapsed=$((elapsed + 2))
-    done
-    [ "$health_ready" = true ] \
-        || rollback_and_die "Node service did not return an ok/degraded health status on RPC port $RPC_PORT"
-    if [ "$health_status" = ok ]; then
-        ok "ARC node v$VERSION is reachable and reports status=ok on RPC port $RPC_PORT"
+    elif [ "$NODE_STAGED_STOPPED" = true ]; then
+        ok "ARC node v$VERSION staged for stopped/disabled $SERVICE_SCOPE service without starting or health-checking"
     else
-        warn "ARC node v$VERSION is reachable but reports status=degraded on RPC port $RPC_PORT. Inspect /health before claiming chain or inference readiness."
+        rollback_and_die "Refusing to skip health verification for unclassified $SERVICE_SCOPE service state"
     fi
 else
     ok "ARC node v$VERSION and CLI installed without starting a service"
@@ -5678,10 +6083,21 @@ printf '  Node:        %s\n' "$ARC_DIR/bin/arc-node"
 printf '  CLI:         %s\n' "$ARC_DIR/bin/arc-cli"
 printf '  Data:        %s\n' "$NODE_DATA_DIR"
 printf '  RPC:         http://127.0.0.1:%s\n' "$RPC_PORT"
-printf '  Service:     %s\n' "$SERVICE_SCOPE"
+if [ "$NODE_STAGED_STOPPED" = true ]; then
+    printf '  Service:     %s (staged stopped/disabled; not started or serving inference)\n' "$SERVICE_SCOPE"
+else
+    printf '  Service:     %s\n' "$SERVICE_SCOPE"
+fi
 printf '  Identity:    %s (preserved on upgrades; key material never printed)\n' "$KEY_FILE"
 if [ -z "$MODEL_PATH" ]; then
     printf '  Inference:   observer/router only; rerun with --model /absolute/model.gguf to serve local inference\n'
+elif [ "$NODE_STAGED_STOPPED" = true ]; then
+    printf '  Model:       %s\n' "$MODEL_PATH"
+    if [ "$RESOLVED_WORKER_MODE" = shard ]; then
+        printf '  Worker mode: partial-shard (staged stopped, not serving; %s, configured=%s)\n' "$SHARD_COORDINATOR_URL" "$CONFIGURED_WORKER_MODE"
+    else
+        printf '  Worker mode: full-integer-worker (staged stopped, not serving; configured=%s)\n' "$CONFIGURED_WORKER_MODE"
+    fi
 elif [ "$RESOLVED_WORKER_MODE" = shard ]; then
     printf '  Model:       %s\n' "$MODEL_PATH"
     printf '  Worker mode: partial-shard (%s, configured=%s)\n' "$SHARD_COORDINATOR_URL" "$CONFIGURED_WORKER_MODE"

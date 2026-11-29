@@ -1012,12 +1012,31 @@ release_supply_chain_and_npm_audits_are_blocking() {
         'write_shadow_policy' \
         'ignore = []' \
         'registry-shadow advisory policy must be suppression-free' \
-        'root vendored packages have live advisory findings'
+        'cargo-deny policy must not suppress reviewed backport advisories' \
+        'run_backport_validator(validator_name)' \
+        'vendored packages have live advisory findings' \
+        'advisory is hidden by deny.toml' \
+        'backport advisory must not be suppressed' \
+        'expected_by_key = {(spec.package, spec.advisory_id): spec for spec in expected_specs}' \
+        'unexpected vendored advisory finding' \
+        'duplicate vendored advisory finding' \
+        'missing expected reviewed advisory findings' \
+        'if sorted(actual_diag_triples) != expected_diag_triples:'
     do
         grep -Fq -- "$required" "$VENDORED_ADVISORY_SHADOW" || {
             printf 'vendored advisory helper omits fail-closed invariant: %s\n' "$required"
             return 1
         }
+    done
+    for required in \
+        '/glib_backport_contract_test.sh"' \
+        '/curve25519_backport_contract_test.sh"' \
+        '/vendored_advisory_shadow_contract_test.sh"'
+    do
+        if [ "$(grep -Fc -- "$required" "$RELEASE_TEST_RUNNER")" -ne 1 ]; then
+            printf 'release test runner omits dedicated vendored-backport behavioral contract: %s\n' "$required"
+            return 1
+        fi
     done
 
     for required in \

@@ -1981,6 +1981,7 @@ mod live_journey {
             has_tray: Arc::new(AtomicBool::new(false)),
             data_migration_error: Arc::new(Mutex::new(None)),
             startup_retry_cancel: tokio::sync::watch::channel(()).0,
+            startup_retry: Arc::new(crate::startup_retry::StartupRetryController::new()),
         }
     }
 

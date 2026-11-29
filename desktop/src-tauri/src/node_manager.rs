@@ -1327,6 +1327,87 @@ pub struct NodeManager {
     update_suspended_crash_retry: Option<SuspendedCrashRetry>,
     #[cfg(test)]
     test_ram_gb: Option<u64>,
+    #[cfg(test)]
+    test_spawn_outcomes: VecDeque<Result<(), std::io::ErrorKind>>,
+}
+
+#[derive(Debug)]
+enum RecoverablePreSpawnError {
+    PortsBusy(String),
+    ProcessSpawn(String),
+}
+
+impl std::fmt::Display for RecoverablePreSpawnError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PortsBusy(message) | Self::ProcessSpawn(message) => formatter.write_str(message),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ManagedLaunchError {
+    Recoverable(RecoverablePreSpawnError),
+    Fatal(anyhow::Error),
+}
+
+impl ManagedLaunchError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Recoverable(error) => anyhow::anyhow!("{error}"),
+            Self::Fatal(error) => error,
+        }
+    }
+}
+
+impl From<anyhow::Error> for ManagedLaunchError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<std::io::Error> for ManagedLaunchError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Fatal(error.into())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_transient_windows_spawn_raw_os_error(code: i32) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    matches!(code, ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+}
+
+fn is_transient_process_spawn_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::OutOfMemory
+            | std::io::ErrorKind::ResourceBusy
+            | std::io::ErrorKind::ExecutableFileBusy
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error
+        .raw_os_error()
+        .is_some_and(is_transient_windows_spawn_raw_os_error)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code,
+            libc::EAGAIN | libc::EINTR | libc::ENOMEM | libc::EBUSY | libc::ETXTBSY
+        )
+    }) {
+        return true;
+    }
+    false
 }
 
 struct ManagedStopFlag(Arc<std::sync::atomic::AtomicBool>);
@@ -1645,6 +1726,8 @@ impl NodeManager {
             update_suspended_crash_retry: None,
             #[cfg(test)]
             test_ram_gb: None,
+            #[cfg(test)]
+            test_spawn_outcomes: VecDeque::new(),
         }
     }
 
@@ -1835,7 +1918,16 @@ impl NodeManager {
                                     self.lifecycle_lock = Some(recovery_lock);
                                     self.desired_running = true;
                                 }
-                                Err(error) => {
+                                Err(ManagedLaunchError::Recoverable(error)) => {
+                                    self.handle_recoverable_crash_restart_failure(
+                                        plan,
+                                        recovery_lock,
+                                        error,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Err(ManagedLaunchError::Fatal(error)) => {
                                     self.lifecycle_lock = Some(recovery_lock);
                                     self.fail_crash_restart(&error.to_string()).await;
                                     return;
@@ -1851,11 +1943,84 @@ impl NodeManager {
                 self.crash_restart_policy.consume_due(Instant::now());
                 self.note_successful_spawn().await;
             }
-            Err(error) => {
+            Err(ManagedLaunchError::Recoverable(error)) => {
+                self.handle_recoverable_crash_restart_failure(plan, lifecycle_lock, error)
+                    .await;
+            }
+            Err(ManagedLaunchError::Fatal(error)) => {
                 drop(lifecycle_lock);
                 self.fail_crash_restart(&error.to_string()).await;
             }
         }
+    }
+
+    async fn handle_recoverable_crash_restart_failure(
+        &mut self,
+        plan: ManagedLaunchPlan,
+        lifecycle_lock: ManagedLifecycleLock,
+        error: RecoverablePreSpawnError,
+    ) {
+        if self.child.is_some() {
+            self.lifecycle_lock = Some(lifecycle_lock);
+            self.fail_crash_restart(&format!(
+                "managed child is unexpectedly present after pre-spawn failure: {error}"
+            ))
+            .await;
+            return;
+        }
+        let Some(data_dir) = self.managed_data_dir.as_deref() else {
+            drop(lifecycle_lock);
+            self.fail_crash_restart(&format!(
+                "managed node data directory is unavailable after pre-spawn failure: {error}"
+            ))
+            .await;
+            return;
+        };
+        if let Err(lock_error) = lifecycle_lock.ensure_data_dir(data_dir) {
+            drop(lifecycle_lock);
+            self.fail_crash_restart(&format!(
+                "managed lifecycle lease is no longer valid after pre-spawn failure ({error}): {lock_error}"
+            ))
+            .await;
+            return;
+        }
+        if let Err(receipt_error) = self.refresh_durability_failure() {
+            drop(lifecycle_lock);
+            self.fail_crash_restart(&format!(
+                "managed shutdown receipt inspection failed after pre-spawn failure ({error}): {receipt_error}"
+            ))
+            .await;
+            return;
+        }
+        let message = error.to_string();
+        let Some((attempt, delay)) = self
+            .crash_restart_policy
+            .schedule_after_crash(Instant::now())
+        else {
+            drop(lifecycle_lock);
+            self.fail_crash_restart(&format!(
+                "recoverable pre-spawn failure exhausted {MAX_CRASH_RESTARTS} automatic restarts: {message}"
+            ))
+            .await;
+            return;
+        };
+        self.lifecycle_lock = Some(lifecycle_lock);
+        self.active_launch_plan = Some(plan);
+        self.desired_running = true;
+        *self.crash_info.lock().await = Some(CrashInfo {
+            exit_code: None,
+            message: message.clone(),
+            at_millis: chrono::Utc::now().timestamp_millis(),
+        });
+        push_log(
+            &self.logs,
+            "warn",
+            format!(
+                "recoverable arc-node pre-spawn failure ({message}); crash retry (fast attempts {attempt}/{MAX_CRASH_RESTARTS}) scheduled in {}s",
+                delay.as_secs()
+            ),
+        )
+        .await;
     }
 
     async fn fail_crash_restart(&mut self, reason: &str) {
@@ -2026,6 +2191,23 @@ impl NodeManager {
             })
     }
 
+    pub(crate) fn is_idle_for_startup_retry(&self) -> bool {
+        self.child.is_none()
+            && !self.desired_running
+            && self.lifecycle_lock.is_none()
+            && self.update_lifecycle_lock.is_none()
+            && !self.update_handoff_started
+            && !self.update_fenced
+            && self.update_restart_plan.is_none()
+            && !self.update_restart_was_desired
+            && self.update_suspended_crash_retry.is_none()
+            && self.auto_quiescence.is_none()
+            && !self.active_recovery_launch
+            && !self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+            && self.legacy_windows_stop_context.is_none()
+            && self.crash_restart_policy.retry_at.is_none()
+    }
+
     pub async fn start(
         &mut self,
         config: &NodeConfig,
@@ -2041,12 +2223,26 @@ impl NodeManager {
             None,
             false,
         )
-        .await?;
+        .await
+        .map_err(ManagedLaunchError::into_anyhow)?;
         self.lifecycle_lock = Some(lifecycle_lock);
         self.desired_running = true;
         self.crash_restart_policy.reset();
         self.note_successful_spawn().await;
         Ok(())
+    }
+
+    #[cfg(not(test))]
+    fn spawn_node_command(&mut self, cmd: &mut Command) -> std::io::Result<Child> {
+        cmd.spawn()
+    }
+
+    #[cfg(test)]
+    fn spawn_node_command(&mut self, cmd: &mut Command) -> std::io::Result<Child> {
+        if let Some(Err(kind)) = self.test_spawn_outcomes.pop_front() {
+            return Err(std::io::Error::new(kind, "simulated process spawn failure"));
+        }
+        cmd.spawn()
     }
 
     async fn note_successful_spawn(&self) {
@@ -2067,13 +2263,16 @@ impl NodeManager {
         lifecycle_lock: &ManagedLifecycleLock,
         resume_plan: Option<&ManagedLaunchPlan>,
         recovery_retry: bool,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.update_lifecycle_lock.is_none(),
-            "a signed desktop update is installing; refusing to start arc-node until this GUI relaunches"
-        );
+    ) -> Result<(), ManagedLaunchError> {
+        if self.update_lifecycle_lock.is_some() {
+            return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
+                "a signed desktop update is installing; refusing to start arc-node until this GUI relaunches"
+            )));
+        }
         if self.is_running() {
-            anyhow::bail!("managed arc-node is already running");
+            return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
+                "managed arc-node is already running"
+            )));
         }
 
         let config_with_dropped_model;
@@ -2144,10 +2343,11 @@ impl NodeManager {
             .map(|plan| plan.verify(lifecycle_lock))
             .transpose()?;
         let binary = if let Some((_, binary, _)) = verified_resume.as_ref() {
-            anyhow::ensure!(
-                !recovery_launch || recovery_retry,
-                "cannot resume the pre-update node while its durable shutdown receipt is unresolved"
-            );
+            if recovery_launch && !recovery_retry {
+                return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
+                    "cannot resume the pre-update node while its durable shutdown receipt is unresolved"
+                )));
+            }
             persist_managed_executable_identity(&data_dir, binary)?
         } else if recovery_launch {
             load_managed_executable_identity(&data_dir)?
@@ -2155,10 +2355,10 @@ impl NodeManager {
             persist_managed_executable_identity(&data_dir, &resolve_binary()?)?
         };
         if !binary_supports_flag(&binary, "--validator-key-file") {
-            anyhow::bail!(
+            return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
                 "arc-node at {} cannot load the persistent desktop identity; update the managed node before restarting so the wallet/node address is preserved",
                 binary.display()
-            );
+            )));
         }
         let stable_resources = if let Some((_, _, exact_resources)) = verified_resume.as_ref() {
             exact_resources.clone()
@@ -2167,10 +2367,11 @@ impl NodeManager {
         };
         let (seeds_file, genesis_file) = required_testnet_resources(&stable_resources)?;
         let validator_keyfile = if let Some((exact_validator_keyfile, _, _)) = verified_resume {
-            anyhow::ensure!(
-                exact_validator_keyfile == validator_keyfile.canonicalize()?,
-                "pre-update validator identity path does not match the running node"
-            );
+            if exact_validator_keyfile != validator_keyfile.canonicalize()? {
+                return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
+                    "pre-update validator identity path does not match the running node"
+                )));
+            }
             exact_validator_keyfile
         } else {
             validator_keyfile.to_path_buf()
@@ -2178,16 +2379,16 @@ impl NodeManager {
         let supports_desktop_shutdown =
             binary_supports_flag(&binary, "--desktop-shutdown-token-file");
         if !supports_desktop_shutdown {
-            anyhow::bail!(
+            return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
                 "arc-node at {} lacks the authenticated durable desktop shutdown protocol; update the managed node before starting so Stop, Update, and rollback can prove its final WAL barrier",
                 binary.display()
-            );
+            )));
         }
         if !binary_supports_flag(&binary, "--desktop-lifecycle-nonce") {
-            anyhow::bail!(
+            return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
                 "arc-node at {} lacks the session-bound desktop namespace handoff; update the managed node before starting so Windows cannot bypass the data-directory durability barrier",
                 binary.display()
-            );
+            )));
         }
         let mut shutdown_control = if supports_desktop_shutdown {
             let mut control = prepare_desktop_shutdown_control(&data_dir)?;
@@ -2198,16 +2399,39 @@ impl NodeManager {
                         .into(),
                 );
             }
-            anyhow::ensure!(
-                !recovery_retry || control.receipt_nonce.is_some(),
-                "automatic recovery launch requires the exact unresolved shutdown receipt"
-            );
+            if recovery_retry && control.receipt_nonce.is_none() {
+                return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
+                    "automatic recovery launch requires the exact unresolved shutdown receipt"
+                )));
+            }
             Some(control)
         } else {
             None
         };
 
-        let (rpc_port, p2p_port) = choose_port_pair(config.rpc_port, config.p2p_port)?;
+        let launch_mode = resolve_managed_compute_launch_mode(
+            config,
+            visible_ram_bytes,
+            recovery_launch,
+            resume_plan.and_then(ManagedLaunchPlan::resume_compute_mode),
+            PRODUCTION_SHARD_COORDINATOR,
+        )?;
+        ensure_binary_supports_compute_mode(&binary, &launch_mode)?;
+
+        let mut launch_plan =
+            ManagedLaunchPlan::capture(config, &validator_keyfile, &binary, &stable_resources)?
+                .with_compute_mode(launch_mode.clone());
+        launch_plan.dropped_model = dropped_model;
+
+        let (rpc_port, p2p_port) = match choose_port_pair(config.rpc_port, config.p2p_port) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.refresh_durability_failure()?;
+                return Err(ManagedLaunchError::Recoverable(
+                    RecoverablePreSpawnError::PortsBusy(error.to_string()),
+                ));
+            }
+        };
         if rpc_port != config.rpc_port {
             push_log(
                 &self.logs,
@@ -2219,14 +2443,6 @@ impl NodeManager {
             )
             .await;
         }
-
-        let launch_mode = resolve_managed_compute_launch_mode(
-            config,
-            visible_ram_bytes,
-            recovery_launch,
-            resume_plan.and_then(ManagedLaunchPlan::resume_compute_mode),
-            PRODUCTION_SHARD_COORDINATOR,
-        )?;
         if recovery_launch && config.model_path.is_some() {
             push_log(
                 &self.logs,
@@ -2284,7 +2500,6 @@ impl NodeManager {
             .arg("--genesis")
             .arg(genesis_file);
 
-        ensure_binary_supports_compute_mode(&binary, &launch_mode)?;
         if keep_awake_during_jobs_for_mode(config, &launch_mode) {
             if binary_supports_flag(&binary, "--prevent-sleep-during-jobs") {
                 cmd.arg("--prevent-sleep-during-jobs");
@@ -2300,11 +2515,6 @@ impl NodeManager {
         }
 
         append_compute_launch_args_for_mode(&mut cmd, config, &launch_mode);
-
-        let mut launch_plan =
-            ManagedLaunchPlan::capture(config, &validator_keyfile, &binary, &stable_resources)?
-                .with_compute_mode(launch_mode.clone());
-        launch_plan.dropped_model = dropped_model;
 
         push_log(
             &self.logs,
@@ -2352,15 +2562,21 @@ impl NodeManager {
         }
         self.stopping
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let mut child = match cmd.spawn() {
+        let mut child = match self.spawn_node_command(&mut cmd) {
             Ok(child) => child,
             Err(error) => {
                 self.refresh_durability_failure()?;
-                return Err(anyhow::anyhow!(
+                let message = format!(
                     "Failed to start arc-node at {}: {}. If this is your first launch, the binary should have been auto-downloaded. Check ~/.arc/bin/arc-node exists and is executable.",
                     binary.display(),
                     error
-                ));
+                );
+                if is_transient_process_spawn_error(&error) {
+                    return Err(ManagedLaunchError::Recoverable(
+                        RecoverablePreSpawnError::ProcessSpawn(message),
+                    ));
+                }
+                return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(message)));
             }
         };
 
@@ -3168,7 +3384,8 @@ impl NodeManager {
                 Some(&restart_plan),
                 false,
             )
-            .await;
+            .await
+            .map_err(ManagedLaunchError::into_anyhow);
         match result {
             Ok(()) => {
                 self.lifecycle_lock = Some(lifecycle_lock);
@@ -7350,6 +7567,49 @@ mod tests {
             self.crash_restart_policy
                 .schedule_after_crash(Instant::now());
         }
+
+        pub(crate) fn enter_fast_crash_recovery_for_test(&mut self, configured: &str) {
+            self.configure_managed_data_dir(configured).unwrap();
+            self.lifecycle_lock = Some(acquire_managed_lifecycle_lock(configured).unwrap());
+            self.desired_running = true;
+            self.crash_restart_policy.restarts_attempted = 0;
+            self.crash_restart_policy
+                .schedule_after_crash(Instant::now());
+        }
+
+        pub(crate) fn retain_lifecycle_lock_for_test(&mut self, configured: &str) {
+            self.configure_managed_data_dir(configured).unwrap();
+            self.lifecycle_lock = Some(acquire_managed_lifecycle_lock(configured).unwrap());
+            self.desired_running = false;
+        }
+
+        pub(crate) fn attach_live_child_for_test(&mut self) {
+            #[cfg(unix)]
+            let child = Command::new("sleep")
+                .arg("60")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn disposable Unix sleep child");
+            #[cfg(windows)]
+            let child = Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn disposable Windows ping child");
+            self.child = Some(child);
+        }
+
+        pub(crate) async fn kill_test_child(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            self.clear_desired_running();
+            self.lifecycle_lock = None;
+            self.active_launch_plan = None;
+        }
     }
 
     #[cfg(unix)]
@@ -7597,6 +7857,695 @@ mod tests {
             .is_some_and(|crash| crash.message.contains("lifecycle lock is unavailable")));
         drop(no_lock);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn reserve_test_port_range() -> (u16, u16, Vec<TcpListener>) {
+        for base in (38_000..58_000).step_by(100) {
+            let mut tcp = Vec::with_capacity(5);
+            let mut udp = Vec::with_capacity(5);
+            let mut ok = true;
+            for i in 0..5u16 {
+                let rpc = base + i * 10;
+                let p2p = base + 1 + i * 10;
+                match (
+                    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, rpc)),
+                    UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, p2p)),
+                ) {
+                    (Ok(t), Ok(u)) => {
+                        tcp.push(t);
+                        udp.push(u);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                drop(udp);
+                return (base, base + 1, tcp);
+            }
+        }
+        panic!("could not reserve a free 5-slot test port range");
+    }
+
+    #[cfg(unix)]
+    fn bind_all_rpc_fallbacks(rpc_port: u16) -> Vec<TcpListener> {
+        (0..5u16)
+            .map(|i| {
+                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, rpc_port + i * 10))
+                    .expect("test RPC fallback port must be bindable")
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn recoverable_crash_fixture(
+        label: &str,
+        rpc_port: u16,
+        p2p_port: u16,
+    ) -> (PathBuf, String, NodeManager, ManagedLaunchPlan) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = resource_test_dir(label);
+        let data = root.join("data-v3");
+        arc_crypto::secret_file::secure_private_directory_tree(&data).unwrap();
+        let configured = data.to_string_lossy().into_owned();
+        let binary = root.join("arc-node-recoverable-fixture");
+        let validator_key = root.join("validator.json");
+        let seeds = root.join("testnet-seeds.txt");
+        let genesis = root.join("genesis.toml");
+        let omit_flags = root.join("omit-flags");
+        let script = format!(
+            "#!/bin/sh\nif [ \"${{1-}}\" = --help ]; then\n  if [ -f \"{}\" ]; then\n    exit 0\n  fi\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce'\n  exit 0\nfi\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/crash-retry-fixture-starts\" ]; then starts=$(cat \"$data_dir/crash-retry-fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-starts\"\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-started\"\nwhile [ ! -f \"$data_dir/.arc-desktop-control/request\" ] || [ ! -f \"$data_dir/crash-retry-fixture-ack-done\" ]; do sleep 0.01; done\nrm -f \"$data_dir/.arc-desktop-control/request\" \"$data_dir/crash-retry-fixture-ack-done\"\nexit 0\n",
+            omit_flags.display()
+        );
+        std::fs::write(&binary, script.as_bytes()).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&validator_key, b"exact validator identity").unwrap();
+        std::fs::write(&seeds, b"seed.example:9001\n").unwrap();
+        std::fs::write(&genesis, b"[chain]\nname='arc-testnet'\n").unwrap();
+        let config = NodeConfig {
+            role: "observer".into(),
+            model_path: None,
+            data_dir: configured.clone(),
+            rpc_port,
+            p2p_port,
+            worker_threads: None,
+            ..NodeConfig::default()
+        };
+        let resources = TestnetResources {
+            seeds_file: Some(seeds),
+            genesis_file: Some(genesis),
+        };
+        let plan =
+            ManagedLaunchPlan::capture(&config, &validator_key, &binary, &resources).unwrap();
+        let mut manager = NodeManager::new();
+        manager.configure_managed_data_dir(&configured).unwrap();
+        manager.update_lifecycle_lock = Some(acquire_managed_lifecycle_lock(&configured).unwrap());
+        manager.update_restart_plan = Some(plan.clone());
+        manager.update_restart_was_desired = true;
+        (root, configured, manager, plan)
+    }
+
+    #[cfg(unix)]
+    fn spawn_recovery_ack_task(
+        configured: &str,
+        plan: &ManagedLaunchPlan,
+        bind_ports_before_ack: Option<u16>,
+    ) -> tokio::task::JoinHandle<Vec<TcpListener>> {
+        let data_path = PathBuf::from(configured);
+        let ack_done = data_path.join("crash-retry-fixture-ack-done");
+        let _ = std::fs::remove_file(&ack_done);
+        let binary_path = plan.binary.path.clone();
+        let genesis_path = plan.genesis.path.clone();
+        let request = data_path
+            .join(DESKTOP_SHUTDOWN_CONTROL_DIR_NAME)
+            .join(DESKTOP_SHUTDOWN_REQUEST_FILE_NAME);
+        tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !request.is_file() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recovery stop must publish its authenticated request");
+            let mut control = prepare_desktop_shutdown_control(&data_path).unwrap();
+            control
+                .bind_receipt_identity(&binary_path, &genesis_path)
+                .unwrap();
+            let token = control.token_bytes().unwrap();
+            let nonce = control.receipt_nonce.unwrap();
+            let executable = control.receipt_executable.clone().unwrap();
+            let genesis = control.receipt_genesis.clone().unwrap();
+            arc_crypto::secret_file::acknowledge_desktop_shutdown_receipt(
+                &control.data_dir,
+                &token,
+                &nonce,
+                &executable,
+                &genesis,
+            )
+            .unwrap();
+            let held_listeners = bind_ports_before_ack
+                .map(bind_all_rpc_fallbacks)
+                .unwrap_or_default();
+            std::fs::write(&ack_done, b"acknowledged").unwrap();
+            held_listeners
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recoverable_spawn_failure_retains_plan_receipt_and_backoff_through_observer_recovery()
+    {
+        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
+        drop(reserved);
+        let (root, configured, mut manager, plan) =
+            recoverable_crash_fixture("recoverable-spawn-backoff", rpc_port, p2p_port);
+        manager.abort_update_relaunch().await.unwrap();
+        wait_for_crash_fixture_start(&configured, 1).await;
+        manager.set_crash_autostart_enabled(true);
+
+        let child = manager.child.as_mut().unwrap();
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        manager.supervise_managed_node().await;
+        assert_eq!(manager.crash_restart_policy.restarts_attempted, 1);
+        assert!(managed_shutdown_recovery_required(&configured).unwrap());
+
+        for expected_fast in 2..=MAX_CRASH_RESTARTS {
+            manager
+                .test_spawn_outcomes
+                .push_back(Err(std::io::ErrorKind::WouldBlock));
+            manager.crash_restart_policy.retry_at = Some(Instant::now());
+            manager.supervise_managed_node().await;
+            assert!(manager.child.is_none());
+            assert!(manager.desired_running);
+            assert!(manager.lifecycle_lock.is_some());
+            assert_eq!(
+                manager.active_launch_plan.as_ref().unwrap().binary.path,
+                plan.binary.path
+            );
+            assert!(acquire_managed_lifecycle_lock(&configured).is_err());
+            assert_eq!(
+                manager.crash_restart_policy.restarts_attempted,
+                expected_fast
+            );
+            assert!(manager.crash_restart_policy.retry_at.is_some());
+            assert!(!manager.slow_crash_wait_pending());
+            assert!(managed_shutdown_recovery_required(&configured).unwrap());
+            assert_eq!(fixture_launches(&configured), "1");
+        }
+
+        manager
+            .test_spawn_outcomes
+            .push_back(Err(std::io::ErrorKind::WouldBlock));
+        manager.crash_restart_policy.retry_at = Some(Instant::now());
+        manager.supervise_managed_node().await;
+        assert!(manager.child.is_none());
+        assert!(manager.desired_running);
+        assert!(manager.slow_crash_wait_pending());
+        assert!(manager.crash_retry_in_secs().is_some());
+        assert!(manager.ordinary_update_boundary_is_fenced());
+        assert!(manager.lifecycle_lock.is_some());
+        assert!(managed_shutdown_recovery_required(&configured).unwrap());
+        assert_eq!(fixture_launches(&configured), "1");
+
+        let ack_task = spawn_recovery_ack_task(&configured, &plan, None);
+        manager.crash_restart_policy.retry_at = Some(Instant::now());
+        manager.supervise_managed_node().await;
+        ack_task.await.unwrap();
+        wait_for_crash_fixture_start(&configured, 3).await;
+        assert!(manager.pid().is_some());
+        assert!(manager.desired_running);
+        assert!(acquire_managed_lifecycle_lock(&configured).is_err());
+
+        let mut child = manager.child.take().unwrap();
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        manager.clear_desired_running();
+        manager.shutdown_control = None;
+        manager.lifecycle_lock = None;
+        manager.active_launch_plan = None;
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recoverable_port_exhaustion_retains_plan_and_recovers_when_ports_free() {
+        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
+        drop(reserved);
+        let (root, configured, mut manager, plan) =
+            recoverable_crash_fixture("recoverable-port-exhaustion", rpc_port, p2p_port);
+        manager.abort_update_relaunch().await.unwrap();
+        wait_for_crash_fixture_start(&configured, 1).await;
+        manager.set_crash_autostart_enabled(true);
+
+        let child = manager.child.as_mut().unwrap();
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        manager.supervise_managed_node().await;
+        assert_eq!(manager.crash_restart_policy.restarts_attempted, 1);
+
+        let busy_listeners = bind_all_rpc_fallbacks(rpc_port);
+        manager.crash_restart_policy.retry_at = Some(Instant::now());
+        manager.supervise_managed_node().await;
+        assert!(manager.child.is_none());
+        assert!(manager.desired_running);
+        assert!(manager.lifecycle_lock.is_some());
+        assert_eq!(
+            manager.active_launch_plan.as_ref().unwrap().binary.path,
+            plan.binary.path
+        );
+        assert_eq!(manager.crash_restart_policy.restarts_attempted, 2);
+        assert!(manager.crash_restart_policy.retry_at.is_some());
+        assert!(managed_shutdown_recovery_required(&configured).unwrap());
+        assert_eq!(fixture_launches(&configured), "1");
+        assert!(manager
+            .crash_info
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|crash| crash.message.contains("all busy across 5 fallbacks")));
+
+        drop(busy_listeners);
+        let ack_task = spawn_recovery_ack_task(&configured, &plan, None);
+        manager.crash_restart_policy.retry_at = Some(Instant::now());
+        manager.supervise_managed_node().await;
+        ack_task.await.unwrap();
+        wait_for_crash_fixture_start(&configured, 3).await;
+        assert!(manager.pid().is_some());
+        assert!(manager.desired_running);
+
+        let mut child = manager.child.take().unwrap();
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        manager.clear_desired_running();
+        manager.shutdown_control = None;
+        manager.lifecycle_lock = None;
+        manager.active_launch_plan = None;
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_observer_recovery_spawn_and_port_failures_retain_plan_and_lease() {
+        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
+        drop(reserved);
+        let (root, configured, mut manager, plan) =
+            recoverable_crash_fixture("post-recovery-recoverable-failures", rpc_port, p2p_port);
+        manager.abort_update_relaunch().await.unwrap();
+        wait_for_crash_fixture_start(&configured, 1).await;
+        manager.set_crash_autostart_enabled(true);
+
+        let child = manager.child.as_mut().unwrap();
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        manager.supervise_managed_node().await;
+        assert_eq!(manager.crash_restart_policy.restarts_attempted, 1);
+
+        manager.test_spawn_outcomes.push_back(Ok(()));
+        manager
+            .test_spawn_outcomes
+            .push_back(Err(std::io::ErrorKind::WouldBlock));
+        let ack_task = spawn_recovery_ack_task(&configured, &plan, None);
+        manager.crash_restart_policy.retry_at = Some(Instant::now());
+        manager.supervise_managed_node().await;
+        ack_task.await.unwrap();
+        assert!(manager.child.is_none());
+        assert!(manager.desired_running);
+        assert!(manager.lifecycle_lock.is_some());
+        assert!(acquire_managed_lifecycle_lock(&configured).is_err());
+        assert_eq!(
+            manager.active_launch_plan.as_ref().unwrap().binary.path,
+            plan.binary.path
+        );
+        assert_eq!(manager.crash_restart_policy.restarts_attempted, 2);
+        assert!(manager.crash_restart_policy.retry_at.is_some());
+        assert!(
+            managed_shutdown_recovery_required(&configured).unwrap(),
+            "post-recovery spawn failure after arming the receipt must require observer recovery again"
+        );
+        assert_eq!(fixture_launches(&configured), "2");
+
+        let ack_task = spawn_recovery_ack_task(&configured, &plan, Some(rpc_port));
+        manager.crash_restart_policy.retry_at = Some(Instant::now());
+        manager.supervise_managed_node().await;
+        let busy_listeners = ack_task.await.unwrap();
+        assert!(manager.child.is_none());
+        assert!(manager.desired_running);
+        assert!(manager.lifecycle_lock.is_some());
+        assert!(acquire_managed_lifecycle_lock(&configured).is_err());
+        assert_eq!(
+            manager.active_launch_plan.as_ref().unwrap().binary.path,
+            plan.binary.path
+        );
+        assert_eq!(manager.crash_restart_policy.restarts_attempted, 3);
+        assert!(manager.crash_restart_policy.retry_at.is_some());
+        assert!(
+            !managed_shutdown_recovery_required(&configured).unwrap(),
+            "post-recovery port exhaustion occurs before arming a new receipt"
+        );
+        assert_eq!(fixture_launches(&configured), "3");
+
+        drop(busy_listeners);
+        manager.crash_restart_policy.retry_at = Some(Instant::now());
+        manager.supervise_managed_node().await;
+        wait_for_crash_fixture_start(&configured, 4).await;
+        assert!(manager.pid().is_some());
+        assert!(manager.desired_running);
+        assert!(acquire_managed_lifecycle_lock(&configured).is_err());
+
+        let mut child = manager.child.take().unwrap();
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        manager.clear_desired_running();
+        manager.shutdown_control = None;
+        manager.lifecycle_lock = None;
+        manager.active_launch_plan = None;
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recoverable_pre_spawn_failures_still_stop_after_five_attempts_when_autostart_is_off() {
+        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
+        drop(reserved);
+        let (root, configured, mut manager, _plan) =
+            recoverable_crash_fixture("recoverable-autostart-off-cap", rpc_port, p2p_port);
+        manager.abort_update_relaunch().await.unwrap();
+        wait_for_crash_fixture_start(&configured, 1).await;
+        manager.set_crash_autostart_enabled(false);
+
+        let child = manager.child.as_mut().unwrap();
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        manager.supervise_managed_node().await;
+        assert_eq!(manager.crash_restart_policy.restarts_attempted, 1);
+
+        for expected in 2..=MAX_CRASH_RESTARTS {
+            manager
+                .test_spawn_outcomes
+                .push_back(Err(std::io::ErrorKind::WouldBlock));
+            manager.crash_restart_policy.retry_at = Some(Instant::now());
+            manager.supervise_managed_node().await;
+            assert!(manager.desired_running);
+            assert!(manager.lifecycle_lock.is_some());
+            assert!(manager.active_launch_plan.is_some());
+            assert_eq!(manager.crash_restart_policy.restarts_attempted, expected);
+            assert!(!manager.slow_crash_wait_pending());
+        }
+
+        manager
+            .test_spawn_outcomes
+            .push_back(Err(std::io::ErrorKind::WouldBlock));
+        manager.crash_restart_policy.retry_at = Some(Instant::now());
+        manager.supervise_managed_node().await;
+        assert!(manager.child.is_none());
+        assert!(!manager.desired_running);
+        assert!(manager.lifecycle_lock.is_none());
+        assert!(manager.active_launch_plan.is_none());
+        assert!(manager.crash_restart_policy.retry_at.is_none());
+        assert!(manager
+            .crash_info
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|crash| crash.message.contains("exhausted")));
+        assert!(managed_shutdown_recovery_required(&configured).unwrap());
+
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fatal_receipt_and_missing_flag_errors_still_stop_crash_restart_even_with_autostart() {
+        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
+        drop(reserved);
+        let (root_a, configured_a, mut manager_a, _plan_a) =
+            recoverable_crash_fixture("fatal-receipt-corrupt", rpc_port, p2p_port);
+        manager_a.abort_update_relaunch().await.unwrap();
+        wait_for_crash_fixture_start(&configured_a, 1).await;
+        manager_a.set_crash_autostart_enabled(true);
+        let child_a = manager_a.child.as_mut().unwrap();
+        child_a.start_kill().unwrap();
+        child_a.wait().await.unwrap();
+        manager_a.supervise_managed_node().await;
+        let receipt_path = Path::new(&configured_a)
+            .join(DESKTOP_SHUTDOWN_CONTROL_DIR_NAME)
+            .join(arc_crypto::secret_file::DESKTOP_SHUTDOWN_RECEIPT_FILE_NAME);
+        std::fs::remove_file(&receipt_path).unwrap();
+        std::fs::create_dir(&receipt_path).unwrap();
+
+        manager_a.crash_restart_policy.retry_at = Some(Instant::now());
+        manager_a.supervise_managed_node().await;
+        assert!(manager_a.child.is_none());
+        assert!(!manager_a.desired_running);
+        assert!(manager_a.lifecycle_lock.is_none());
+        assert!(manager_a.active_launch_plan.is_none());
+        assert!(manager_a.crash_restart_policy.retry_at.is_none());
+        assert!(manager_a
+            .crash_info
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|crash| crash.message.contains("automatic crash recovery stopped")));
+        drop(manager_a);
+        std::fs::remove_dir_all(root_a).unwrap();
+
+        let (rpc_port_b, p2p_port_b, reserved_b) = reserve_test_port_range();
+        drop(reserved_b);
+        let (root_b, _configured_b, mut manager_b, plan_b) =
+            recoverable_crash_fixture("fatal-missing-flag", rpc_port_b, p2p_port_b);
+        std::fs::write(root_b.join("omit-flags"), b"omit").unwrap();
+        let lock_b = manager_b.update_lifecycle_lock.take().unwrap();
+        manager_b.update_restart_plan = None;
+        manager_b.update_restart_was_desired = false;
+        manager_b.lifecycle_lock = Some(lock_b);
+        manager_b.active_launch_plan = Some(plan_b);
+        manager_b.desired_running = true;
+        manager_b.set_crash_autostart_enabled(true);
+        manager_b
+            .crash_restart_policy
+            .schedule_after_crash(Instant::now());
+        manager_b.crash_restart_policy.retry_at = Some(Instant::now());
+        manager_b.supervise_managed_node().await;
+        assert!(manager_b.child.is_none());
+        assert!(!manager_b.desired_running);
+        assert!(manager_b.lifecycle_lock.is_none());
+        assert!(manager_b.active_launch_plan.is_none());
+        assert!(manager_b.crash_restart_policy.retry_at.is_none());
+        assert!(manager_b
+            .crash_info
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|crash| crash
+                .message
+                .contains("cannot load the persistent desktop identity")));
+        drop(manager_b);
+        std::fs::remove_dir_all(root_b).unwrap();
+    }
+
+    #[test]
+    fn process_spawn_error_classifier_allows_only_explicit_transient_failures() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::OutOfMemory,
+            std::io::ErrorKind::ResourceBusy,
+            std::io::ErrorKind::ExecutableFileBusy,
+        ] {
+            let error = std::io::Error::new(kind, "transient spawn error");
+            assert!(is_transient_process_spawn_error(&error), "{kind:?}");
+        }
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::AlreadyExists,
+            std::io::ErrorKind::Other,
+        ] {
+            let error = std::io::Error::new(kind, "permanent spawn error");
+            assert!(!is_transient_process_spawn_error(&error), "{kind:?}");
+        }
+        assert!(is_transient_windows_spawn_raw_os_error(32));
+        assert!(is_transient_windows_spawn_raw_os_error(33));
+        assert!(!is_transient_windows_spawn_raw_os_error(5));
+        assert!(!is_transient_windows_spawn_raw_os_error(2));
+        assert!(!is_transient_windows_spawn_raw_os_error(193));
+
+        #[cfg(unix)]
+        {
+            for code in [
+                libc::EAGAIN,
+                libc::EINTR,
+                libc::ENOMEM,
+                libc::EBUSY,
+                libc::ETXTBSY,
+            ] {
+                let error = std::io::Error::from_raw_os_error(code);
+                assert!(is_transient_process_spawn_error(&error), "errno {code}");
+            }
+            for code in [
+                libc::ENOENT,
+                libc::EINVAL,
+                libc::EACCES,
+                libc::EPERM,
+                libc::ENOEXEC,
+            ] {
+                let error = std::io::Error::from_raw_os_error(code);
+                assert!(!is_transient_process_spawn_error(&error), "errno {code}");
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(is_transient_process_spawn_error(
+                &std::io::Error::from_raw_os_error(32)
+            ));
+            assert!(is_transient_process_spawn_error(
+                &std::io::Error::from_raw_os_error(33)
+            ));
+            assert!(!is_transient_process_spawn_error(
+                &std::io::Error::from_raw_os_error(5)
+            ));
+            assert!(!is_transient_process_spawn_error(
+                &std::io::Error::from_raw_os_error(193)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn is_idle_for_startup_retry_rejects_live_recovery_lease_and_update_states() {
+        let root = resource_test_dir("idle-for-startup-retry");
+        let data = root.join("data-v3");
+        arc_crypto::secret_file::secure_private_directory_tree(&data).unwrap();
+        let configured = data.to_string_lossy().into_owned();
+
+        let mut manager = NodeManager::new();
+        manager.configure_managed_data_dir(&configured).unwrap();
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.enter_fast_crash_recovery_for_test(&configured);
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.clear_desired_running();
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.lifecycle_lock = None;
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.enter_slow_crash_wait_for_test(&configured);
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.cancel_slow_crash_retry();
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.retain_lifecycle_lock_for_test(&configured);
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.lifecycle_lock = None;
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.prepare_fenced_update_relaunch().unwrap();
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.abort_update_relaunch().await.unwrap();
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager
+            .stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!manager.is_idle_for_startup_retry());
+        manager
+            .stopping
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.active_recovery_launch = true;
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.active_recovery_launch = false;
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.update_handoff_started = true;
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.update_handoff_started = false;
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.update_restart_was_desired = true;
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.update_restart_was_desired = false;
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.auto_quiescence = Some(arc_crypto::secret_file::DesktopWorkerQuiescenceRequest {
+            pid: 1,
+            receipt_nonce: [1u8; 32],
+            request_id: [2u8; 32],
+            action: arc_crypto::secret_file::DesktopWorkerQuiescenceAction::Quiesce,
+            timeout_ms: 1_000,
+            lease_deadline_unix_ms: 1_000,
+        });
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.auto_quiescence = None;
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.update_suspended_crash_retry = Some(SuspendedCrashRetry {
+            plan: None,
+            policy: CrashRestartPolicy::default(),
+        });
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.update_suspended_crash_retry = None;
+        assert!(manager.is_idle_for_startup_retry());
+
+        manager.attach_live_child_for_test();
+        assert!(!manager.is_idle_for_startup_retry());
+        manager.kill_test_child().await;
+        assert!(manager.is_idle_for_startup_retry());
+
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fatal_process_spawn_errors_stop_crash_restart_immediately_even_with_autostart() {
+        for (label, kind) in [
+            ("fatal-spawn-not-found", std::io::ErrorKind::NotFound),
+            (
+                "fatal-spawn-permission-denied",
+                std::io::ErrorKind::PermissionDenied,
+            ),
+            (
+                "fatal-spawn-invalid-input",
+                std::io::ErrorKind::InvalidInput,
+            ),
+        ] {
+            let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
+            drop(reserved);
+            let (root, configured, mut manager, _plan) =
+                recoverable_crash_fixture(label, rpc_port, p2p_port);
+            manager.abort_update_relaunch().await.unwrap();
+            wait_for_crash_fixture_start(&configured, 1).await;
+            manager.set_crash_autostart_enabled(true);
+
+            let child = manager.child.as_mut().unwrap();
+            child.start_kill().unwrap();
+            child.wait().await.unwrap();
+            manager.supervise_managed_node().await;
+            assert_eq!(manager.crash_restart_policy.restarts_attempted, 1);
+
+            manager.test_spawn_outcomes.push_back(Err(kind));
+            manager.crash_restart_policy.retry_at = Some(Instant::now());
+            manager.supervise_managed_node().await;
+
+            assert!(manager.child.is_none(), "{label}");
+            assert!(!manager.desired_running, "{label}");
+            assert!(manager.lifecycle_lock.is_none(), "{label}");
+            assert!(manager.active_launch_plan.is_none(), "{label}");
+            assert!(manager.crash_restart_policy.retry_at.is_none(), "{label}");
+            assert_eq!(
+                manager.crash_restart_policy.restarts_attempted, 1,
+                "{label} must fail closed immediately without rescheduling"
+            );
+            assert!(manager
+                .crash_info
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|crash| {
+                    crash.message.contains("automatic crash recovery stopped")
+                        && crash.message.contains("Failed to start arc-node")
+                }));
+            assert!(
+                managed_shutdown_recovery_required(&configured).unwrap(),
+                "{label} must leave the armed shutdown receipt intact"
+            );
+
+            drop(manager);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[tokio::test]
