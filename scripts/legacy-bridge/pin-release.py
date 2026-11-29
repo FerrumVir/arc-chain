@@ -18,8 +18,10 @@ never from memory:
    install.sh, and the model pin from the tag's arc-node TESTNET_MODEL_SHA256.
 
 Usage:
-  pin-release.py --tag v0.8.13 --write   # regenerate the pin file
-  pin-release.py --check                 # recompute and compare (CI)
+  pin-release.py --tag v0.8.13 --write       # regenerate the pin file only
+  pin-release.py --check                     # recompute and compare (CI)
+  pin-release.py --resolve-desktop-tag       # derive or validate desktop_tag
+  pin-release.py --assemble-handoff ...      # assemble verified handoff outputs
 """
 
 from __future__ import annotations
@@ -68,6 +70,22 @@ MAX_ASSET_REDIRECTS = 5
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 GIT_TIMEOUT_SECONDS = 60
 VERIFY_TIMEOUT_SECONDS = 30
+SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+SHA40_RE = re.compile(r"[0-9a-f]{40}\Z")
+HANDOFF_LAUNCHER_ASSETS = (
+    "arc-node-linux-aarch64",
+    "arc-node-linux-x86_64",
+    "arc-node-macos-arm64",
+    "arc-node-macos-x86_64",
+    "arc-node-windows-x86_64.exe",
+)
+HANDOFF_REQUIRED_ASSETS = frozenset((*HANDOFF_LAUNCHER_ASSETS, "latest.json"))
+DESKTOP_UPDATER_PLATFORMS = (
+    "darwin-aarch64",
+    "darwin-x86_64",
+    "linux-x86_64",
+    "windows-x86_64",
+)
 
 
 def env_without_tokens() -> dict[str, str]:
@@ -429,15 +447,253 @@ def build_pins(tag: str, bridge_version: str, previous: dict | None) -> dict:
     }
 
 
-def main() -> int:
+def parse_strict_semver(version: object, label: str) -> tuple[int, int, int]:
+    if not isinstance(version, str):
+        raise ValueError(f"{label} must be a strict X.Y.Z version string, got {version!r}")
+    match = SEMVER_RE.fullmatch(version)
+    if match is None:
+        raise ValueError(f"{label} must be a strict X.Y.Z version string, got {version!r}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def validate_v08_tag(tag: object, label: str) -> str:
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        raise ValueError(f"{label} must be an exact v0.8+ release tag, got {tag!r}")
+    parsed = parse_strict_semver(tag[1:], label)
+    if parsed < (0, 8, 0):
+        raise ValueError(f"{label} must target a v0.8+ release, got {tag!r}")
+    return tag
+
+
+def load_handoff_pins(pins_path: Path) -> dict:
+    if pins_path.is_symlink() or not pins_path.is_file():
+        raise ValueError(f"{pins_path} must be a regular file")
+    if pins_path.stat().st_size > MAX_MANIFEST_BYTES:
+        raise ValueError(f"{pins_path} exceeds {MAX_MANIFEST_BYTES} bytes")
+    pins = json.loads(pins_path.read_text(encoding="utf-8"))
+    if not isinstance(pins, dict):
+        raise ValueError(f"{pins_path} must contain a JSON object")
+    if pins.get("schema") != "arc.legacy-bridge.pins.v1":
+        raise ValueError(f"{pins_path} has unexpected schema {pins.get('schema')!r}")
+    if pins.get("repository") != REPOSITORY:
+        raise ValueError(f"{pins_path} targets another repository {pins.get('repository')!r}")
+    bridge_version = pins.get("bridge_version")
+    parsed_bridge = parse_strict_semver(bridge_version, "bridge_version")
+    if parsed_bridge < (0, 7, 12) or parsed_bridge >= (0, 8, 0):
+        raise ValueError(f"bridge_version must be a v0.7.12+ pre-0.8 version, got {bridge_version!r}")
+    node_release = pins.get("node_release")
+    if not isinstance(node_release, dict):
+        raise ValueError(f"{pins_path} is missing node_release")
+    node_tag = validate_v08_tag(node_release.get("tag"), "node_release.tag")
+    node_version = node_release.get("version")
+    if not isinstance(node_version, str) or node_version != node_tag.removeprefix("v"):
+        raise ValueError(
+            f"node_release.version {node_version!r} does not match node_release.tag {node_tag!r}"
+        )
+    node_commit = node_release.get("commit")
+    if not isinstance(node_commit, str) or SHA40_RE.fullmatch(node_commit) is None:
+        raise ValueError(f"node_release.commit must be 40 lowercase hex characters, got {node_commit!r}")
+    if type(node_release.get("worker_names_privacy_safe")) is not bool:
+        raise ValueError("node_release.worker_names_privacy_safe must be a boolean")
+    return pins
+
+
+def resolve_desktop_tag(pins_path: Path, requested_tag: str | None = None) -> str:
+    pins = load_handoff_pins(pins_path)
+    pinned_tag = pins["node_release"]["tag"]
+    if requested_tag is None or requested_tag == "":
+        return pinned_tag
+    validated = validate_v08_tag(requested_tag, "desktop_tag")
+    if validated != pinned_tag:
+        raise ValueError(
+            f"requested desktop_tag {validated} differs from pinned node release {pinned_tag} in {pins_path.name}; "
+            f"repin crates/arc-legacy-bridge/pins/active.json to {validated} before running handoff "
+            f"or dispatch with desktop_tag={pinned_tag}"
+        )
+    return validated
+
+
+def parse_strict_bool_flag(raw: str, label: str) -> bool:
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    raise ValueError(f"{label} must be 'true' or 'false', got {raw!r}")
+
+
+def validate_desktop_latest_manifest(desktop: object, pinned_tag: str, pinned_version: str) -> tuple[str, str]:
+    if not isinstance(desktop, dict):
+        raise ValueError("desktop latest.json must contain a JSON object")
+    raw_version = desktop.get("version")
+    if not isinstance(raw_version, str):
+        raise ValueError(f"desktop latest.json version must be a string, got {raw_version!r}")
+    desktop_tag = validate_v08_tag("v" + raw_version, "desktop latest.json version")
+    if desktop_tag != pinned_tag or raw_version != pinned_version:
+        raise ValueError(
+            f"desktop release {desktop_tag} differs from pinned node release {pinned_tag}; "
+            f"repin crates/arc-legacy-bridge/pins/active.json to {desktop_tag} "
+            f"or assemble with desktop_tag={pinned_tag}"
+        )
+    platforms = desktop.get("platforms")
+    if not isinstance(platforms, dict):
+        raise ValueError("desktop latest.json must define platforms")
+    expected_prefix = f"{DOWNLOAD_BASE}/{pinned_tag}/"
+    for platform in DESKTOP_UPDATER_PLATFORMS:
+        entry = platforms.get(platform)
+        if not isinstance(entry, dict):
+            raise ValueError(f"desktop latest.json is missing platform {platform}")
+        url = entry.get("url")
+        if not isinstance(url, str) or not url.startswith(expected_prefix):
+            raise ValueError(
+                f"desktop latest.json platform {platform} url {url!r} does not target {expected_prefix}"
+            )
+    return desktop_tag, raw_version
+
+
+def assemble_handoff(
+    pins_path: Path,
+    release_dir: Path,
+    handoff_dir: Path,
+    *,
+    consent_question: bool,
+    source_commit: str,
+    workflow_run: str,
+) -> dict:
+    if type(consent_question) is not bool:
+        raise ValueError("consent_question must be a boolean")
+    if not isinstance(source_commit, str) or SHA40_RE.fullmatch(source_commit) is None:
+        raise ValueError(f"source_commit must be 40 lowercase hex characters, got {source_commit!r}")
+    if not isinstance(workflow_run, str) or not workflow_run.strip() or "\n" in workflow_run or "\r" in workflow_run:
+        raise ValueError("workflow_run must be a non-empty single-line string")
+    pins = load_handoff_pins(pins_path)
+    node_release = pins["node_release"]
+    pinned_tag = node_release["tag"]
+    pinned_version = node_release["version"]
+    privacy_safe = node_release["worker_names_privacy_safe"]
+    if release_dir.is_symlink() or not release_dir.is_dir():
+        raise ValueError(f"release_dir must be a real directory: {release_dir}")
+    latest_path = release_dir / "latest.json"
+    if latest_path.is_symlink() or not latest_path.is_file():
+        raise ValueError(f"missing regular desktop manifest: {latest_path}")
+    if latest_path.stat().st_size > MAX_METADATA_BYTES:
+        raise ValueError(f"desktop manifest exceeds {MAX_METADATA_BYTES} bytes: {latest_path}")
+    desktop = json.loads(latest_path.read_text(encoding="utf-8"))
+    desktop_tag, desktop_version = validate_desktop_latest_manifest(desktop, pinned_tag, pinned_version)
+
+    present_assets: dict[str, str] = {}
+    for path in sorted(release_dir.iterdir()):
+        if path.name == "SHA256SUMS":
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"release asset must be a regular file: {path}")
+        if path.name not in HANDOFF_REQUIRED_ASSETS:
+            raise ValueError(f"unexpected release asset in handoff directory: {path.name}")
+        present_assets[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if set(present_assets) != HANDOFF_REQUIRED_ASSETS:
+        missing = sorted(HANDOFF_REQUIRED_ASSETS - set(present_assets))
+        raise ValueError(f"handoff release directory is missing required assets: {missing}")
+
+    blockers: list[str] = []
+    if not privacy_safe:
+        blockers.append(
+            f"pinned arc-node {pinned_tag} publishes worker hostnames (needs a build with PR #134)"
+        )
+    if not consent_question:
+        blockers.append(f"desktop release {desktop_tag} has no first-launch compute question")
+    provenance = {
+        "schema": "arc.legacy-bridge.handoff.v1",
+        "bridge_tag": "v" + pins["bridge_version"],
+        "source_commit": source_commit,
+        "workflow_run": workflow_run,
+        "pinned_node_release": pinned_tag,
+        "pinned_node_commit": node_release["commit"],
+        "desktop_release": desktop_tag,
+        "assets": present_assets,
+        "eligible_for_latest": not blockers,
+        "blockers": blockers,
+    }
+    notes = (
+        f"ARC Node v{pins['bridge_version']}: bridge from v0.7 to the new network\n\n"
+        "This release exists so installs made by ARC v0.7 can move to the\n"
+        "current network without any manual steps. It is not a v0.7 feature\n"
+        "release.\n\n"
+        "- Headless v0.7 nodes: the daily v0.7 updater installs a small\n"
+        "  launcher as `bin/arc-node`. It leaves the v0.7 data directory exactly\n"
+        f"  as it is, downloads arc-node {pinned_version} pinned by\n"
+        "  tag and SHA-256 after checking the owner-signed release manifest,\n"
+        "  and runs it at stake 0 in a fresh data directory. Compute stays\n"
+        "  off until you opt in with\n"
+        "  `~/.arc/bin/arc-node --legacy-bridge-compute on --download-model`\n"
+        "  (or `--model /path/to/llama-2-7b-chat.Q4_K_M.gguf`).\n"
+        "- Desktop v0.7 apps: starting the node installs the same launcher.\n"
+        f"  Settings > Check for updates installs ARC Node {desktop_version}, which\n"
+        "  asks once whether to keep contributing compute.\n\n"
+        "New installs should use the current v0.8 release and its installer,\n"
+        "not this release.\n"
+    )
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    (handoff_dir / "legacy-bridge-provenance.json").write_text(
+        json.dumps(provenance, indent=2) + "\n", encoding="utf-8"
+    )
+    (handoff_dir / "RELEASE-NOTES.md").write_text(notes, encoding="utf-8")
+    return provenance
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tag", help="exact v0.8 release tag (default: the tag in the current pins)")
     parser.add_argument("--bridge-version", help="bridge release version (default: keep the current one)")
+    parser.add_argument("--pins", type=Path, default=PINS, help="path to legacy bridge pins JSON")
+    parser.add_argument("--requested-desktop-tag", default="", help="explicit workflow_dispatch desktop_tag")
+    parser.add_argument("--release-dir", type=Path, help="staged handoff release directory")
+    parser.add_argument("--handoff-dir", type=Path, help="output directory for provenance and release notes")
+    parser.add_argument("--consent-question", help="whether the verified desktop release carries the consent dialog")
+    parser.add_argument("--source-commit", help="40-hex git commit SHA for handoff provenance")
+    parser.add_argument("--workflow-run", help="run_id/run_attempt identifier for handoff provenance")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--write", action="store_true")
     mode.add_argument("--check", action="store_true")
-    args = parser.parse_args()
-    previous = json.loads(PINS.read_text(encoding="utf-8"))
+    mode.add_argument("--resolve-desktop-tag", action="store_true")
+    mode.add_argument("--assemble-handoff", action="store_true")
+    args = parser.parse_args(argv)
+    if args.resolve_desktop_tag:
+        try:
+            if args.tag or args.bridge_version:
+                raise ValueError("--resolve-desktop-tag does not accept --tag or --bridge-version")
+            print(resolve_desktop_tag(args.pins, args.requested_desktop_tag))
+        except (ValueError, OSError, json.JSONDecodeError) as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.assemble_handoff:
+        try:
+            if args.tag or args.bridge_version:
+                raise ValueError("--assemble-handoff does not accept --tag or --bridge-version")
+            if (
+                args.release_dir is None
+                or args.handoff_dir is None
+                or args.consent_question is None
+                or args.source_commit is None
+                or args.workflow_run is None
+            ):
+                raise ValueError(
+                    "--assemble-handoff requires --release-dir, --handoff-dir, --consent-question, --source-commit, and --workflow-run"
+                )
+            consent_question = parse_strict_bool_flag(args.consent_question, "--consent-question")
+            provenance = assemble_handoff(
+                args.pins,
+                args.release_dir,
+                args.handoff_dir,
+                consent_question=consent_question,
+                source_commit=args.source_commit,
+                workflow_run=args.workflow_run,
+            )
+        except (ValueError, OSError, json.JSONDecodeError) as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
+        print(json.dumps(provenance, indent=2))
+        return 0
+    previous = json.loads(args.pins.read_text(encoding="utf-8"))
     tag = args.tag or previous["node_release"]["tag"]
     subprocess.run(
         ["git", "-C", str(REPO_ROOT), "fetch", "--no-tags", "--depth=1", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
@@ -450,8 +706,9 @@ def main() -> int:
     pins = build_pins(tag, args.bridge_version or previous["bridge_version"], previous)
     rendered = json.dumps(pins, indent=2) + "\n"
     if args.write:
-        PINS.write_text(rendered, encoding="utf-8")
-        print(f"wrote {PINS.relative_to(REPO_ROOT)} for {tag} (privacy-safe worker names: {pins['node_release']['worker_names_privacy_safe']})")
+        args.pins.write_text(rendered, encoding="utf-8")
+        written_label = args.pins.relative_to(REPO_ROOT) if args.pins.is_relative_to(REPO_ROOT) else args.pins
+        print(f"wrote {written_label} for {tag} (privacy-safe worker names: {pins['node_release']['worker_names_privacy_safe']})")
         return 0
     if json.loads(rendered) != previous:
         print("the committed pins differ from what the live release yields:", file=sys.stderr)

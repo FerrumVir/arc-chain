@@ -614,13 +614,25 @@ request-success evidence.
 
 ## Releases and versions
 
-The separate legacy bridge candidate is v0.7.15 and pins the signed v0.8.27
-node release. GitHub's published global Latest remains v0.7.14 until the
-candidate's legacy acceptance and handoff qualify and its publication is
-verified. Modern v0.8 releases must remain non-Latest. The headless acceptance
-runs both a fresh v0.7 install and an existing immutable v0.7.14 bridge; the
-latter checks that the v0.8.13-to-v0.8.27 update preserves the bridge identity,
-data directory, WAL prefix, genesis binding and saved compute opt-out. It also
+The separate legacy bridge candidate is unpublished v0.7.15; it intends the
+signed v0.8.28 node release once v0.8.28 publishes, while `pins/active.json`
+currently remains pinned to v0.8.27. Post-publication repinning requires
+regenerating `pins/active.json` via `pin-release.py --tag v0.8.28 --write`
+(which writes only `pins/active.json`) and separately checking in the authentic
+published v0.8.28 `SHA256SUMS` and `SHA256SUMS.sig` fixtures plus updating
+their Rust `include_bytes!`/assertion references. Automatic handoff runs derive
+`desktop_tag` from `pins/active.json`, and any explicit `desktop_tag` or
+`latest.json` mismatch against `pins/active.json` fails closed before
+fetch/build/signature checks and again at handoff assembly. GitHub's published
+global Latest remains v0.7.14 until the candidate's repin, legacy acceptance,
+handoff, and non-Latest published-asset canary qualify. Modern v0.8 releases
+(including v0.8.28) must remain non-Latest; v0.7 desktop Settings checks will
+see v0.8.28 only after qualified v0.7.15 carrying the v0.8.28 `latest.json` is
+promoted to global Latest. The headless acceptance runs both a fresh v0.7
+install and an existing immutable v0.7.14 bridge; the latter checks that the
+update from v0.8.13 to the pinned node release (currently v0.8.27; v0.8.28 after
+repin) preserves the bridge identity, data directory, WAL prefix, genesis
+binding and saved compute opt-out. It also
 reopens upgraded data with the previous node, recovers through the real updater,
 and qualifies an explicitly opted-in worker against the old 30-second health
 deadline on a remote runner with enough memory. Desktop acceptance exercises
@@ -657,10 +669,12 @@ unavailability, and admission failures preserve `auto` fallback. The
 launched `arc-node` still performs full-file BLAKE3 model verification after
 early `/health` bind before registration or weights (`install.sh` retains full
 `--check-only`); unsupported platforms fail closed before probing or spawning,
-v0.7 Windows desktops remain observer-only until the v0.8 desktop update, and
-the checked-in `v0.8.27` pin lacks `--check-header-only`, so `auto` falls back
-to `--full-integer-worker` until `v0.8.28` is published and repinned. Explicit
-`full` bypasses preflight, and explicit `shard` fails closed.
+and v0.7 Windows desktops remain observer-only until the v0.8 desktop update.
+The intended `v0.8.28` node release supports bounded `--check-header-only`
+qualification, while `pins/active.json` awaits authenticated repinning once
+`v0.8.28` publishes (before repinning, the `v0.8.27` pin lacks
+`--check-header-only` and falls back to `--full-integer-worker` in `auto`).
+Explicit `full` bypasses preflight, and explicit `shard` fails closed.
 The legacy workflow also accepts a published bridge tag and its expected Linux
 x86_64 SHA-256 from the qualified handoff. This separate read-only canary
 checks the immutable non-Latest release against the exact checked-out tag,
