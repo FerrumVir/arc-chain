@@ -162,10 +162,11 @@ class BundleSealingTests(unittest.TestCase):
         self.fail(f"unexpected command: {command}")
 
     def test_seals_before_rebuilding_archive_and_dmg_and_verifies_all_copies(self) -> None:
+        clock = _FakeClock()
         with mock.patch.object(seal, "run", side_effect=self.fake_run):
-            with mock.patch.object(seal.time, "sleep") as sleep_mock:
+            with mock.patch.object(seal, "time", clock):
                 receipt = seal.seal_and_repackage(self.bundle)
-        sleep_mock.assert_not_called()
+        self.assertEqual(clock.sleeps, [])
 
         self.assertEqual(receipt["executable_sha256"], hashlib.sha256(b"fixture executable").hexdigest())
         self.assertNotEqual(self.archive.read_bytes(), b"old archive")
@@ -637,10 +638,9 @@ class BundleSealingTests(unittest.TestCase):
         stdout_capture = io.StringIO()
         stderr_capture = io.StringIO()
         with mock.patch.object(seal, "run", side_effect=transient_verify_then_pass):
-            with mock.patch.object(seal.time, "monotonic", side_effect=clock.monotonic):
-                with mock.patch.object(seal.time, "sleep", side_effect=clock.sleep):
-                    with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture):
-                        receipt = seal.seal_and_repackage(self.bundle)
+            with mock.patch.object(seal, "time", clock):
+                with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture):
+                    receipt = seal.seal_and_repackage(self.bundle)
 
         self.assertEqual(verify_calls, 3)
         self.assertEqual(clock.sleeps, list(seal.DMG_VERIFY_BACKOFF_SECONDS))
@@ -699,11 +699,10 @@ class BundleSealingTests(unittest.TestCase):
 
         stderr_capture = io.StringIO()
         with mock.patch.object(seal, "run", side_effect=always_eagain):
-            with mock.patch.object(seal.time, "monotonic", side_effect=clock.monotonic):
-                with mock.patch.object(seal.time, "sleep", side_effect=clock.sleep):
-                    with contextlib.redirect_stderr(stderr_capture):
-                        with self.assertRaises(seal.CommandFailedError) as ctx:
-                            seal.seal_and_repackage(self.bundle)
+            with mock.patch.object(seal, "time", clock):
+                with contextlib.redirect_stderr(stderr_capture):
+                    with self.assertRaises(seal.CommandFailedError) as ctx:
+                        seal.seal_and_repackage(self.bundle)
 
         err = ctx.exception
         self.assertEqual(verify_calls, seal.DMG_VERIFY_MAX_ATTEMPTS)
@@ -860,10 +859,9 @@ class BundleSealingTests(unittest.TestCase):
                     return self.fake_run(command, env=env, timeout=timeout)
 
                 with mock.patch.object(seal, "run", side_effect=fail_non_verify):
-                    with mock.patch.object(seal.time, "monotonic", side_effect=clock.monotonic):
-                        with mock.patch.object(seal.time, "sleep", side_effect=clock.sleep):
-                            with self.assertRaises(seal.CommandFailedError):
-                                seal.seal_and_repackage(self.bundle)
+                    with mock.patch.object(seal, "time", clock):
+                        with self.assertRaises(seal.CommandFailedError):
+                            seal.seal_and_repackage(self.bundle)
                 self.assertEqual(matched_calls, 1)
                 self.assertEqual(clock.sleeps, [])
                 self.assertEqual(self.archive.read_bytes(), b"old archive")
