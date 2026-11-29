@@ -99,6 +99,17 @@ jobs:
           shared-key: golden-${{ matrix.os }}
       - name: Run golden known-answer vectors
         run: cargo test -p arc-inference --lib --locked golden -- --nocapture
+      - name: Run Curve25519 arithmetic known-answer regression
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -Eeuo pipefail
+          test_name=dalek_regression_tests::rustsec_2026_0620_edwards_vartime_multiscalar_mul_negate_lazy_regression
+          log="$RUNNER_TEMP/curve25519-known-answer.log"
+          cargo test -p arc-crypto --lib --locked "$test_name" -- --exact --nocapture --color never 2>&1 | tee "$log"
+          grep -Fx "test $test_name ... ok" "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
       - name: Clean up self-hosted runner
         if: always() && runner.environment == 'self-hosted'
         shell: bash

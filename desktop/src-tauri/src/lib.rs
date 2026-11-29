@@ -19,6 +19,7 @@ mod rpc_client;
 #[cfg_attr(test, allow(dead_code))]
 mod sharing_awake;
 mod start_fence;
+mod startup_retry;
 mod store;
 mod tray;
 mod types;
@@ -46,7 +47,7 @@ fn next_slow_autostart_retry_delay(current: std::time::Duration) -> std::time::D
     current.saturating_mul(2).min(AUTOSTART_SLOW_MAX_DELAY)
 }
 
-fn autostart_allowed(auto_start: bool, has_identity: bool, fenced: bool) -> bool {
+pub(crate) fn autostart_allowed(auto_start: bool, has_identity: bool, fenced: bool) -> bool {
     auto_start && has_identity && !fenced
 }
 
@@ -62,43 +63,23 @@ fn next_autostart_retry_delay(current: std::time::Duration) -> std::time::Durati
 }
 
 async fn cancellable_autostart_attempt<F>(
-    cancel: &mut tokio::sync::watch::Receiver<()>,
+    guard: &mut startup_retry::StartupRetryGuard,
     attempt: F,
-) -> Option<Result<(), commands::StartupFailure>>
+) -> startup_retry::AttemptOutcome<Result<(), commands::StartupFailure>>
 where
     F: std::future::Future<Output = Result<(), commands::StartupFailure>>,
 {
-    tokio::select! {
-        biased;
-        changed = cancel.changed() => {
-            changed.ok()?;
-            None
-        }
-        result = attempt => Some(result),
-    }
+    guard.run_cancellable(attempt).await
 }
 
 async fn wait_autostart_retry(
-    cancel: &mut tokio::sync::watch::Receiver<()>,
+    guard: &mut startup_retry::StartupRetryGuard,
     wakes: &mut tokio::sync::watch::Receiver<u64>,
     delay: std::time::Duration,
-) -> bool {
-    let mut due = tokio::time::Instant::now() + delay;
-    let mut wakes_open = true;
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.changed() => return false,
-            _ = tokio::time::sleep_until(due) => return true,
-            changed = wakes.changed(), if wakes_open => {
-                if changed.is_ok() {
-                    due = autostart_wake_deadline(due, tokio::time::Instant::now());
-                } else {
-                    wakes_open = false;
-                }
-            }
-        }
-    }
+) -> startup_retry::WaitOutcome {
+    guard
+        .wait_delay(wakes, delay, autostart_wake_deadline)
+        .await
 }
 
 fn durable_legacy_stop_material(
@@ -128,14 +109,70 @@ pub struct AppState {
     pub has_tray: Arc<std::sync::atomic::AtomicBool>,
     pub data_migration_error: Arc<Mutex<Option<start_fence::StartFence>>>,
     pub startup_retry_cancel: tokio::sync::watch::Sender<()>,
+    pub(crate) startup_retry: Arc<startup_retry::StartupRetryController>,
 }
 
 impl AppState {
     pub async fn another_desktop_owns_node(&self) -> bool {
-        matches!(*self.data_migration_error.lock().await, Some(start_fence::StartFence::OtherDesktop))
+        matches!(
+            *self.data_migration_error.lock().await,
+            Some(start_fence::StartFence::OtherDesktop)
+        )
     }
 
     pub fn cancel_startup_retry(&self) {
+        self.startup_retry.cancel();
+        self.startup_retry_cancel.send_replace(());
+    }
+
+    pub(crate) fn arm_startup_retry(&self) -> Option<startup_retry::StartupRetryGuard> {
+        self.startup_retry.try_arm()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_retry_active(&self) -> bool {
+        self.startup_retry.is_active()
+    }
+
+    pub(crate) fn active_startup_retry_generation(&self) -> Option<u64> {
+        self.startup_retry.active_generation()
+    }
+
+    pub(crate) fn suspend_startup_retry_for_update(
+        &self,
+    ) -> Option<startup_retry::StartupRetrySuspendToken> {
+        let token = self.startup_retry.suspend_for_update();
+        self.startup_retry_cancel.send_replace(());
+        token
+    }
+
+    pub(crate) fn suspend_startup_retry_for_update_if_active_generation(
+        &self,
+        expected_generation: u64,
+    ) -> Option<startup_retry::StartupRetrySuspendToken> {
+        let token = self
+            .startup_retry
+            .suspend_for_update_if_active_generation(expected_generation)?;
+        self.startup_retry_cancel.send_replace(());
+        Some(token)
+    }
+
+    pub(crate) fn restore_suspended_startup_retry(&self, autostart_allowed: bool) -> bool {
+        self.startup_retry
+            .restore_after_update_abort(autostart_allowed)
+    }
+
+    pub(crate) fn restore_suspended_startup_retry_token(
+        &self,
+        token: startup_retry::StartupRetrySuspendToken,
+        autostart_allowed: bool,
+    ) -> bool {
+        self.startup_retry
+            .restore_token_after_failed_prepare(token, autostart_allowed)
+    }
+
+    pub(crate) fn commit_update_handoff_startup_retry(&self) {
+        self.startup_retry.commit_update_handoff();
         self.startup_retry_cancel.send_replace(());
     }
 }
@@ -411,8 +448,7 @@ pub fn run() {
     let has_tray = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let data_migration_error = Arc::new(Mutex::new(None));
     let (startup_retry_cancel, _) = tokio::sync::watch::channel(());
-    let mut startup_retry_cancel_receiver = startup_retry_cancel.subscribe();
-    startup_retry_cancel_receiver.borrow_and_update();
+    let startup_retry = Arc::new(startup_retry::StartupRetryController::new());
     let state = AppState {
         node,
         store: store.clone(),
@@ -428,6 +464,7 @@ pub fn run() {
         has_tray: has_tray.clone(),
         data_migration_error: data_migration_error.clone(),
         startup_retry_cancel,
+        startup_retry,
     };
 
     tauri::Builder::default()
@@ -680,7 +717,6 @@ pub fn run() {
                 let Some(state) = handle.try_state::<AppState>() else {
                     return;
                 };
-                let mut startup_cancel = startup_retry_cancel_receiver.clone();
 
                 match commands::probe_local_node_compatibility(
                     &state.http,
@@ -722,11 +758,26 @@ pub fn run() {
                 )
                 .await;
                 let reconciled = reconciliation.is_ok();
+                let (auto_start, has_identity) = {
+                    let store = state.store.lock().await;
+                    (
+                        store.config.as_ref().is_some_and(|config| config.auto_start),
+                        store.identity.is_some(),
+                    )
+                };
                 let mut fence = state.data_migration_error.lock().await;
                 if !matches!(*fence, Some(start_fence::StartFence::MigrationRefused(_))) {
                     *fence = start_fence::after_startup_reconciliation(reconciliation);
                 }
                 let other_desktop = matches!(*fence, Some(start_fence::StartFence::OtherDesktop));
+                let startup_guard = if reconciled
+                    && should_start
+                    && autostart_allowed(auto_start, has_identity, fence.is_some())
+                {
+                    state.arm_startup_retry()
+                } else {
+                    None
+                };
                 drop(fence);
                 if other_desktop {
                     state.has_tray.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -751,56 +802,114 @@ pub fn run() {
                     return;
                 }
 
+                let Some(mut startup_guard) = startup_guard else {
+                    tracing::info!(
+                        "auto-start cancelled or disabled before startup retry loop began"
+                    );
+                    return;
+                };
+
                 let mut retry_delay = AUTOSTART_RETRY_BASE_DELAY;
                 let mut slow_retry_delay = AUTOSTART_SLOW_BASE_DELAY;
                 let mut wakes = wake::subscribe();
                 loop {
-                    if startup_cancel.has_changed().unwrap_or(true) {
-                        tracing::info!("auto-start cancelled by an explicit lifecycle or settings action");
-                        break;
+                    match startup_guard.wait_until_running().await {
+                        startup_retry::LoopDirective::Run => {}
+                        startup_retry::LoopDirective::Cancel => {
+                            tracing::info!(
+                                "auto-start cancelled by an explicit lifecycle or settings action"
+                            );
+                            break;
+                        }
                     }
                     let (auto_start, has_identity) = {
                         let store = state.store.lock().await;
-                        (store.config.as_ref().is_some_and(|config| config.auto_start),
-                            store.identity.is_some())
+                        (
+                            store.config.as_ref().is_some_and(|config| config.auto_start),
+                            store.identity.is_some(),
+                        )
                     };
                     let fenced = state.data_migration_error.lock().await.is_some();
                     if !autostart_allowed(auto_start, has_identity, fenced) {
                         break;
                     }
-                    let Some(outcome) = cancellable_autostart_attempt(
-                        &mut startup_cancel,
+                    match cancellable_autostart_attempt(
+                        &mut startup_guard,
                         commands::autostart_node_inner(&handle, &state),
                     )
-                    .await else {
-                        tracing::info!("auto-start cancelled by an explicit lifecycle or settings action");
-                        break;
-                    };
-                    match outcome {
-                        Ok(()) => {
+                    .await
+                    {
+                        startup_retry::AttemptOutcome::Suspended => {
+                            tracing::info!(
+                                "auto-start paused while an application update is being prepared"
+                            );
+                            continue;
+                        }
+                        startup_retry::AttemptOutcome::Cancelled => {
+                            tracing::info!(
+                                "auto-start cancelled by an explicit lifecycle or settings action"
+                            );
+                            break;
+                        }
+                        startup_retry::AttemptOutcome::Completed(Ok(())) => {
+                            drop(startup_guard);
                             tracing::info!("auto-started arc-node on launch");
                             commands::promote_consented_install_on_startup(&handle, &state).await;
                             break;
                         }
-                        Err(error) if error.is_transient() => {
+                        startup_retry::AttemptOutcome::Completed(Err(error))
+                            if error.is_transient() =>
+                        {
                             tracing::warn!(
                                 %error,
                                 delay_secs = retry_delay.as_secs(),
                                 "auto-start hit a transient release-network failure; retrying"
                             );
-                            if !wait_autostart_retry(&mut startup_cancel, &mut wakes, retry_delay).await {
-                                tracing::info!("auto-start retry cancelled by an explicit lifecycle or settings action");
-                                break;
+                            match wait_autostart_retry(&mut startup_guard, &mut wakes, retry_delay)
+                                .await
+                            {
+                                startup_retry::WaitOutcome::Due => {
+                                    retry_delay = next_autostart_retry_delay(retry_delay);
+                                }
+                                startup_retry::WaitOutcome::Suspended => {
+                                    tracing::info!(
+                                        "auto-start retry paused while an application update is being prepared"
+                                    );
+                                }
+                                startup_retry::WaitOutcome::Cancelled => {
+                                    tracing::info!(
+                                        "auto-start retry cancelled by an explicit lifecycle or settings action"
+                                    );
+                                    break;
+                                }
                             }
-                            retry_delay = next_autostart_retry_delay(retry_delay);
                         }
-                        Err(error) => {
-                            tracing::warn!(%error, delay_secs = slow_retry_delay.as_secs(),
-                                "auto-start failed; waiting before another attempt");
-                            if !wait_autostart_retry(&mut startup_cancel, &mut wakes, slow_retry_delay).await {
-                                break;
+                        startup_retry::AttemptOutcome::Completed(Err(error)) => {
+                            tracing::warn!(
+                                %error,
+                                delay_secs = slow_retry_delay.as_secs(),
+                                "auto-start failed; waiting before another attempt"
+                            );
+                            match wait_autostart_retry(
+                                &mut startup_guard,
+                                &mut wakes,
+                                slow_retry_delay,
+                            )
+                            .await
+                            {
+                                startup_retry::WaitOutcome::Due => {
+                                    slow_retry_delay =
+                                        next_slow_autostart_retry_delay(slow_retry_delay);
+                                }
+                                startup_retry::WaitOutcome::Suspended => {
+                                    tracing::info!(
+                                        "auto-start retry paused while an application update is being prepared"
+                                    );
+                                }
+                                startup_retry::WaitOutcome::Cancelled => {
+                                    break;
+                                }
                             }
-                            slow_retry_delay = next_slow_autostart_retry_delay(slow_retry_delay);
                         }
                     }
                 }
@@ -992,8 +1101,8 @@ mod startup_retry_tests {
             }
         }
 
-        let (cancel, mut receiver) = tokio::sync::watch::channel(());
-        receiver.borrow_and_update();
+        let controller = Arc::new(startup_retry::StartupRetryController::new());
+        let mut guard = controller.try_arm().unwrap();
         let dropped = Arc::new(AtomicUsize::new(0));
         let future_dropped = dropped.clone();
         let attempt = async move {
@@ -1001,36 +1110,41 @@ mod startup_retry_tests {
             std::future::pending::<Result<(), commands::StartupFailure>>().await
         };
         let task =
-            tokio::spawn(
-                async move { cancellable_autostart_attempt(&mut receiver, attempt).await },
-            );
+            tokio::spawn(async move { cancellable_autostart_attempt(&mut guard, attempt).await });
         tokio::task::yield_now().await;
-        cancel.send_replace(());
-        assert!(task.await.unwrap().is_none());
+        controller.cancel();
+        assert!(matches!(
+            task.await.unwrap(),
+            startup_retry::AttemptOutcome::Cancelled
+        ));
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn successful_autostart_attempt_is_delivered_once() {
-        let (_cancel, mut receiver) = tokio::sync::watch::channel(());
-        receiver.borrow_and_update();
+        let controller = Arc::new(startup_retry::StartupRetryController::new());
+        let mut guard = controller.try_arm().unwrap();
         let starts = Arc::new(AtomicUsize::new(0));
         let started = starts.clone();
-        let result = cancellable_autostart_attempt(&mut receiver, async move {
+        let result = cancellable_autostart_attempt(&mut guard, async move {
             started.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
         .await;
-        assert!(matches!(result, Some(Ok(()))));
+        assert!(matches!(
+            result,
+            startup_retry::AttemptOutcome::Completed(Ok(()))
+        ));
         assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_native_wake_interrupts_the_slow_wait_after_network_grace() {
-        let (_cancel, mut cancel_rx) = tokio::sync::watch::channel(());
+        let controller = Arc::new(startup_retry::StartupRetryController::new());
+        let mut guard = controller.try_arm().unwrap();
         let (wakes, mut wake_rx) = tokio::sync::watch::channel(0);
         let task = tokio::spawn(async move {
-            wait_autostart_retry(&mut cancel_rx, &mut wake_rx, AUTOSTART_SLOW_BASE_DELAY).await
+            wait_autostart_retry(&mut guard, &mut wake_rx, AUTOSTART_SLOW_BASE_DELAY).await
         });
         tokio::task::yield_now().await;
         wakes.send_replace(1);
@@ -1039,38 +1153,93 @@ mod startup_retry_tests {
         tokio::task::yield_now().await;
         assert!(!task.is_finished());
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        assert!(task.await.unwrap());
+        assert_eq!(task.await.unwrap(), startup_retry::WaitOutcome::Due);
     }
 
     #[tokio::test(start_paused = true)]
     async fn stop_also_cancels_the_wake_grace_period() {
-        let (cancel, mut cancel_rx) = tokio::sync::watch::channel(());
+        let controller = Arc::new(startup_retry::StartupRetryController::new());
+        let mut guard = controller.try_arm().unwrap();
         let (wakes, mut wake_rx) = tokio::sync::watch::channel(0);
         let task = tokio::spawn(async move {
-            wait_autostart_retry(&mut cancel_rx, &mut wake_rx, AUTOSTART_SLOW_BASE_DELAY).await
+            wait_autostart_retry(&mut guard, &mut wake_rx, AUTOSTART_SLOW_BASE_DELAY).await
         });
         tokio::task::yield_now().await;
         wakes.send_replace(1);
         tokio::task::yield_now().await;
-        cancel.send_replace(());
-        assert!(!task.await.unwrap());
+        controller.cancel();
+        assert_eq!(task.await.unwrap(), startup_retry::WaitOutcome::Cancelled);
     }
 
     #[tokio::test]
     async fn disabling_autostart_cancels_the_retry_delay() {
-        let (cancel, mut receiver) = tokio::sync::watch::channel(());
-        receiver.borrow_and_update();
+        let controller = Arc::new(startup_retry::StartupRetryController::new());
+        let mut guard = controller.try_arm().unwrap();
         let task = tokio::spawn(async move {
             wait_autostart_retry(
-                &mut receiver,
+                &mut guard,
                 &mut wake::subscribe(),
                 std::time::Duration::from_secs(60),
             )
             .await
         });
         tokio::task::yield_now().await;
-        cancel.send_replace(());
-        assert!(!task.await.unwrap());
+        controller.cancel();
+        assert_eq!(task.await.unwrap(), startup_retry::WaitOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn suspending_autostart_attempt_pauses_and_restores_without_cancelling() {
+        struct DropFlag(Arc<AtomicUsize>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let controller = Arc::new(startup_retry::StartupRetryController::new());
+        let mut guard = controller.try_arm().unwrap();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let future_dropped = dropped.clone();
+        let task = tokio::spawn(async move {
+            let outcome = cancellable_autostart_attempt(&mut guard, async move {
+                let _drop_flag = DropFlag(future_dropped);
+                std::future::pending::<Result<(), commands::StartupFailure>>().await
+            })
+            .await;
+            assert!(matches!(outcome, startup_retry::AttemptOutcome::Suspended));
+            guard.wait_until_running().await
+        });
+        tokio::task::yield_now().await;
+        let token = controller.suspend_for_update().unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(!task.is_finished());
+        assert!(controller.restore_token_after_failed_prepare(token, true));
+        assert_eq!(task.await.unwrap(), startup_retry::LoopDirective::Run);
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_suspended_exits_parked_autostart_guard() {
+        let controller = Arc::new(startup_retry::StartupRetryController::new());
+        let mut guard = controller.try_arm().unwrap();
+        let task = tokio::spawn(async move {
+            let outcome = wait_autostart_retry(
+                &mut guard,
+                &mut wake::subscribe(),
+                AUTOSTART_SLOW_BASE_DELAY,
+            )
+            .await;
+            assert_eq!(outcome, startup_retry::WaitOutcome::Suspended);
+            guard.wait_until_running().await
+        });
+        tokio::task::yield_now().await;
+        assert!(controller.suspend_for_update().is_some());
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        controller.cancel();
+        assert_eq!(task.await.unwrap(), startup_retry::LoopDirective::Cancel);
+        assert!(!controller.restore_after_update_abort(true));
     }
 }
 

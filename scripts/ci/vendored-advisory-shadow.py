@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import pathlib
 import re
@@ -33,12 +34,43 @@ class PackageSpec:
 
 
 @dataclasses.dataclass(frozen=True)
+class ExpectedAdvisorySpec:
+    advisory_id: str
+    package: str
+    version: str
+    section: str
+    warning_kind: str | None
+    entry_kind: str | None
+    informational: str | None
+    diagnostic_code: str
+    aliases: tuple[str, ...]
+    patched: tuple[str, ...]
+    unaffected: tuple[str, ...]
+    backport_validator: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class ProfileSpec:
     manifest: str
     packages: tuple[PackageSpec, ...]
-    expected_advisory: str | None = None
-    expected_alias: str | None = None
+    expected_advisories: tuple[ExpectedAdvisorySpec, ...] = ()
 
+
+CURVE25519_ROOT_PACKAGE = PackageSpec(
+    name="curve25519-dalek",
+    version="4.1.3",
+    manifest="vendor/third_party/curve25519-dalek-4.1.3/Cargo.toml",
+    manifest_sha256="ef9a2ca89de6eb3e09adf27478df06d246f27ee025150241e847aff26d78129d",
+    patch_path="vendor/third_party/curve25519-dalek-4.1.3",
+    provenance="vendor/third_party/curve25519-dalek-4.1.3/ARC-PROVENANCE.md",
+    provenance_sha256="a567ca7e73ddff7c446ac4c87719680a3f79b034d40f11edea7dce0bfc76e1a2",
+    archive_sha256="97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
+)
+
+CURVE25519_DESKTOP_PACKAGE = dataclasses.replace(
+    CURVE25519_ROOT_PACKAGE,
+    patch_path="../../vendor/third_party/curve25519-dalek-4.1.3",
+)
 
 ROOT_PACKAGES = (
     PackageSpec(
@@ -71,6 +103,7 @@ ROOT_PACKAGES = (
         provenance_sha256="5209c1e19b3ffaa6ff6b68ab04f4569d9d2685ec1a004d739fc9b0658dd32cc6",
         archive_sha256="4946475adc0af265af8f10aadf4d4a3c64845bcd3801c655bdd81ce5e3ee869b",
     ),
+    CURVE25519_ROOT_PACKAGE,
 )
 
 GLIB_PACKAGE = PackageSpec(
@@ -84,13 +117,47 @@ GLIB_PACKAGE = PackageSpec(
     archive_sha256="233daaf6e83ae6a12a52055f568f9d7cf4671dabb78ff9560ab6da230ce00ee5",
 )
 
+DESKTOP_PACKAGES = (GLIB_PACKAGE, CURVE25519_DESKTOP_PACKAGE)
+
+GLIB_EXPECTED_ADVISORY = ExpectedAdvisorySpec(
+    advisory_id="RUSTSEC-2024-0429",
+    package="glib",
+    version=GLIB_PACKAGE.version,
+    section="warnings",
+    warning_kind="unsound",
+    entry_kind="unsound",
+    informational="unsound",
+    diagnostic_code="unsound",
+    aliases=("GHSA-wrw7-89jp-8q8g",),
+    patched=(">=0.20.0",),
+    unaffected=("<0.15.0",),
+)
+
+CURVE25519_EXPECTED_ADVISORY = ExpectedAdvisorySpec(
+    advisory_id="RUSTSEC-2026-0620",
+    package="curve25519-dalek",
+    version=CURVE25519_ROOT_PACKAGE.version,
+    section="vulnerabilities",
+    warning_kind=None,
+    entry_kind=None,
+    informational=None,
+    diagnostic_code="vulnerability",
+    aliases=(),
+    patched=(">=5.1.0",),
+    unaffected=("<1.1.0",),
+    backport_validator="curve25519",
+)
+
 PROFILES = {
-    "root": ProfileSpec(manifest="Cargo.toml", packages=ROOT_PACKAGES),
+    "root": ProfileSpec(
+        manifest="Cargo.toml",
+        packages=ROOT_PACKAGES,
+        expected_advisories=(CURVE25519_EXPECTED_ADVISORY,),
+    ),
     "desktop": ProfileSpec(
         manifest="desktop/src-tauri/Cargo.toml",
-        packages=(GLIB_PACKAGE,),
-        expected_advisory="RUSTSEC-2024-0429",
-        expected_alias="GHSA-wrw7-89jp-8q8g",
+        packages=DESKTOP_PACKAGES,
+        expected_advisories=(GLIB_EXPECTED_ADVISORY, CURVE25519_EXPECTED_ADVISORY),
     ),
 }
 
@@ -102,7 +169,9 @@ SETTINGS_KEYS = {
     "target_arch",
     "target_os",
 }
-ENTRY_KEYS = {"advisory", "affected", "kind", "package", "versions"}
+VULNERABILITY_ENTRY_KEYS = {"advisory", "affected", "package", "versions"}
+WARNING_ENTRY_KEYS = {"advisory", "affected", "kind", "package", "versions"}
+AFFECTED_KEYS = {"arch", "os", "functions"}
 PACKAGE_KEYS = {"checksum", "dependencies", "name", "replace", "source", "version"}
 ADVISORY_KEYS = {
     "aliases",
@@ -164,7 +233,48 @@ def read_regular(path: pathlib.Path, label: str) -> bytes:
         fail(f"unable to read {label}: {error}")
 
 
+def run_backport_validator(name: str) -> None:
+    if name != "curve25519":
+        fail(f"unsupported backport validator: {name!r}")
+    module_path = pathlib.Path(__file__).resolve().with_name("curve25519_backport.py")
+    if module_path.is_symlink() or not module_path.is_file():
+        fail(f"missing curve25519 backport validator: {module_path}")
+    spec = importlib.util.spec_from_file_location("arc_curve25519_backport", module_path)
+    if spec is None or spec.loader is None:
+        fail(f"unable to load curve25519 backport validator: {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except (ImportError, OSError) as error:
+        fail(f"unable to load curve25519 backport validator: {error}")
+    validation_error = getattr(module, "BackportValidationError", None)
+    validate = getattr(module, "validate_backport", None)
+    if (
+        not (isinstance(validation_error, type) and issubclass(validation_error, BaseException))
+        or not callable(validate)
+    ):
+        fail("curve25519 backport validator interface drifted")
+    try:
+        validate(REPO_ROOT)
+    except validation_error as error:
+        fail(f"curve25519 backport validation failed: {error}")
+
+
 def validate_profile_sources(profile: ProfileSpec) -> None:
+    packages_by_name = {spec.name: spec for spec in profile.packages}
+    seen_expected: set[tuple[str, str]] = set()
+    for advisory_spec in profile.expected_advisories:
+        package_spec = packages_by_name.get(advisory_spec.package)
+        if package_spec is None or package_spec.version != advisory_spec.version:
+            fail(
+                f"expected advisory {advisory_spec.advisory_id} does not match a reviewed package "
+                f"in {profile.manifest}"
+            )
+        key = (advisory_spec.package, advisory_spec.advisory_id)
+        if key in seen_expected:
+            fail(f"duplicate expected advisory configuration for {key!r}")
+        seen_expected.add(key)
+
     profile_manifest_path = REPO_ROOT / profile.manifest
     manifest_bytes = read_regular(profile_manifest_path, "profile Cargo manifest")
     try:
@@ -215,6 +325,13 @@ def validate_profile_sources(profile: ProfileSpec) -> None:
             fail(f"unable to decode {spec.name} provenance: {error}")
         if provenance.count(spec.archive_sha256) != 1:
             fail(f"{spec.name} provenance does not bind exactly one registry archive checksum")
+
+    for validator_name in dict.fromkeys(
+        spec.backport_validator
+        for spec in profile.expected_advisories
+        if spec.backport_validator is not None
+    ):
+        run_backport_validator(validator_name)
 
 
 def replace_exact(value: Any, old: str, new: str) -> Any:
@@ -428,19 +545,29 @@ def report_entries(report: dict[str, Any]) -> list[tuple[str, str | None, dict[s
                 fail("cargo-deny warning item shape drifted")
             entries.append(("warnings", kind, item))
 
-    for _, _, item in entries:
-        if set(item) != ENTRY_KEYS:
+    for section, warning_kind, item in entries:
+        expected_keys = (
+            VULNERABILITY_ENTRY_KEYS if section == "vulnerabilities" else WARNING_ENTRY_KEYS
+        )
+        if set(item) != expected_keys:
             fail("cargo-deny advisory item shape drifted")
         package = item.get("package")
         advisory = item.get("advisory")
         versions = item.get("versions")
+        affected = item.get("affected")
         if not isinstance(package, dict) or set(package) != PACKAGE_KEYS:
             fail("cargo-deny advisory package shape drifted")
         if not isinstance(advisory, dict) or set(advisory) != ADVISORY_KEYS:
             fail("cargo-deny advisory record shape drifted")
         if not isinstance(versions, dict) or set(versions) != VERSIONS_KEYS:
             fail("cargo-deny advisory versions shape drifted")
-        if not isinstance(item.get("kind"), str):
+        if affected is not None and (
+            not isinstance(affected, dict) or not set(affected).issubset(AFFECTED_KEYS)
+        ):
+            fail("cargo-deny advisory affected shape drifted")
+        if section == "warnings" and (
+            not isinstance(item.get("kind"), str) or item["kind"] != warning_kind
+        ):
             fail("cargo-deny advisory kind shape drifted")
         if not isinstance(package.get("name"), str) or not isinstance(package.get("version"), str):
             fail("cargo-deny advisory package identity drifted")
@@ -503,8 +630,20 @@ def load_policy(path: pathlib.Path) -> tuple[dict[str, Any], list[str]]:
     return advisories, ignored
 
 
+def reviewed_advisory_ids() -> set[str]:
+    ids: set[str] = set()
+    for profile in PROFILES.values():
+        for spec in profile.expected_advisories:
+            ids.add(spec.advisory_id)
+            ids.update(spec.aliases)
+    return ids
+
+
 def write_shadow_policy(source: pathlib.Path, destination: pathlib.Path) -> None:
-    load_policy(source)
+    _, ignored = load_policy(source)
+    forbidden = sorted(set(ignored) & reviewed_advisory_ids())
+    if forbidden:
+        fail(f"cargo-deny policy must not suppress reviewed backport advisories: {forbidden}")
     policy = (
         "# Generated by vendored-advisory-shadow.py; do not add suppressions.\n"
         "[graph]\n"
@@ -609,6 +748,7 @@ def verify_report(
     _, policy_ignored = load_policy(deny_path)
     if policy_ignored:
         fail("registry-shadow advisory policy must be suppression-free")
+    _, repo_ignored = load_policy(REPO_ROOT / "deny.toml")
     report = load_report(path)
     entries = report_entries(report)
     if report["lockfile"]["dependency-count"] != len(profile.packages):
@@ -637,7 +777,7 @@ def verify_report(
 
     target_names = {spec.name for spec in profile.packages}
     target_entries: list[tuple[str, str | None, dict[str, Any]]] = []
-    ignored = set(policy_ignored)
+    ignored = set(policy_ignored) | set(repo_ignored)
     for entry in entries:
         advisory = entry[2]["advisory"]
         package = entry[2]["package"]
@@ -651,41 +791,101 @@ def verify_report(
                 f"vendored {package['name']} advisory is hidden by deny.toml: {suppressed}"
             )
 
-    if profile.expected_advisory is None:
+    expected_specs = profile.expected_advisories
+    if not expected_specs:
         if target_entries:
             found = [
                 (entry[2]["package"]["name"], entry[2]["advisory"]["id"])
                 for entry in target_entries
             ]
-            fail(f"root vendored packages have live advisory findings: {found}")
+            fail(f"vendored packages have live advisory findings: {found}")
         if scan_status != 0 or stats["errors"] != 0 or error_diagnostics:
-            fail("clean root registry-shadow scan status drifted")
+            fail("clean registry-shadow scan status drifted")
         return
 
-    if profile.expected_advisory in ignored or profile.expected_alias in ignored:
-        fail("the glib backport advisory must not be suppressed")
-    if len(target_entries) != 1:
-        found = [entry[2]["advisory"].get("id") for entry in target_entries]
-        fail(f"expected exactly {profile.expected_advisory} for glib, found {found}")
-    section, kind, item = target_entries[0]
-    package = item["package"]
-    advisory = item["advisory"]
-    if (section, kind, item.get("kind")) != ("warnings", "unsound", "unsound"):
-        fail("the reviewed glib advisory classification drifted")
-    if package.get("version") != GLIB_PACKAGE.version or package.get("source") != REGISTRY_SOURCE:
-        fail("cargo-deny did not scan the canonical glib 0.18.5 registry identity")
-    if advisory.get("id") != profile.expected_advisory or advisory.get("package") != "glib":
-        fail(f"unexpected glib advisory: {advisory.get('id')!r}")
-    if advisory.get("aliases") != [profile.expected_alias]:
-        fail(f"the reviewed glib advisory aliases drifted: {advisory.get('aliases')!r}")
-    if advisory.get("informational") != "unsound":
-        fail("the reviewed glib advisory metadata drifted")
-    if item.get("versions") != {"patched": [">=0.20.0"], "unaffected": ["<0.15.0"]}:
-        fail(f"the reviewed glib affected-version contract drifted: {item.get('versions')!r}")
-    if scan_status != 1 or stats["errors"] != 1 or len(error_diagnostics) != 1:
-        fail("cargo-deny transitive-unsound registry-shadow status drifted")
-    if error_diagnostics[0].get("code") != "unsound":
-        fail("cargo-deny registry-shadow failed for an unexpected reason")
+    for spec in expected_specs:
+        protected_ids = {spec.advisory_id, *spec.aliases}
+        suppressed = sorted(protected_ids & ignored)
+        if suppressed:
+            fail(f"the {spec.package} backport advisory must not be suppressed: {suppressed}")
+
+    expected_by_key = {(spec.package, spec.advisory_id): spec for spec in expected_specs}
+    matched_keys: set[tuple[str, str]] = set()
+    for section, warning_kind, item in target_entries:
+        package = item["package"]
+        advisory = item["advisory"]
+        key = (package["name"], advisory["id"])
+        spec = expected_by_key.get(key)
+        if spec is None:
+            fail(f"unexpected vendored advisory finding: {package['name']} {advisory['id']}")
+        if key in matched_keys:
+            fail(f"duplicate vendored advisory finding: {package['name']} {advisory['id']}")
+        matched_keys.add(key)
+
+        if (section, warning_kind, item.get("kind")) != (
+            spec.section,
+            spec.warning_kind,
+            spec.entry_kind,
+        ):
+            fail(f"the reviewed {spec.package} advisory classification drifted")
+        if package.get("version") != spec.version or package.get("source") != REGISTRY_SOURCE:
+            fail(
+                f"cargo-deny did not scan the canonical {spec.package} {spec.version} registry identity"
+            )
+        if advisory.get("package") != spec.package:
+            fail(
+                f"unexpected {spec.package} advisory package target: {advisory.get('package')!r}"
+            )
+        if advisory.get("aliases") != list(spec.aliases):
+            fail(
+                f"the reviewed {spec.package} advisory aliases drifted: {advisory.get('aliases')!r}"
+            )
+        if advisory.get("informational") != spec.informational:
+            fail(f"the reviewed {spec.package} advisory metadata drifted")
+        expected_versions = {
+            "patched": list(spec.patched),
+            "unaffected": list(spec.unaffected),
+        }
+        if item.get("versions") != expected_versions:
+            fail(
+                f"the reviewed {spec.package} affected-version contract drifted: {item.get('versions')!r}"
+            )
+
+    missing_keys = sorted(set(expected_by_key) - matched_keys)
+    if missing_keys:
+        fail(f"missing expected reviewed advisory findings: {missing_keys}")
+
+    expected_count = len(expected_specs)
+    if (
+        scan_status != 1
+        or stats["errors"] != expected_count
+        or len(error_diagnostics) != expected_count
+    ):
+        fail("cargo-deny reviewed-backport registry-shadow status drifted")
+
+    expected_diag_triples = sorted(
+        (spec.diagnostic_code, spec.advisory_id, spec.package)
+        for spec in expected_specs
+    )
+    actual_diag_triples: list[tuple[str, str, str]] = []
+    for diag in error_diagnostics:
+        if set(diag) != ADVISORY_DIAGNOSTIC_KEYS:
+            fail("cargo-deny registry-shadow failed with a non-advisory error diagnostic")
+        diag_advisory = diag.get("advisory")
+        if not isinstance(diag_advisory, dict):
+            fail("cargo-deny registry-shadow advisory diagnostic metadata drifted")
+        diag_code = diag.get("code")
+        diag_id = diag_advisory.get("id")
+        diag_package = diag_advisory.get("package")
+        if not all(isinstance(part, str) for part in (diag_code, diag_id, diag_package)):
+            fail("cargo-deny registry-shadow advisory diagnostic identity drifted")
+        actual_diag_triples.append((diag_code, diag_id, diag_package))
+
+    if sorted(actual_diag_triples) != expected_diag_triples:
+        fail(
+            f"cargo-deny registry-shadow error diagnostics drifted: "
+            f"found {sorted(actual_diag_triples)!r}, expected {expected_diag_triples!r}"
+        )
 
 
 def main(argv: list[str]) -> None:

@@ -218,7 +218,10 @@ PY
 }
 
 advisory_shadow_is_explicit_and_fail_closed() {
-    python3 - "$ADVISORY_SHADOW_HELPER" "$VENDORED_GLIB/Cargo.toml" <<'PY'
+    python3 - \
+        "$ADVISORY_SHADOW_HELPER" \
+        "$VENDORED_GLIB/Cargo.toml" \
+        "$REPO_ROOT/vendor/third_party/curve25519-dalek-4.1.3/Cargo.toml" <<'PY'
 import copy
 import json
 import pathlib
@@ -226,13 +229,16 @@ import subprocess
 import sys
 import tempfile
 
-helper, manifest = map(pathlib.Path, sys.argv[1:])
+helper, manifest, curve_manifest = map(pathlib.Path, sys.argv[1:])
 python = sys.executable
 old_id = "path+file:///reviewed/glib-0.18.5#glib@0.18.5"
+curve_old_id = "path+file:///reviewed/curve25519-dalek-4.1.3#curve25519-dalek@4.1.3"
 parent_id = "path+file:///reviewed/arc-desktop#0.8.0"
 registry_source = "registry+https://github.com/rust-lang/crates.io-index"
 registry_id = f"{registry_source}#glib@0.18.5"
+curve_registry_id = f"{registry_source}#curve25519-dalek@4.1.3"
 archive_sha = "233daaf6e83ae6a12a52055f568f9d7cf4671dabb78ff9560ab6da230ce00ee5"
+curve_archive_sha = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
 
 
 def run(*args):
@@ -271,12 +277,21 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
                 "source": None,
                 "checksum": None,
                 "manifest_path": str(manifest),
-            }
+            },
+            {
+                "name": "curve25519-dalek",
+                "version": "4.1.3",
+                "id": curve_old_id,
+                "source": None,
+                "checksum": None,
+                "manifest_path": str(curve_manifest),
+            },
         ],
         "resolve": {
             "root": parent_id,
             "nodes": [
                 {"id": old_id, "deps": []},
+                {"id": curve_old_id, "deps": []},
                 {
                     "id": parent_id,
                     "deps": [
@@ -284,7 +299,12 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
                             "name": "glib",
                             "pkg": old_id,
                             "dep_kinds": [{"kind": None, "target": None}],
-                        }
+                        },
+                        {
+                            "name": "curve25519-dalek",
+                            "pkg": curve_old_id,
+                            "dep_kinds": [{"kind": None, "target": None}],
+                        },
                     ],
                 },
             ],
@@ -296,9 +316,10 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
         run("rewrite-metadata", "desktop", actual_path, shadow_path),
         "canonical registry-shadow rewrite",
     )
-    shadow = json.loads(shadow_path.read_text())
-    package = shadow["packages"][0]
-    if package != {
+    shadow_text = shadow_path.read_text()
+    shadow = json.loads(shadow_text)
+    packages_by_name = {item["name"]: item for item in shadow["packages"]}
+    if len(shadow["packages"]) != 2 or packages_by_name.get("glib") != {
         "name": "glib",
         "version": "0.18.5",
         "id": registry_id,
@@ -306,10 +327,18 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
         "checksum": archive_sha,
         "manifest_path": str(manifest),
         "dependencies": [],
+    } or packages_by_name.get("curve25519-dalek") != {
+        "name": "curve25519-dalek",
+        "version": "4.1.3",
+        "id": curve_registry_id,
+        "source": registry_source,
+        "checksum": curve_archive_sha,
+        "manifest_path": str(curve_manifest),
+        "dependencies": [],
     }:
-        raise SystemExit(f"registry-shadow package identity drifted: {package}")
-    if old_id in shadow_path.read_text():
-        raise SystemExit("registry-shadow metadata retained the local package ID")
+        raise SystemExit(f"registry-shadow package identities drifted: {shadow['packages']}")
+    if old_id in shadow_text or curve_old_id in shadow_text:
+        raise SystemExit("registry-shadow metadata retained a local package ID")
 
     already_registry = copy.deepcopy(metadata)
     already_registry["packages"][0]["source"] = registry_source
@@ -352,8 +381,40 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
         },
         "versions": {"patched": [">=0.20.0"], "unaffected": ["<0.15.0"]},
     }
+    curve_finding = {
+        "advisory": {
+            "aliases": [],
+            "categories": ["crypto-failure"],
+            "collection": "crates",
+            "cvss": None,
+            "date": "2026-11-29",
+            "description": "fixture",
+            "expect-deleted": False,
+            "id": "RUSTSEC-2026-0620",
+            "informational": None,
+            "keywords": [],
+            "license": "CC0-1.0",
+            "package": "curve25519-dalek",
+            "references": [],
+            "related": [],
+            "source": None,
+            "title": "fixture",
+            "url": "https://github.com/dalek-cryptography/curve25519-dalek/issues/934",
+            "withdrawn": None,
+        },
+        "affected": {"arch": ["x86_64"], "os": [], "functions": {}},
+        "package": {
+            "checksum": None,
+            "dependencies": [],
+            "name": "curve25519-dalek",
+            "replace": None,
+            "version": "4.1.3",
+            "source": registry_source,
+        },
+        "versions": {"patched": [">=5.1.0"], "unaffected": ["<1.1.0"]},
+    }
     report = {
-        "lockfile": {"dependency-count": 1},
+        "lockfile": {"dependency-count": 2},
         "settings": {
             "ignore": [],
             "informational_warnings": ["notice", "unmaintained", "unsound"],
@@ -361,13 +422,25 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
             "target_arch": [],
             "target_os": [],
         },
-        "vulnerabilities": [],
+        "vulnerabilities": [curve_finding],
         "warnings": {"unsound": [finding]},
     }
     unsound_error = {
         "fields": {
-            "advisory": {},
+            "advisory": {"id": "RUSTSEC-2024-0429", "package": "glib"},
             "code": "unsound",
+            "graphs": [],
+            "labels": [],
+            "message": "fixture",
+            "notes": [],
+            "severity": "error",
+        },
+        "type": "diagnostic",
+    }
+    curve_error = {
+        "fields": {
+            "advisory": {"id": "RUSTSEC-2026-0620", "package": "curve25519-dalek"},
+            "code": "vulnerability",
             "graphs": [],
             "labels": [],
             "message": "fixture",
@@ -378,36 +451,54 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
     }
     summary = {
         "fields": {
-            "advisories": {"errors": 1, "helps": 0, "notes": 0, "warnings": 0}
+            "advisories": {"errors": 2, "helps": 0, "notes": 0, "warnings": 0}
         },
         "type": "summary",
     }
     deny_path.write_text(
         '[advisories]\nversion = 2\nunsound = "all"\nyanked = "deny"\nignore = []\n'
     )
-    diagnostics_path.write_text(json.dumps(unsound_error) + "\n" + json.dumps(summary) + "\n")
+    diagnostics_path.write_text(
+        json.dumps(unsound_error) + "\n" + json.dumps(curve_error) + "\n" + json.dumps(summary) + "\n"
+    )
     report_path.write_text(json.dumps(report) + "\n")
     require_success(
         run("verify-report", "desktop", report_path, diagnostics_path, deny_path, 1),
         "exact advisory set",
     )
 
-    missing = copy.deepcopy(report)
-    missing["warnings"]["unsound"] = []
+    missing_glib = copy.deepcopy(report)
+    missing_glib["warnings"]["unsound"] = []
+    one_error_summary = copy.deepcopy(summary)
+    one_error_summary["fields"]["advisories"]["errors"] = 1
+    diagnostics_path.write_text(
+        json.dumps(curve_error) + "\n" + json.dumps(one_error_summary) + "\n"
+    )
+    report_path.write_text(json.dumps(missing_glib) + "\n")
+    require_failure(
+        run("verify-report", "desktop", report_path, diagnostics_path, deny_path, 1),
+        "missing reviewed glib advisory",
+    )
+
+    missing_all = copy.deepcopy(report)
+    missing_all["warnings"]["unsound"] = []
+    missing_all["vulnerabilities"] = []
     clean_summary = copy.deepcopy(summary)
     clean_summary["fields"]["advisories"]["errors"] = 0
     diagnostics_path.write_text(json.dumps(clean_summary) + "\n")
-    report_path.write_text(json.dumps(missing) + "\n")
+    report_path.write_text(json.dumps(missing_all) + "\n")
     require_failure(
         run("verify-report", "desktop", report_path, diagnostics_path, deny_path, 0),
-        "missing reviewed advisory",
+        "missing all reviewed desktop advisories",
     )
 
     additional = copy.deepcopy(report)
     extra = copy.deepcopy(finding)
     extra["advisory"]["id"] = "RUSTSEC-2099-0001"
     additional["warnings"]["unsound"].append(extra)
-    diagnostics_path.write_text(json.dumps(unsound_error) + "\n" + json.dumps(summary) + "\n")
+    diagnostics_path.write_text(
+        json.dumps(unsound_error) + "\n" + json.dumps(curve_error) + "\n" + json.dumps(summary) + "\n"
+    )
     report_path.write_text(json.dumps(additional) + "\n")
     require_failure(
         run("verify-report", "desktop", report_path, diagnostics_path, deny_path, 1),
@@ -441,7 +532,12 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
     drifted_diagnostic = copy.deepcopy(unsound_error)
     drifted_diagnostic["fields"]["unexpected"] = True
     diagnostics_path.write_text(
-        json.dumps(drifted_diagnostic) + "\n" + json.dumps(summary) + "\n"
+        json.dumps(drifted_diagnostic)
+        + "\n"
+        + json.dumps(curve_error)
+        + "\n"
+        + json.dumps(summary)
+        + "\n"
     )
     require_failure(
         run("verify-report", "desktop", report_path, diagnostics_path, deny_path, 1),
@@ -449,7 +545,7 @@ with tempfile.TemporaryDirectory(prefix="arc-glib-advisory-shadow.") as temporar
     )
 
     diagnostics_path.write_text(
-        json.dumps(unsound_error) + "\n" + json.dumps(summary) + "\n"
+        json.dumps(unsound_error) + "\n" + json.dumps(curve_error) + "\n" + json.dumps(summary) + "\n"
     )
     require_failure(
         run(

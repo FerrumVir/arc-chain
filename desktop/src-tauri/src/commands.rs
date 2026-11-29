@@ -630,7 +630,7 @@ async fn start_node_transaction(
 }
 
 pub async fn start_node_inner(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    state.startup_retry_cancel.send_replace(());
+    state.cancel_startup_retry();
     let cancel_watch = state.startup_retry_cancel.subscribe();
     require_start_fence(state, StartAccess::Ordinary).await?;
     state.node.lock().await.cancel_slow_crash_retry();
@@ -727,6 +727,21 @@ pub(crate) async fn stop_node_inner(state: &AppState) -> CmdResult<()> {
     node.stop().await.map_err(map_err)
 }
 
+async fn current_autostart_allowed(state: &AppState) -> bool {
+    let (auto_start, has_identity) = {
+        let store = state.store.lock().await;
+        (
+            store
+                .config
+                .as_ref()
+                .is_some_and(|config| config.auto_start),
+            store.identity.is_some(),
+        )
+    };
+    let fenced = state.data_migration_error.lock().await.is_some();
+    crate::autostart_allowed(auto_start, has_identity, fenced)
+}
+
 #[tauri::command]
 pub async fn prepare_update_relaunch(state: State<'_, AppState>) -> CmdResult<()> {
     refuse_update_from_wrong_location()?;
@@ -738,20 +753,33 @@ pub(crate) async fn prepare_update_relaunch_inner(
     state: &AppState,
     boundary: AppUpdateBoundary,
 ) -> CmdResult<()> {
-    if boundary == AppUpdateBoundary::Ordinary {
-        state.cancel_startup_retry();
-    }
-    let mut node = state.node.lock().await;
-    let fenced = boundary == AppUpdateBoundary::Fenced || node.ordinary_update_boundary_is_fenced();
-    let result = if fenced {
-        let prepared = node.prepare_fenced_update_relaunch();
-        if prepared.is_ok() {
-            state.cancel_startup_retry();
-        }
-        prepared
-    } else {
-        node.prepare_update_relaunch().await
+    let (result, suspended_token, fence_held, node_idle) = {
+        let mut node = state.node.lock().await;
+        let mut suspended_token = if boundary == AppUpdateBoundary::Ordinary {
+            state.suspend_startup_retry_for_update()
+        } else {
+            None
+        };
+        let fenced =
+            boundary == AppUpdateBoundary::Fenced || node.ordinary_update_boundary_is_fenced();
+        let result = if fenced {
+            let prepared = node.prepare_fenced_update_relaunch();
+            if prepared.is_ok() {
+                suspended_token =
+                    suspended_token.or_else(|| state.suspend_startup_retry_for_update());
+            }
+            prepared
+        } else {
+            node.prepare_update_relaunch().await
+        };
+        let fence_held = node.refuse_start_during_update().is_err();
+        let node_idle = node.is_idle_for_startup_retry();
+        (result, suspended_token, fence_held, node_idle)
     };
+    if let Some(token) = suspended_token.filter(|_| result.is_err() && !fence_held) {
+        let autostart_allowed = node_idle && current_autostart_allowed(state).await;
+        state.restore_suspended_startup_retry_token(token, autostart_allowed);
+    }
     result
         .map_err(|error| format!("could not establish the native update lifecycle fence: {error}"))
 }
@@ -821,12 +849,13 @@ async fn try_prepare_auto_update_relaunch_with_policy(
     if boundary == AppUpdateBoundary::Fenced || node.ordinary_update_boundary_is_fenced() {
         let prepared = node.prepare_fenced_update_relaunch();
         if prepared.is_ok() {
-            state.cancel_startup_retry();
+            state.suspend_startup_retry_for_update();
         }
         return prepared.map(|()| PrepareResult::Prepared).map_err(|error| {
             format!("automatic update preparation requires a safe abort: {error}")
         });
     }
+    let mut idle_startup_retry_generation = None;
     if node.pid().is_none() {
         let store = state.store.lock().await;
         let Some(config) = store.config.as_ref() else {
@@ -838,16 +867,41 @@ async fn try_prepare_auto_update_relaunch_with_policy(
             return Ok(PrepareResult::busy("Automatic installation is disabled", 0));
         }
         if config.auto_start {
-            *held = None;
-            return Ok(PrepareResult::busy(
-                "The node is stopped while launch-on-start is enabled; keeping your manual stop or recovery state instead of relaunching automatically",
-                0,
-            ));
+            let Some(generation) = state.active_startup_retry_generation() else {
+                *held = None;
+                return Ok(PrepareResult::busy(
+                    "The node is stopped while launch-on-start is enabled; keeping your manual stop or recovery state instead of relaunching automatically",
+                    0,
+                ));
+            };
+            idle_startup_retry_generation = Some(generation);
         }
     }
     let result = node.prepare_auto_update_relaunch().await;
     match &result {
-        Ok(PrepareResult::Prepared) => state.cancel_startup_retry(),
+        Ok(PrepareResult::Prepared) => match idle_startup_retry_generation {
+            Some(generation)
+                if state
+                    .suspend_startup_retry_for_update_if_active_generation(generation)
+                    .is_none() =>
+            {
+                let abort_result = node.abort_update_relaunch().await;
+                if abort_result.is_ok() {
+                    *held = None;
+                }
+                abort_result.map_err(|error| {
+                    format!("automatic update preparation requires a safe abort: {error}")
+                })?;
+                return Ok(PrepareResult::busy(
+                    "The node is stopped while launch-on-start is enabled; keeping your manual stop or recovery state instead of relaunching automatically",
+                    0,
+                ));
+            }
+            Some(_) => {}
+            None => {
+                state.suspend_startup_retry_for_update();
+            }
+        },
         Ok(PrepareResult::Busy { .. }) => {
             *held = None;
         }
@@ -865,7 +919,9 @@ pub(crate) async fn begin_update_handoff_inner(state: &AppState) -> CmdResult<()
     let _requests = state.auto_update_requests.lock().await;
     let mut node = state.node.lock().await;
     node.begin_update_handoff()
-        .map_err(|error| format!("could not commit the native updater handoff: {error}"))
+        .map_err(|error| format!("could not commit the native updater handoff: {error}"))?;
+    state.commit_update_handoff_startup_retry();
+    Ok(())
 }
 
 #[tauri::command]
@@ -875,10 +931,15 @@ pub async fn abort_update_relaunch(state: State<'_, AppState>) -> CmdResult<()> 
 
 pub(crate) async fn abort_update_relaunch_inner(state: &AppState) -> CmdResult<()> {
     let mut requests = state.auto_update_requests.lock().await;
-    let mut node = state.node.lock().await;
-    node.abort_update_relaunch().await.map_err(|error| {
-        format!("could not safely abort the update and restore the prior node state: {error}")
-    })?;
+    let node_idle = {
+        let mut node = state.node.lock().await;
+        node.abort_update_relaunch().await.map_err(|error| {
+            format!("could not safely abort the update and restore the prior node state: {error}")
+        })?;
+        node.is_idle_for_startup_retry()
+    };
+    let autostart_allowed = node_idle && current_autostart_allowed(state).await;
+    state.restore_suspended_startup_retry(autostart_allowed);
     *requests = None;
     Ok(())
 }
@@ -922,10 +983,14 @@ async fn restart_node_transaction(
     if !matches {
         return Ok(());
     }
-    if matches!(target, RestartTarget::RunningNode | RestartTarget::RunningObserver)
-        && node.requires_completed_stop_before_start()
+    if matches!(
+        target,
+        RestartTarget::RunningNode | RestartTarget::RunningObserver
+    ) && node.requires_completed_stop_before_start()
     {
-        return Err("Managed node recovery is still completing; compute will retry afterward.".into());
+        return Err(
+            "Managed node recovery is still completing; compute will retry afterward.".into(),
+        );
     }
     let (cfg, mut recovery_phrase, persisted_address) = {
         let store = state.store.lock().await;
@@ -2036,9 +2101,7 @@ fn inference_client(
     if proxy_policy == InferenceProxyPolicy::AcceptanceDirect {
         builder = builder.no_proxy();
     }
-    builder
-        .build()
-        .map_err(map_err)
+    builder.build().map_err(map_err)
 }
 
 async fn health_ok(http: &reqwest::Client, host: &str, timeout: std::time::Duration) -> bool {
@@ -2050,8 +2113,7 @@ async fn health_ok(http: &reqwest::Client, host: &str, timeout: std::time::Durat
 
 pub(crate) const INFERENCE_PRE_DISPATCH_UNAVAILABLE: &str =
     "ARC_INFERENCE_PRE_DISPATCH_UNAVAILABLE";
-pub(crate) const INFERENCE_POST_OUTCOME_AMBIGUOUS: &str =
-    "ARC_INFERENCE_POST_OUTCOME_AMBIGUOUS";
+pub(crate) const INFERENCE_POST_OUTCOME_AMBIGUOUS: &str = "ARC_INFERENCE_POST_OUTCOME_AMBIGUOUS";
 
 fn inference_pre_dispatch_unavailable(detail: impl std::fmt::Display) -> String {
     format!("{INFERENCE_PRE_DISPATCH_UNAVAILABLE}: {detail}")
@@ -2336,15 +2398,9 @@ async fn run_inference_local_inner(
     }
     let client = inference_client(prompt, max_tokens, InferenceProxyPolicy::Configured)
         .map_err(inference_pre_dispatch_unavailable)?;
-    let mut result = rpc_client::run_inference(
-        &client,
-        &host,
-        prompt,
-        max_tokens,
-        chat_template,
-    )
-    .await
-    .map_err(inference_post_outcome_ambiguous)?;
+    let mut result = rpc_client::run_inference(&client, &host, prompt, max_tokens, chat_template)
+        .await
+        .map_err(inference_post_outcome_ambiguous)?;
     result.served_locally = true;
     pin_community_receipt_route(state, &host, &result).await;
     Ok(result)
@@ -2396,16 +2452,10 @@ async fn run_inference_via_coordinator_inner(
     let host = candidates
         .first()
         .expect("non-empty candidates established above");
-    let mut result = rpc_client::run_inference_consensus(
-        &client,
-        host,
-        prompt,
-        max_tokens,
-        k,
-        chat_template,
-    )
-    .await
-    .map_err(inference_post_outcome_ambiguous)?;
+    let mut result =
+        rpc_client::run_inference_consensus(&client, host, prompt, max_tokens, k, chat_template)
+            .await
+            .map_err(inference_post_outcome_ambiguous)?;
     result.served_locally = *host == local_prefix;
     pin_community_receipt_route(state, host, &result).await;
     Ok(result)
@@ -2417,8 +2467,8 @@ mod inference_retry_tests {
         chain_host, community_receipt_source_is_pinned, inference_client,
         pin_community_receipt_route, run_inference_local_inner,
         run_inference_via_coordinator_direct_inner, run_inference_via_coordinator_inner,
-        ChainHostChoice, InferenceProxyPolicy, COORDINATOR_HOSTS,
-        INFERENCE_POST_OUTCOME_AMBIGUOUS, INFERENCE_PRE_DISPATCH_UNAVAILABLE,
+        ChainHostChoice, InferenceProxyPolicy, COORDINATOR_HOSTS, INFERENCE_POST_OUTCOME_AMBIGUOUS,
+        INFERENCE_PRE_DISPATCH_UNAVAILABLE,
     };
     use crate::types::{InferenceResult, InferenceSettlement};
     use crate::AppState;
@@ -2448,6 +2498,7 @@ mod inference_retry_tests {
             has_tray: Arc::new(AtomicBool::new(false)),
             data_migration_error: Arc::new(Mutex::new(None)),
             startup_retry_cancel: tokio::sync::watch::channel(()).0,
+            startup_retry: Arc::new(crate::startup_retry::StartupRetryController::new()),
         }
     }
 
@@ -2689,13 +2740,11 @@ mod inference_retry_tests {
         post_hits: Arc<AtomicUsize>,
     ) {
         for expected in ["GET /inference/readiness ", "POST /inference/run "] {
-            let (mut stream, _) = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                listener.accept(),
-            )
-            .await
-            .expect("expected request timed out")
-            .expect("accept request");
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("expected request timed out")
+                    .expect("accept request");
             let mut request = vec![0; 16 * 1024];
             let read = stream.read(&mut request).await.expect("read request");
             let head = String::from_utf8_lossy(&request[..read]);
@@ -2719,15 +2768,10 @@ mod inference_retry_tests {
 
     #[tokio::test]
     async fn local_post_reset_is_terminal_after_exactly_one_post() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let post_hits = Arc::new(AtomicUsize::new(0));
-        let server = tokio::spawn(serve_readiness_then_drop_post(
-            listener,
-            post_hits.clone(),
-        ));
+        let server = tokio::spawn(serve_readiness_then_drop_post(listener, post_hits.clone()));
         let state = test_state();
         state.node.lock().await.rpc_port = port;
 
@@ -2742,19 +2786,12 @@ mod inference_retry_tests {
 
     #[tokio::test]
     async fn direct_post_reset_never_probes_or_posts_a_second_candidate() {
-        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first_origin = format!("http://{}", first.local_addr().unwrap());
-        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second_origin = format!("http://{}", second.local_addr().unwrap());
         let post_hits = Arc::new(AtomicUsize::new(0));
-        let server = tokio::spawn(serve_readiness_then_drop_post(
-            first,
-            post_hits.clone(),
-        ));
+        let server = tokio::spawn(serve_readiness_then_drop_post(first, post_hits.clone()));
         let state = test_state();
 
         let error = run_inference_via_coordinator_direct_inner(
@@ -2781,24 +2818,18 @@ mod inference_retry_tests {
 
     #[tokio::test]
     async fn consensus_post_reset_never_posts_a_second_candidate() {
-        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first_origin = format!("http://{}", first.local_addr().unwrap());
-        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second_origin = format!("http://{}", second.local_addr().unwrap());
         let post_hits = Arc::new(AtomicUsize::new(0));
         let counted = post_hits.clone();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                first.accept(),
-            )
-            .await
-            .expect("expected consensus POST timed out")
-            .expect("accept consensus POST");
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), first.accept())
+                    .await
+                    .expect("expected consensus POST timed out")
+                    .expect("accept consensus POST");
             let mut request = vec![0; 16 * 1024];
             let read = stream.read(&mut request).await.expect("read request");
             let head = String::from_utf8_lossy(&request[..read]);
@@ -2847,12 +2878,8 @@ mod inference_retry_tests {
             );
             stream.write_all(response.as_bytes()).await.unwrap();
         });
-        let client = inference_client(
-            "redirect probe",
-            1,
-            InferenceProxyPolicy::AcceptanceDirect,
-        )
-        .unwrap();
+        let client =
+            inference_client("redirect probe", 1, InferenceProxyPolicy::AcceptanceDirect).unwrap();
         let response = client
             .post(format!("http://{source_addr}/inference/run"))
             .body("{}")
@@ -3391,15 +3418,10 @@ async fn run_inference_via_coordinator_direct_inner(
     let client = inference_client(prompt, max_tokens, proxy_policy)
         .map_err(inference_pre_dispatch_unavailable)?;
     let local_prefix = paths::local_host(local_rpc_port(state).await);
-    let mut result = rpc_client::run_inference_remote(
-        &client,
-        &host,
-        prompt,
-        max_tokens,
-        chat_template,
-    )
-    .await
-    .map_err(inference_post_outcome_ambiguous)?;
+    let mut result =
+        rpc_client::run_inference_remote(&client, &host, prompt, max_tokens, chat_template)
+            .await
+            .map_err(inference_post_outcome_ambiguous)?;
     result.served_locally = host == local_prefix;
     pin_community_receipt_route(state, &host, &result).await;
     Ok(result)
@@ -4929,7 +4951,11 @@ pub async fn recommended_tier() -> CmdResult<String> {
 }
 
 pub(crate) fn tier_for_ram_gb(ram_gb: u64) -> &'static str {
-    if ram_gb >= hardware::WORKER_MIN_NOMINAL_RAM_GB { "standard" } else { "none" }
+    if ram_gb >= hardware::WORKER_MIN_NOMINAL_RAM_GB {
+        "standard"
+    } else {
+        "none"
+    }
 }
 
 #[tauri::command]
@@ -5712,9 +5738,7 @@ mod model_download_tests {
 
     #[derive(Clone, Copy)]
     enum Reply {
-        FullThenDrop {
-            send: usize,
-        },
+        FullThenDrop { send: usize },
         Full,
         Partial,
         NotFound,
@@ -7204,8 +7228,16 @@ mod compute_contribution_tests {
 
     #[test]
     fn only_a_setup_that_turns_compute_on_without_a_core_count_takes_the_cap() {
-        assert!(takes_setup_core_default(&config("observer", None, Some(true))));
-        assert!(!takes_setup_core_default(&config("observer", None, Some(false))));
+        assert!(takes_setup_core_default(&config(
+            "observer",
+            None,
+            Some(true)
+        )));
+        assert!(!takes_setup_core_default(&config(
+            "observer",
+            None,
+            Some(false)
+        )));
         assert!(!takes_setup_core_default(&config("observer", None, None)));
         let named = NodeConfig {
             worker_threads: Some(10),
@@ -7634,14 +7666,19 @@ mod start_fence_tests {
         super::update_stored_config(&state, |config| {
             config.compute_consent = Some(true);
             config.role = "worker".into();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let config = super::update_stored_config(&state, super::withdraw_compute_consent)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(config.compute_consent, Some(false));
         assert_eq!(config.role, "observer");
         let saved = crate::store::Store::load_for_owner_probe(directory.path()).unwrap();
         assert_eq!(saved.config.unwrap().compute_consent, Some(false));
-        assert!(require_start_fence(&state, StartAccess::Ordinary).await.is_err());
+        assert!(require_start_fence(&state, StartAccess::Ordinary)
+            .await
+            .is_err());
     }
 
     fn state_with(fence: Option<StartFence>) -> AppState {
@@ -7663,6 +7700,7 @@ mod start_fence_tests {
             has_tray: Arc::new(AtomicBool::new(false)),
             data_migration_error: Arc::new(Mutex::new(fence)),
             startup_retry_cancel: tokio::sync::watch::channel(()).0,
+            startup_retry: Arc::new(crate::startup_retry::StartupRetryController::new()),
         }
     }
 
@@ -8115,10 +8153,28 @@ mod start_fence_tests {
             assert!(body.contains("prepare_fenced_update_relaunch()"), "{name}");
             assert!(!body.contains("require_data_migration_ready"), "{name}");
             let boundary_at = body.find("app_update_boundary(&state)").unwrap();
-            let first_cancel = body.find("state.cancel_startup_retry()").unwrap();
-            assert!(boundary_at < first_cancel, "{name}");
+            let first_suspend = body
+                .find("state.suspend_startup_retry_for_update(")
+                .unwrap();
+            assert!(boundary_at < first_suspend, "{name}");
+            assert!(!body.contains("state.cancel_startup_retry()"), "{name}");
             assert!(body.contains("if prepared.is_ok() {"), "{name}");
         }
+        let manual_prepare = body_between(
+            source,
+            "pub(crate) async fn prepare_update_relaunch_inner(",
+            "pub async fn try_prepare_auto_update_relaunch(",
+        );
+        let node_lock_at = manual_prepare
+            .find("state.node.lock().await")
+            .expect("manual update prepare locks node");
+        let suspend_at = manual_prepare
+            .find("state.suspend_startup_retry_for_update(")
+            .expect("manual update prepare suspends startup retry");
+        assert!(
+            node_lock_at < suspend_at,
+            "prepare_update_relaunch_inner must acquire state.node before suspending startup retry"
+        );
         for (name, start, end) in [
             (
                 "ensure_binary",
@@ -8159,6 +8215,8 @@ mod start_fence_tests {
             for later in [
                 "app_update_boundary(&state)",
                 "state.cancel_startup_retry()",
+                "state.suspend_startup_retry_for_update(",
+                "state.suspend_startup_retry_for_update_if_active_generation(",
                 "state.node.",
                 "state.auto_update_requests",
                 "update_install_policy()",
@@ -8580,5 +8638,642 @@ mod slow_crash_wait_update_tests {
         drop(crate::node_manager::acquire_managed_lifecycle_lock(&configured).unwrap());
         drop(state);
         drop(temp);
+    }
+
+    fn idle_update_state_with_identity(
+        auto_start: bool,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, AppState) {
+        let (temp, app_data, data, state) = idle_update_state(auto_start);
+        {
+            let mut store = state.store.try_lock().unwrap();
+            store.identity = Some(crate::types::Identity {
+                address: format!("0x{}", "11".repeat(32)),
+                public_key: format!("0x{}", "22".repeat(32)),
+                seed_phrase: "startup retry update test phrase".into(),
+                created_at: 1_758_000_000,
+            });
+            store.save_to(&app_data).unwrap();
+        }
+        (temp, app_data, data, state)
+    }
+
+    #[tokio::test]
+    async fn idle_auto_update_rescues_active_startup_retry_and_abort_restores_it() {
+        use crate::auto_update::PrepareResult;
+        use crate::startup_retry::LoopDirective;
+
+        let (temp, _app_data, data, state) = idle_update_state_with_identity(true);
+        let configured = data.to_string_lossy().into_owned();
+        let mut guard = state.arm_startup_retry().unwrap();
+        assert!(state.startup_retry_active());
+        let startup_cancel = state.startup_retry_cancel.subscribe();
+
+        let prepared = prepare_idle_auto_update_for_test(&state, AppUpdateBoundary::Ordinary, true)
+            .await
+            .unwrap();
+        assert_eq!(prepared, PrepareResult::Prepared);
+        assert!(startup_cancel.has_changed().unwrap());
+        assert!(!state.startup_retry_active());
+        assert!(state.auto_update_requests.lock().await.is_some());
+        assert!(state
+            .node
+            .lock()
+            .await
+            .refuse_start_during_update()
+            .is_err());
+        assert!(crate::node_manager::acquire_managed_lifecycle_lock(&configured).is_err());
+
+        let parked = tokio::spawn(async move {
+            let first = guard.wait_until_running().await;
+            (guard, first)
+        });
+        tokio::task::yield_now().await;
+        assert!(!parked.is_finished());
+
+        abort_update_relaunch_inner(&state).await.unwrap();
+        let (mut guard, resumed) = parked.await.unwrap();
+        assert_eq!(resumed, LoopDirective::Run);
+        assert!(state.startup_retry_active());
+        assert!(state.auto_update_requests.lock().await.is_none());
+        assert!(state.node.lock().await.refuse_start_during_update().is_ok());
+        drop(crate::node_manager::acquire_managed_lifecycle_lock(&configured).unwrap());
+
+        let prepared_again =
+            prepare_idle_auto_update_for_test(&state, AppUpdateBoundary::Ordinary, true)
+                .await
+                .unwrap();
+        assert_eq!(prepared_again, PrepareResult::Prepared);
+        assert!(!state.startup_retry_active());
+        let handoff_wait = tokio::spawn(async move { guard.wait_until_running().await });
+        tokio::task::yield_now().await;
+        assert!(!handoff_wait.is_finished());
+
+        begin_update_handoff_inner(&state).await.unwrap();
+        assert_eq!(handoff_wait.await.unwrap(), LoopDirective::Cancel);
+        assert!(!state.startup_retry_active());
+        assert!(abort_update_relaunch_inner(&state).await.is_err());
+        assert!(!state.startup_retry_active());
+        drop(state);
+        drop(temp);
+    }
+
+    #[tokio::test]
+    async fn manual_stop_during_startup_retry_or_prepared_update_blocks_rescue_and_restoration() {
+        use crate::auto_update::PrepareResult;
+        use crate::startup_retry::LoopDirective;
+
+        let (temp_a, _app_data_a, _data_a, state_a) = idle_update_state_with_identity(true);
+        let mut guard_a = state_a.arm_startup_retry().unwrap();
+        assert!(state_a.startup_retry_active());
+        stop_node_inner(&state_a).await.unwrap();
+        assert!(!state_a.startup_retry_active());
+        assert_eq!(guard_a.wait_until_running().await, LoopDirective::Cancel);
+        assert!(state_a.arm_startup_retry().is_none());
+        let busy_after_stop =
+            prepare_idle_auto_update_for_test(&state_a, AppUpdateBoundary::Ordinary, true)
+                .await
+                .unwrap();
+        assert!(matches!(
+            busy_after_stop,
+            PrepareResult::Busy { active_jobs: 0, .. }
+        ));
+        drop(guard_a);
+        drop(state_a);
+        drop(temp_a);
+
+        let (temp_b, _app_data_b, _data_b, state_b) = idle_update_state_with_identity(true);
+        let mut guard_b = state_b.arm_startup_retry().unwrap();
+        let prepared =
+            prepare_idle_auto_update_for_test(&state_b, AppUpdateBoundary::Ordinary, true)
+                .await
+                .unwrap();
+        assert_eq!(prepared, PrepareResult::Prepared);
+        let parked = tokio::spawn(async move { guard_b.wait_until_running().await });
+        tokio::task::yield_now().await;
+        assert!(!parked.is_finished());
+
+        state_b.cancel_startup_retry();
+        assert_eq!(parked.await.unwrap(), LoopDirective::Cancel);
+        abort_update_relaunch_inner(&state_b).await.unwrap();
+        assert!(!state_b.startup_retry_active());
+        assert!(state_b.arm_startup_retry().is_none());
+        let busy_after_abort =
+            prepare_idle_auto_update_for_test(&state_b, AppUpdateBoundary::Ordinary, true)
+                .await
+                .unwrap();
+        assert!(matches!(
+            busy_after_abort,
+            PrepareResult::Busy { active_jobs: 0, .. }
+        ));
+        drop(state_b);
+        drop(temp_b);
+    }
+
+    #[tokio::test]
+    async fn active_startup_retry_auto_update_still_enforces_lock_owner_and_symlink_guards() {
+        use crate::auto_update::PrepareResult;
+        use fs2::FileExt as _;
+
+        let (temp, _app_data, data, state) = idle_update_state_with_identity(true);
+        let configured = data.to_string_lossy().into_owned();
+        let _guard = state.arm_startup_retry().unwrap();
+        let startup_cancel = state.startup_retry_cancel.subscribe();
+
+        let node_lock_path = data.join(".arc-node.lock");
+        arc_crypto::secret_file::durably_publish_new_private(
+            &node_lock_path,
+            b"schema=arc.node.data-lock.v1\npid=1\n",
+        )
+        .unwrap();
+        let node_lock = arc_crypto::secret_file::open_private_read_write(&node_lock_path).unwrap();
+        node_lock.try_lock_exclusive().unwrap();
+        let data_busy =
+            prepare_idle_auto_update_for_test(&state, AppUpdateBoundary::Ordinary, true)
+                .await
+                .unwrap();
+        assert!(matches!(
+            data_busy,
+            PrepareResult::Busy { active_jobs: 0, .. }
+        ));
+        assert!(state.startup_retry_active());
+        assert!(!startup_cancel.has_changed().unwrap());
+        assert!(state.auto_update_requests.lock().await.is_none());
+        fs2::FileExt::unlock(&node_lock).unwrap();
+        drop(node_lock);
+
+        let owner_lock = crate::node_manager::acquire_managed_lifecycle_lock(&configured).unwrap();
+        let owner_busy =
+            prepare_idle_auto_update_for_test(&state, AppUpdateBoundary::Ordinary, true)
+                .await
+                .unwrap();
+        assert!(matches!(
+            owner_busy,
+            PrepareResult::Busy { active_jobs: 0, .. }
+        ));
+        assert!(state.startup_retry_active());
+        assert!(!startup_cancel.has_changed().unwrap());
+        assert!(state.auto_update_requests.lock().await.is_none());
+        drop(owner_lock);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let link_root = tempfile::tempdir().unwrap();
+            let canonical_link_root = link_root.path().canonicalize().unwrap();
+            let outside = canonical_link_root.join("outside");
+            arc_crypto::secret_file::secure_private_directory_tree(&outside).unwrap();
+            let linked_data = canonical_link_root.join("linked-data");
+            let linked_state = super::inference_retry_tests::test_state();
+            {
+                let mut store = linked_state.store.try_lock().unwrap();
+                store.config = Some(NodeConfig {
+                    data_dir: linked_data.to_string_lossy().into_owned(),
+                    auto_start: true,
+                    auto_update: true,
+                    auto_install_updates: true,
+                    ..NodeConfig::default()
+                });
+                store.identity = Some(crate::types::Identity {
+                    address: format!("0x{}", "33".repeat(32)),
+                    public_key: format!("0x{}", "44".repeat(32)),
+                    seed_phrase: "symlink guard test phrase".into(),
+                    created_at: 1_758_000_000,
+                });
+            }
+            linked_state
+                .node
+                .try_lock()
+                .unwrap()
+                .configure_managed_data_dir(&linked_data.to_string_lossy())
+                .unwrap();
+            symlink(&outside, &linked_data).unwrap();
+            let _linked_guard = linked_state.arm_startup_retry().unwrap();
+            let link_error =
+                prepare_idle_auto_update_for_test(&linked_state, AppUpdateBoundary::Ordinary, true)
+                    .await
+                    .unwrap_err();
+            assert!(link_error.contains("linked/non-directory"), "{link_error}");
+            assert!(linked_state.startup_retry_active());
+            abort_update_relaunch_inner(&linked_state).await.unwrap();
+            assert!(linked_state.startup_retry_active());
+            drop(_linked_guard);
+            drop(linked_state);
+            drop(link_root);
+        }
+
+        drop(_guard);
+        drop(state);
+        drop(temp);
+    }
+
+    #[tokio::test]
+    async fn post_fatal_stop_with_clear_receipt_and_inactive_startup_retry_stays_busy() {
+        use crate::auto_update::PrepareResult;
+
+        let (temp, _app_data, _data, state) = idle_update_state_with_identity(true);
+        let guard = state.arm_startup_retry().unwrap();
+        drop(guard);
+        assert!(!state.startup_retry_active());
+        let startup_cancel = state.startup_retry_cancel.subscribe();
+
+        let result = prepare_idle_auto_update_for_test(&state, AppUpdateBoundary::Ordinary, true)
+            .await
+            .unwrap();
+        assert!(matches!(result, PrepareResult::Busy { active_jobs: 0, .. }));
+        assert!(!startup_cancel.has_changed().unwrap());
+        assert!(state.auto_update_requests.lock().await.is_none());
+        drop(state);
+        drop(temp);
+    }
+
+    #[tokio::test]
+    async fn failed_manual_update_prepare_restores_active_retry_and_abort_never_fabricates_intent()
+    {
+        use crate::startup_retry::LoopDirective;
+
+        let (temp, _app_data, data, state) = idle_update_state_with_identity(true);
+        let configured = data.to_string_lossy().into_owned();
+        let mut guard = state.arm_startup_retry().unwrap();
+        let owner_lock = crate::node_manager::acquire_managed_lifecycle_lock(&configured).unwrap();
+        let error = prepare_update_relaunch_inner(&state, AppUpdateBoundary::Ordinary)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("could not establish the native update lifecycle fence"),
+            "{error}"
+        );
+        assert!(state.startup_retry_active());
+        assert_eq!(guard.wait_until_running().await, LoopDirective::Run);
+        drop(owner_lock);
+
+        prepare_update_relaunch_inner(&state, AppUpdateBoundary::Ordinary)
+            .await
+            .unwrap();
+        assert!(!state.startup_retry_active());
+        state.store.lock().await.config.as_mut().unwrap().auto_start = false;
+        abort_update_relaunch_inner(&state).await.unwrap();
+        assert!(!state.startup_retry_active());
+        assert_eq!(guard.wait_until_running().await, LoopDirective::Cancel);
+        drop(guard);
+        drop(state);
+        drop(temp);
+
+        let (temp_idle, _app_data_idle, _data_idle, state_idle) =
+            idle_update_state_with_identity(true);
+        assert!(!state_idle.startup_retry_active());
+        prepare_update_relaunch_inner(&state_idle, AppUpdateBoundary::Ordinary)
+            .await
+            .unwrap();
+        abort_update_relaunch_inner(&state_idle).await.unwrap();
+        assert!(!state_idle.startup_retry_active());
+        drop(state_idle);
+        drop(temp_idle);
+    }
+
+    #[tokio::test]
+    async fn cancellation_race_before_arm_refuses_startup_retry_and_keeps_idle_update_busy() {
+        use crate::auto_update::PrepareResult;
+
+        let (temp, _app_data, _data, state) = idle_update_state_with_identity(true);
+        state.cancel_startup_retry();
+        assert!(state.arm_startup_retry().is_none());
+        assert!(!state.startup_retry_active());
+        let result = prepare_idle_auto_update_for_test(&state, AppUpdateBoundary::Ordinary, true)
+            .await
+            .unwrap();
+        assert!(matches!(result, PrepareResult::Busy { active_jobs: 0, .. }));
+        drop(state);
+        drop(temp);
+    }
+
+    #[tokio::test]
+    async fn failed_prepare_and_abort_never_restore_startup_retry_when_node_is_not_idle() {
+        use crate::startup_retry::LoopDirective;
+
+        let (temp_fast_prep, _app_a, data_a, state_fast_prep) =
+            idle_update_state_with_identity(true);
+        state_fast_prep
+            .node
+            .lock()
+            .await
+            .enter_fast_crash_recovery_for_test(&data_a.to_string_lossy());
+        let mut guard_fast_prep = state_fast_prep.arm_startup_retry().unwrap();
+        let error = prepare_update_relaunch_inner(&state_fast_prep, AppUpdateBoundary::Ordinary)
+            .await
+            .unwrap_err();
+        assert!(error.contains("crash recovery is pending"), "{error}");
+        assert!(!state_fast_prep.startup_retry_active());
+        assert_eq!(
+            guard_fast_prep.wait_until_running().await,
+            LoopDirective::Cancel
+        );
+        drop(guard_fast_prep);
+        drop(state_fast_prep);
+        drop(temp_fast_prep);
+
+        let (temp_fast_abort, _app_b, data_b, state_fast_abort) =
+            idle_update_state_with_identity(true);
+        let mut guard_fast_abort = state_fast_abort.arm_startup_retry().unwrap();
+        assert!(state_fast_abort
+            .suspend_startup_retry_for_update()
+            .is_some());
+        state_fast_abort
+            .node
+            .lock()
+            .await
+            .enter_fast_crash_recovery_for_test(&data_b.to_string_lossy());
+        abort_update_relaunch_inner(&state_fast_abort)
+            .await
+            .unwrap();
+        assert!(!state_fast_abort.startup_retry_active());
+        assert_eq!(
+            guard_fast_abort.wait_until_running().await,
+            LoopDirective::Cancel
+        );
+        drop(guard_fast_abort);
+        drop(state_fast_abort);
+        drop(temp_fast_abort);
+
+        let (temp_lease_prep, _app_c, data_c, state_lease_prep) =
+            idle_update_state_with_identity(true);
+        {
+            let mut node = state_lease_prep.node.lock().await;
+            node.retain_lifecycle_lock_for_test(&data_c.to_string_lossy());
+            node.block_legacy_windows_reconciliation("simulated legacy refusal");
+        }
+        let mut guard_lease_prep = state_lease_prep.arm_startup_retry().unwrap();
+        assert!(
+            prepare_update_relaunch_inner(&state_lease_prep, AppUpdateBoundary::Ordinary)
+                .await
+                .is_err()
+        );
+        assert!(!state_lease_prep.startup_retry_active());
+        assert_eq!(
+            guard_lease_prep.wait_until_running().await,
+            LoopDirective::Cancel
+        );
+        drop(guard_lease_prep);
+        drop(state_lease_prep);
+        drop(temp_lease_prep);
+
+        let (temp_lease_abort, _app_d, data_d, state_lease_abort) =
+            idle_update_state_with_identity(true);
+        let mut guard_lease_abort = state_lease_abort.arm_startup_retry().unwrap();
+        assert!(state_lease_abort
+            .suspend_startup_retry_for_update()
+            .is_some());
+        state_lease_abort
+            .node
+            .lock()
+            .await
+            .retain_lifecycle_lock_for_test(&data_d.to_string_lossy());
+        abort_update_relaunch_inner(&state_lease_abort)
+            .await
+            .unwrap();
+        assert!(!state_lease_abort.startup_retry_active());
+        assert_eq!(
+            guard_lease_abort.wait_until_running().await,
+            LoopDirective::Cancel
+        );
+        drop(guard_lease_abort);
+        drop(state_lease_abort);
+        drop(temp_lease_abort);
+
+        let (temp_live_prep, _app_e, _data_e, state_live_prep) =
+            idle_update_state_with_identity(true);
+        state_live_prep
+            .node
+            .lock()
+            .await
+            .attach_live_child_for_test();
+        let mut guard_live_prep = state_live_prep.arm_startup_retry().unwrap();
+        assert!(
+            prepare_update_relaunch_inner(&state_live_prep, AppUpdateBoundary::Ordinary)
+                .await
+                .is_err()
+        );
+        assert!(!state_live_prep.startup_retry_active());
+        assert_eq!(
+            guard_live_prep.wait_until_running().await,
+            LoopDirective::Cancel
+        );
+        state_live_prep.node.lock().await.kill_test_child().await;
+        drop(guard_live_prep);
+        drop(state_live_prep);
+        drop(temp_live_prep);
+
+        let (temp_live_abort, _app_f, _data_f, state_live_abort) =
+            idle_update_state_with_identity(true);
+        let mut guard_live_abort = state_live_abort.arm_startup_retry().unwrap();
+        assert!(state_live_abort
+            .suspend_startup_retry_for_update()
+            .is_some());
+        state_live_abort
+            .node
+            .lock()
+            .await
+            .attach_live_child_for_test();
+        abort_update_relaunch_inner(&state_live_abort)
+            .await
+            .unwrap();
+        assert!(!state_live_abort.startup_retry_active());
+        assert_eq!(
+            guard_live_abort.wait_until_running().await,
+            LoopDirective::Cancel
+        );
+        state_live_abort.node.lock().await.kill_test_child().await;
+        drop(guard_live_abort);
+        drop(state_live_abort);
+        drop(temp_live_abort);
+
+        let (temp_idle, _app_g, _data_g, state_idle) = idle_update_state_with_identity(true);
+        assert!(state_idle.node.lock().await.is_idle_for_startup_retry());
+        let mut guard_idle = state_idle.arm_startup_retry().unwrap();
+        prepare_update_relaunch_inner(&state_idle, AppUpdateBoundary::Ordinary)
+            .await
+            .unwrap();
+        assert!(!state_idle.startup_retry_active());
+        let waiter = tokio::spawn(async move {
+            let directive = guard_idle.wait_until_running().await;
+            (guard_idle, directive)
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        abort_update_relaunch_inner(&state_idle).await.unwrap();
+        let (_guard_idle, directive) = waiter.await.unwrap();
+        assert_eq!(directive, LoopDirective::Run);
+        assert!(state_idle.startup_retry_active());
+        drop(state_idle);
+        drop(temp_idle);
+    }
+
+    #[tokio::test]
+    async fn update_prepare_cancels_external_download_lease_without_scheduler_assumptions() {
+        use crate::startup_retry::{AttemptOutcome, LoopDirective};
+        use std::sync::Arc;
+
+        let (_temp, _app_data, data, state) = idle_update_state_with_identity(true);
+        let mut guard = state.arm_startup_retry().unwrap();
+        let lease =
+            crate::node_manager::acquire_managed_lifecycle_lock(&data.to_string_lossy()).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let attempt_entered = Arc::clone(&entered);
+        let startup_task = tokio::spawn(async move {
+            let outcome = guard
+                .run_cancellable(async move {
+                    let _lease = lease;
+                    attempt_entered.notify_one();
+                    std::future::pending::<()>().await;
+                })
+                .await;
+            (guard, outcome)
+        });
+        entered.notified().await;
+
+        let prepared = prepare_update_relaunch_inner(&state, AppUpdateBoundary::Ordinary).await;
+        let (mut guard, outcome) = startup_task.await.unwrap();
+        assert_eq!(outcome, AttemptOutcome::Suspended);
+        if prepared.is_err() {
+            assert!(state.startup_retry_active());
+            assert!(state.node.lock().await.is_idle_for_startup_retry());
+            prepare_update_relaunch_inner(&state, AppUpdateBoundary::Ordinary)
+                .await
+                .unwrap();
+        }
+        assert!(!state.startup_retry_active());
+        assert!(state
+            .node
+            .lock()
+            .await
+            .refuse_start_during_update()
+            .is_err());
+        abort_update_relaunch_inner(&state).await.unwrap();
+        assert!(state.startup_retry_active());
+        assert_eq!(guard.wait_until_running().await, LoopDirective::Run);
+    }
+
+    #[tokio::test]
+    async fn prepare_update_relaunch_waits_for_node_lock_before_suspending_and_interrupts_downloads(
+    ) {
+        use crate::startup_retry::{AttemptOutcome, LoopDirective};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        struct DropPhase {
+            phase: Arc<AtomicUsize>,
+            dropped_phase: Arc<AtomicUsize>,
+        }
+        impl Drop for DropPhase {
+            fn drop(&mut self) {
+                self.dropped_phase
+                    .store(self.phase.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+        }
+
+        let (temp, _app_data, _data, state) = idle_update_state_with_identity(true);
+        let state = Arc::new(state);
+        let mut guard = state.arm_startup_retry().unwrap();
+        let entered_node = Arc::new(Notify::new());
+        let release_node = Arc::new(Notify::new());
+        let phase = Arc::new(AtomicUsize::new(1));
+        let dropped_phase = Arc::new(AtomicUsize::new(0));
+
+        let attempt_state = Arc::clone(&state);
+        let attempt_entered = Arc::clone(&entered_node);
+        let attempt_release = Arc::clone(&release_node);
+        let attempt_phase = Arc::clone(&phase);
+        let attempt_dropped = Arc::clone(&dropped_phase);
+        let startup_task = tokio::spawn(async move {
+            let outcome = guard
+                .run_cancellable(async move {
+                    let _drop = DropPhase {
+                        phase: Arc::clone(&attempt_phase),
+                        dropped_phase: attempt_dropped,
+                    };
+                    let _node = attempt_state.node.lock().await;
+                    attempt_entered.notify_one();
+                    attempt_release.notified().await;
+                    attempt_phase.store(2, Ordering::SeqCst);
+                    drop(_node);
+                    std::future::pending::<()>().await;
+                })
+                .await;
+            (guard, outcome)
+        });
+
+        entered_node.notified().await;
+        let mut prepare = Box::pin(prepare_update_relaunch_inner(
+            &state,
+            AppUpdateBoundary::Ordinary,
+        ));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(prepare.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(!startup_task.is_finished());
+        assert_eq!(dropped_phase.load(Ordering::SeqCst), 0);
+        assert!(state.startup_retry_active());
+
+        release_node.notify_one();
+        prepare.await.unwrap();
+        let (mut guard, outcome) = startup_task.await.unwrap();
+        assert_eq!(outcome, AttemptOutcome::Suspended);
+        assert_eq!(dropped_phase.load(Ordering::SeqCst), 2);
+        assert!(!state.startup_retry_active());
+        assert!(state
+            .node
+            .lock()
+            .await
+            .refuse_start_during_update()
+            .is_err());
+
+        abort_update_relaunch_inner(&state).await.unwrap();
+        assert!(state.startup_retry_active());
+        assert_eq!(guard.wait_until_running().await, LoopDirective::Run);
+        drop(guard);
+        drop(state);
+        drop(temp);
+
+        let (temp_b, _app_b, data_b, state_b) = idle_update_state_with_identity(true);
+        let state_b = Arc::new(state_b);
+        let mut guard_b = state_b.arm_startup_retry().unwrap();
+        let entered_b = Arc::new(Notify::new());
+        let release_b = Arc::new(Notify::new());
+        let configured_b = data_b.to_string_lossy().into_owned();
+
+        let holder_state = Arc::clone(&state_b);
+        let holder_entered = Arc::clone(&entered_b);
+        let holder_release = Arc::clone(&release_b);
+        let holder_task = tokio::spawn(async move {
+            let mut node = holder_state.node.lock().await;
+            holder_entered.notify_one();
+            holder_release.notified().await;
+            node.enter_fast_crash_recovery_for_test(&configured_b);
+        });
+
+        entered_b.notified().await;
+        let mut prepare_b = Box::pin(prepare_update_relaunch_inner(
+            &state_b,
+            AppUpdateBoundary::Ordinary,
+        ));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(prepare_b.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(state_b.startup_retry_active());
+
+        release_b.notify_one();
+        holder_task.await.unwrap();
+        let error = prepare_b.await.unwrap_err();
+        assert!(error.contains("crash recovery is pending"), "{error}");
+        assert!(!state_b.startup_retry_active());
+        assert_eq!(guard_b.wait_until_running().await, LoopDirective::Cancel);
+        drop(guard_b);
+        drop(state_b);
+        drop(temp_b);
     }
 }

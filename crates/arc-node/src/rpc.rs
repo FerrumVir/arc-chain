@@ -17851,6 +17851,7 @@ fn insert_kernel_report(body: &mut Value, node: &NodeState) {
 mod tests {
     include!("rpc/community_routing_tests.rs");
     include!("rpc/teacher_forced_tests.rs");
+    include!("rpc/worker_attestation_nonce_tests.rs");
     use super::*;
 
     #[cfg(unix)]
