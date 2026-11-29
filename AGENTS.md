@@ -363,12 +363,19 @@ weights, or network state. It cannot authorize inference; the launched worker
 still verifies the complete artifact before registration or execution. The
 existing `--check-only` command retains full artifact verification. Both check
 modes omit the worker key requirement and are mutually exclusive.
-An ordinary cleanly stopped desktop node can prepare an unattended update only
-with launch-on-start disabled. The idle path takes a lifecycle fence, rechecks
-the data lock and never signals detached or legacy nodes. Contention remains
-retryable; pending recovery and manual-stop intent are preserved. Successful
-preparation cancels startup retries, while Busy leaves them intact. The existing
-fenced durability-repair path retains its separate recovery behavior.
+An ordinary cleanly stopped desktop node can prepare an unattended update with
+launch-on-start disabled or a positively identified active startup retry. The
+idle path takes a lifecycle fence, rechecks the data lock and never signals
+detached or legacy nodes. Contention remains retryable; pending recovery and
+manual-stop intent are preserved. Preparation suspends the current startup
+retry; a safe abort restores only that still-valid intent, and a committed
+update handoff cancels it. Manual lifecycle and settings actions invalidate
+stale retry generations. The existing fenced durability-repair path retains
+its separate recovery behavior. Managed crash recovery retries proven-clean
+pre-spawn port and transient process-creation failures under the existing bounded
+backoff, preserving its launch plan and lifecycle lease. Pending shutdown
+receipts still require authenticated observer recovery; ownership, identity,
+durability and cleanup failures remain fail-closed.
 All desktop update schedules use the `UpdateDeadline` wrapper for wall-clock
 deadlines and callback identity. Native ticks recover suspended startup,
 periodic, failed-check, install and shutdown-reconciliation waits exactly once.
