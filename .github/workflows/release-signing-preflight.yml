@@ -794,75 +794,44 @@ jobs:
           set -Eeuo pipefail
           node="target/${{ matrix.target }}/release/arc-node${{ matrix.binary-suffix }}"
           cli="target/${{ matrix.target }}/release/arc${{ matrix.binary-suffix }}"
-          "$node" --version | grep -F " $(awk -F' *= *' '/^version/ { gsub(/\"/, "", $2); print $2; exit }' Cargo.toml)"
-          "$cli" --version >/dev/null
-          smoke_dir="$(mktemp -d "${TMPDIR:-/tmp}/arc-pretag-${{ matrix.platform }}.XXXXXX")"
-          log="$smoke_dir/node.log"
-          # shellcheck disable=SC2317,SC2329
-          cleanup() {
-            cleanup_rc=$?
-            trap - EXIT HUP INT TERM
-            if [ -n "${node_pid:-}" ]; then
-              if [ "$RUNNER_OS" = Windows ]; then
-                if kill -0 "$node_pid" 2>/dev/null; then
-                  MSYS_NO_PATHCONV=1 taskkill.exe \
-                    /PID "$node_pid" /T /F >/dev/null 2>&1 || \
-                    kill "$node_pid" 2>/dev/null || true
-                fi
-                for _ in {1..40}; do
-                  if ! kill -0 "$node_pid" 2>/dev/null; then
-                    break
-                  fi
-                  sleep 0.25
-                done
-                if kill -0 "$node_pid" 2>/dev/null; then
-                  kill -KILL "$node_pid" 2>/dev/null || true
-                  for _ in {1..20}; do
-                    if ! kill -0 "$node_pid" 2>/dev/null; then
-                      break
-                    fi
-                    sleep 0.25
-                  done
-                fi
-                if kill -0 "$node_pid" 2>/dev/null; then
-                  echo '::error::The Windows headless smoke process could not be terminated.' >&2
-                  cleanup_rc=1
-                else
-                  wait "$node_pid" 2>/dev/null || true
-                fi
-              else
-                kill "$node_pid" 2>/dev/null || true
-                wait "$node_pid" 2>/dev/null || true
-              fi
-            fi
-            rm -rf -- "$smoke_dir" || cleanup_rc=1
-            exit "$cleanup_rc"
-          }
-          trap cleanup EXIT
-          trap 'exit 129' HUP
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-          "$node" \
-            --rpc 127.0.0.1:19944 \
-            --p2p-port 19945 \
-            --eth-rpc-port 0 \
-            --data-dir "$smoke_dir/data" \
-            --genesis genesis.toml \
-            --no-community >"$log" 2>&1 &
-          node_pid=$!
-          for _ in $(seq 1 80); do
-            if ! kill -0 "$node_pid" 2>/dev/null; then
-              cat "$log"
+          case "$RUNNER_OS" in
+            Windows)
+              python_bin="$(command -v python.exe)"
+              ;;
+            Linux|macOS)
+              python_candidate="$(command -v python3)"
+              case "$python_candidate" in
+                /*) ;;
+                *)
+                  echo "::error::Python did not resolve to an absolute executable."
+                  exit 1
+                  ;;
+              esac
+              python_bin="$("$python_candidate" -B -I -c \
+                'import os, sys; print(os.path.realpath(sys.executable))')"
+              ;;
+            *)
+              echo "::error::Unsupported runner OS for the headless smoke runtime: $RUNNER_OS"
               exit 1
-            fi
-            response="$(curl -fsS --max-time 2 http://127.0.0.1:19944/health 2>/dev/null || true)"
-            if printf '%s' "$response" | grep -Eq '"status":"(ok|degraded)"'; then
-              exit 0
-            fi
-            sleep 0.25
-          done
-          cat "$log"
-          exit 1
+              ;;
+          esac
+          case "$python_bin" in
+            /*) ;;
+            *)
+              echo "::error::Python did not resolve to an absolute executable."
+              exit 1
+              ;;
+          esac
+          [ -f "$python_bin" ] && [ ! -L "$python_bin" ] && [ -x "$python_bin" ]
+          "$python_bin" -B -I scripts/release/headless-node-smoke.py smoke \
+            --node-binary "$node" \
+            --cli-binary "$cli" \
+            --cargo-toml Cargo.toml \
+            --genesis genesis.toml \
+            --rpc-host 127.0.0.1 \
+            --rpc-port 19944 \
+            --p2p-port 19945 \
+            --temp-dir-prefix "arc-pretag-${{ matrix.platform }}."
 
       - name: Package a hash-bound validator-staging artifact
         id: package

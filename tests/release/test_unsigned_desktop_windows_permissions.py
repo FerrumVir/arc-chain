@@ -125,19 +125,26 @@ class PermissionModelTests(unittest.TestCase):
         end = workflow.index(
             "- name: Package a hash-bound validator-staging artifact", start
         )
-        cleanup = workflow[start:end]
+        smoke_step = workflow[start:end]
         for literal in (
-            "cleanup_rc=$?",
-            "MSYS_NO_PATHCONV=1 taskkill.exe",
-            "for _ in {1..40}; do",
-            "kill -KILL \"$node_pid\"",
-            "for _ in {1..20}; do",
-            "The Windows headless smoke process could not be terminated.",
-            "exit \"$cleanup_rc\"",
+            'python_bin="$(command -v python.exe)"',
+            'python_candidate="$(command -v python3)"',
+            '[ -f "$python_bin" ] && [ ! -L "$python_bin" ] && [ -x "$python_bin" ]',
+            '"$python_bin" -B -I scripts/release/headless-node-smoke.py smoke',
+            '--node-binary "$node"',
+            '--cli-binary "$cli"',
+            "--cargo-toml Cargo.toml",
+            "--genesis genesis.toml",
+            "--rpc-host 127.0.0.1",
+            "--rpc-port 19944",
+            "--p2p-port 19945",
         ):
             with self.subTest(literal=literal):
-                self.assertIn(literal, cleanup)
-        self.assertNotIn("taskkill.exe /PID", cleanup)
+                self.assertIn(literal, smoke_step)
+        lowered = smoke_step.lower()
+        for forbidden in ("taskkill", "node_pid=$!", 'kill -kill "$node_pid"'):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, lowered)
 
     def test_required_windows_ci_executes_native_permission_and_process_probes(self) -> None:
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
@@ -150,17 +157,21 @@ class PermissionModelTests(unittest.TestCase):
             "node-version: 24.20.0",
             "- name: Native Windows protected signer runtime boundary",
             "if: runner.os == 'Windows'",
-            "test_unsigned_desktop_windows_permissions.py -v",
+            'python_bin="$(command -v python.exe)"',
+            '"$python_bin" -B -I tests/release/test_unsigned_desktop_windows_permissions.py -v',
+            '"$python_bin" -B -I scripts/release/headless-node-smoke.py probe',
+            '"$python_bin" -B -I tests/release/test_headless_smoke_ownership.py -v',
             "npm ci --prefix desktop --ignore-scripts",
             'node_bin="$(command -v node.exe)"',
             'tauri_cli="$PWD/desktop/node_modules/@tauri-apps/cli/tauri.js"',
             '0dd6ec63c7c63a993fde20955e291d833c03f3760e63e0ee21e83482f6c0b43a',
-            "MSYS_NO_PATHCONV=1 taskkill.exe",
-            "kill -KILL \"$probe_pid\"",
-            "Native Windows cleanup did not terminate the probe.",
         ):
             with self.subTest(literal=literal):
                 self.assertIn(literal, job)
+        lowered = job.lower()
+        for forbidden in ("taskkill", "probe_pid", 'kill -kill "$probe_pid"'):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, lowered)
 
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows chmod semantics")
