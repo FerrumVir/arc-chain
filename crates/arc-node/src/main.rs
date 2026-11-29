@@ -5218,6 +5218,29 @@ async fn sleep_or_runtime_shutdown(
     }
 }
 
+async fn wait_for_any_runtime_shutdown(
+    primary: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    secondary: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    tokio::select! {
+        biased;
+        () = wait_for_optional_runtime_shutdown(primary) => {}
+        () = wait_for_optional_runtime_shutdown(secondary) => {}
+    }
+}
+
+async fn sleep_or_any_runtime_shutdown(
+    primary: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    secondary: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    duration: std::time::Duration,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_for_any_runtime_shutdown(primary, secondary) => true,
+        () = tokio::time::sleep(duration) => false,
+    }
+}
+
 #[cfg(test)]
 async fn run_signed_shard_announcement_loop(
     shards: Vec<rpc::ShardInfo>,
@@ -5915,6 +5938,93 @@ fn validate_full_integer_worker_role(
         "--full-integer-worker must not carry shard ranges or --auto-shard-join; it never advertises validator shards"
     );
     Ok(())
+}
+
+fn resolve_community_worker_model(
+    inference_model: Option<&arc_inference::cached_integer_model::CachedIntegerModel>,
+    model_artifact_id: Option<Hash256>,
+) -> Option<(String, String, Hash256)> {
+    inference_model.and_then(|model| {
+        if !model.has_all_transformer_layers() || !model.has_canonical_i8_profile() {
+            return None;
+        }
+        let artifact_id = model_artifact_id?;
+        let model_name = format!(
+            "arc-{}L-{}d-{}h-{}v",
+            model.config.n_layers,
+            model.config.d_model,
+            model.config.n_heads,
+            model.config.vocab_size
+        );
+        let model_id = format!("0x{}", hex::encode(artifact_id.0));
+        Some((model_name, model_id, artifact_id))
+    })
+}
+
+fn whole_model_community_worker_active(
+    community_networking: bool,
+    has_canonical_full_worker_model: bool,
+) -> bool {
+    community_networking && has_canonical_full_worker_model
+}
+
+fn open_whole_worker_attestation_nonce_store(
+    data_dir: &Path,
+    worker_address: Hash256,
+    enabled: bool,
+) -> Result<Option<arc_node::worker_attestation_nonce::WorkerAttestationNonceStore>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let store = arc_node::worker_attestation_nonce::WorkerAttestationNonceStore::open(
+        data_dir,
+        worker_address,
+    )
+    .with_context(|| {
+        format!(
+            "failed to open durable community worker attestation nonce store under {}",
+            data_dir.display()
+        )
+    })?;
+    tracing::info!(
+        worker = %format!("0x{}", worker_address.to_hex()),
+        next_nonce = store.next_nonce(),
+        path = %store.state_path().display(),
+        "Durable community worker attestation nonce store ready"
+    );
+    Ok(Some(store))
+}
+
+struct WholeWorkerFailureControl {
+    status: Arc<arc_node::community_worker::CommunityWorkerStatus>,
+    whole_worker_stop_tx: tokio::sync::watch::Sender<bool>,
+    chain_participation: bool,
+    background_admission_shutdown_tx: tokio::sync::watch::Sender<bool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    fatal_error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl WholeWorkerFailureControl {
+    fn halt_on_attestation_failure(&self, reason: String) {
+        self.status
+            .record_outcome(arc_node::community_worker::JobOutcome::Failed);
+        self.status.record_registration_round(0);
+        self.status
+            .set_state(arc_node::community_worker::WorkerState::Reconnecting);
+        let _ = self.whole_worker_stop_tx.send(true);
+        if !self.chain_participation {
+            let mut slot = self
+                .fatal_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+            drop(slot);
+            let _ = self.background_admission_shutdown_tx.send(true);
+            let _ = self.shutdown_tx.send(true);
+        }
+    }
 }
 
 fn resolve_integrated_shard_threads(
@@ -7204,6 +7314,7 @@ async fn finalize_post_rpc_shutdown(
     runtime_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
     consensus_thread: Option<std::thread::JoinHandle<()>>,
     desktop_shutdown_receipt: &std::sync::Mutex<Option<DesktopShutdownReceiptIdentity>>,
+    whole_worker_fatal_error: &std::sync::Mutex<Option<String>>,
 ) -> Result<bool> {
     if !shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) {
         native_request_admission
@@ -7249,6 +7360,13 @@ async fn finalize_post_rpc_shutdown(
         rpc_result?;
         eth_result?;
         wal_result.context("WAL durability barrier failed during RPC failure cleanup")?;
+        if let Some(error) = whole_worker_fatal_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(anyhow::anyhow!(error));
+        }
         return Ok(false);
     }
 
@@ -7296,6 +7414,17 @@ async fn finalize_post_rpc_shutdown(
     rpc_result?;
     eth_result?;
     if let Some(error) = runtime_join_error {
+        return Err(anyhow::anyhow!(error));
+    }
+    if let Some(error) = whole_worker_fatal_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        tracing::error!(
+            %error,
+            "whole-model community worker reported a fatal attestation error while draining; withholding clean desktop shutdown receipt"
+        );
         return Err(anyhow::anyhow!(error));
     }
     if let Some(receipt) = desktop_shutdown_receipt
@@ -8598,6 +8727,28 @@ async fn run_arc_node() -> Result<()> {
     )? {
         return Ok(());
     }
+    let mut worker_attestation_nonce_store = match open_whole_worker_attestation_nonce_store(
+        Path::new(&data_dir),
+        validator_address,
+        cli.full_integer_worker,
+    ) {
+        Ok(store) => store,
+        Err(error) => {
+            return Err(abort_early_startup_with_error(
+                error,
+                None,
+                None,
+                state.as_ref(),
+                &native_request_admission,
+                &shutdown_tx,
+                &background_admission_shutdown_tx,
+                &runtime_shutdown_tx,
+                &mut runtime_tasks,
+                arc_node::worker_startup::STARTUP_SHUTDOWN_DRAIN_TIMEOUT,
+            )
+            .await);
+        }
+    };
     let mut early_boot_time = None::<Instant>;
     let mut startup_rpc_server = if let Some(early_role) = early_worker_role {
         let started_at = Instant::now();
@@ -8947,6 +9098,41 @@ async fn run_arc_node() -> Result<()> {
     {
         return Ok(());
     }
+
+    let community_mode =
+        (cli.community_mode || stake == 0) && !cli.no_community && !cli.community_shard_worker;
+    let community_networking = community_mode && !community_rpc_bases.is_empty();
+    let worker_model = if community_networking {
+        resolve_community_worker_model(inference_model.as_deref(), model_artifact_id)
+    } else {
+        None
+    };
+    if worker_attestation_nonce_store.is_none() {
+        worker_attestation_nonce_store = match open_whole_worker_attestation_nonce_store(
+            Path::new(&data_dir),
+            validator_address,
+            whole_model_community_worker_active(community_networking, worker_model.is_some()),
+        ) {
+            Ok(store) => store,
+            Err(error) => {
+                return Err(abort_early_startup_with_error(
+                    error,
+                    startup_rpc_server.take(),
+                    None,
+                    state.as_ref(),
+                    &native_request_admission,
+                    &shutdown_tx,
+                    &background_admission_shutdown_tx,
+                    &runtime_shutdown_tx,
+                    &mut runtime_tasks,
+                    arc_node::worker_startup::STARTUP_SHUTDOWN_DRAIN_TIMEOUT,
+                )
+                .await);
+            }
+        };
+    }
+    let whole_worker_fatal_error: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     let boot_time = early_boot_time.unwrap_or_else(Instant::now);
 
@@ -9472,9 +9658,6 @@ async fn run_arc_node() -> Result<()> {
         }
     }
 
-    let community_mode =
-        (cli.community_mode || stake == 0) && !cli.no_community && !cli.community_shard_worker;
-    let community_networking = community_mode && !community_rpc_bases.is_empty();
     if cli.no_community && (cli.community_mode || stake == 0) {
         tracing::info!(
             "--no-community: observer mode. This node will NOT register, heartbeat or \
@@ -9514,18 +9697,6 @@ async fn run_arc_node() -> Result<()> {
             "community worker public name (choose a nickname with --node-name)"
         );
         let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-        let worker_model = inference_model.as_ref().and_then(|m| {
-            if !m.has_all_transformer_layers() || !m.has_canonical_i8_profile() {
-                return None;
-            }
-            let artifact_id = model_artifact_id?;
-            let model_name = format!(
-                "arc-{}L-{}d-{}h-{}v",
-                m.config.n_layers, m.config.d_model, m.config.n_heads, m.config.vocab_size
-            );
-            let model_id = format!("0x{}", hex::encode(artifact_id.0));
-            Some((model_name, model_id, artifact_id))
-        });
         if inference_model.is_some() && worker_model.is_none() {
             tracing::warn!(
                 "Loaded model is partial, tokenizer-only, or non-canonical; registering as \
@@ -9547,6 +9718,12 @@ async fn run_arc_node() -> Result<()> {
         let community_rpc_targets_c = community_rpc_targets.clone();
         let registration_keypair = validator_keypair.clone();
         let mut registration_shutdown = Some(background_admission_shutdown_rx.clone());
+        let (mut whole_worker_stop_tx, mut registration_worker_stop) = if worker_model.is_some() {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let worker_status = arc_node::community_worker::install(Arc::new(
             arc_node::community_worker::CommunityWorkerStatus::new(
                 worker_id.clone(),
@@ -9560,12 +9737,21 @@ async fn run_arc_node() -> Result<()> {
         let registration_wakeup = reregister.clone();
 
         runtime_tasks.push(tokio::spawn(async move {
-            if sleep_or_runtime_shutdown(
+            if sleep_or_any_runtime_shutdown(
                 &mut registration_shutdown,
+                &mut registration_worker_stop,
                 std::time::Duration::from_secs(5),
             )
             .await
             {
+                if registration_worker_stop
+                    .as_ref()
+                    .is_some_and(|receiver| *receiver.borrow())
+                {
+                    registration_status.record_registration_round(0);
+                    registration_status
+                        .set_state(arc_node::community_worker::WorkerState::Reconnecting);
+                }
                 return;
             }
             let client = match reqwest::Client::builder()
@@ -9605,6 +9791,15 @@ async fn run_arc_node() -> Result<()> {
             let mut next_scheduled = tokio::time::Instant::now();
             let mut previous_round = std::time::SystemTime::now();
             loop {
+                if registration_worker_stop
+                    .as_ref()
+                    .is_some_and(|receiver| *receiver.borrow())
+                {
+                    registration_status.record_registration_round(0);
+                    registration_status
+                        .set_state(arc_node::community_worker::WorkerState::Reconnecting);
+                    return;
+                }
                 let now = std::time::SystemTime::now();
                 let woke_from_sleep = arc_node::community_worker::wall_clock_gap_suggests_sleep(
                     previous_round,
@@ -9713,6 +9908,15 @@ async fn run_arc_node() -> Result<()> {
                 tokio::select! {
                     biased;
                     () = wait_for_optional_runtime_shutdown(&mut registration_shutdown) => return,
+                    () = wait_for_optional_runtime_shutdown(&mut registration_worker_stop) => {
+                        registration_status.record_registration_round(0);
+                        registration_status
+                            .set_state(arc_node::community_worker::WorkerState::Reconnecting);
+                        tracing::warn!(
+                            "Stopping community inference presence registration after fatal local attestation nonce failure"
+                        );
+                        return;
+                    }
                     () = registration_wakeup.notified() => {
                         round = Round::Requested(registration_wakeup.take_pending());
                     }
@@ -9734,9 +9938,17 @@ async fn run_arc_node() -> Result<()> {
             )));
         }
 
-        if let (Some(model), Some((_, worker_model_id, worker_model_id_hash))) =
-            (inference_model.clone(), worker_model.clone())
-        {
+        if let (
+            Some(model),
+            Some((_, worker_model_id, worker_model_id_hash)),
+            Some(attestation_nonce_store),
+            Some(whole_worker_stop_tx),
+        ) = (
+            inference_model.clone(),
+            worker_model.clone(),
+            worker_attestation_nonce_store.take(),
+            whole_worker_stop_tx.take(),
+        ) {
             if community_worker_batched_prefill_default(
                 stake,
                 std::env::var("ARC_BATCHED_PREFILL").ok().as_deref(),
@@ -9747,9 +9959,15 @@ async fn run_arc_node() -> Result<()> {
             let community_rpc_targets_w = community_rpc_targets.clone();
             let worker_keypair = validator_keypair.clone();
             let worker_address = validator_address;
-            let attestation_nonce = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let attestation_nonce_initialized =
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut attestation_nonce_store = Some(attestation_nonce_store);
+            let failure_control = WholeWorkerFailureControl {
+                status: worker_status.clone(),
+                whole_worker_stop_tx,
+                chain_participation: runtime_roles.chain_participation,
+                background_admission_shutdown_tx: background_admission_shutdown_tx.clone(),
+                shutdown_tx: shutdown_tx.clone(),
+                fatal_error: whole_worker_fatal_error.clone(),
+            };
             let worker_execution_gate = native_request_admission.worker_execution_gate();
             let mut worker_shutdown = Some(background_admission_shutdown_rx.clone());
             let status_w = worker_status.clone();
@@ -10266,66 +10484,85 @@ async fn run_arc_node() -> Result<()> {
                             ms_per_tok
                         );
 
-                        if !attestation_nonce_initialized.load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            let q_url =
-                                format!("{}/account/0x{}", winner, hex::encode(worker_address.0));
-                            if let Ok(resp) = client.get(&q_url).send().await
-                                && let Ok(v) = resp.json::<serde_json::Value>().await
-                            {
-                                let n = v.get("nonce").and_then(|x| x.as_u64()).unwrap_or(0);
-                                attestation_nonce.store(n, std::sync::atomic::Ordering::Relaxed);
-                                tracing::info!(
-                                    starting_nonce = n,
-                                    "worker attestation nonce initialized from chain"
+                        let Some(mut store_for_signing) = attestation_nonce_store.take() else {
+                            let reason = String::from(
+                                "durable community worker attestation nonce store was unavailable before signing",
+                            );
+                            tracing::error!(
+                                job_id,
+                                seed = %winner,
+                                %reason,
+                                "Stopping whole-model community worker without signing or submitting"
+                            );
+                            failure_control.halt_on_attestation_failure(reason);
+                            break;
+                        };
+                        let signing_keypair = worker_keypair.clone();
+                        let signing_input = input.clone();
+                        let signed_attempt = tokio::task::spawn_blocking(move || {
+                            use arc_node::worker_attestation_nonce::reserve_and_sign_community_attestation;
+
+                            let outcome = reserve_and_sign_community_attestation(
+                                &mut store_for_signing,
+                                &signing_keypair,
+                                worker_model_id_hash,
+                                &signing_input,
+                                hash,
+                                assignment_transaction_domain,
+                            );
+                            (store_for_signing, outcome)
+                        })
+                        .await;
+                        let signed_attestation = match signed_attempt {
+                            Ok((returned_store, Ok(signed))) => {
+                                attestation_nonce_store = Some(returned_store);
+                                signed
+                            }
+                            Ok((returned_store, Err(error))) => {
+                                attestation_nonce_store = Some(returned_store);
+                                let reason = format!(
+                                    "durable community worker attestation nonce reservation failed: {error}"
                                 );
+                                tracing::error!(
+                                    job_id,
+                                    seed = %winner,
+                                    %error,
+                                    "Refusing to sign or submit community result after durable attestation nonce failure; stopping worker admission"
+                                );
+                                failure_control.halt_on_attestation_failure(reason);
+                                break;
                             }
-                            attestation_nonce_initialized
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-
-                        let input_hash = arc_crypto::hash_bytes(input.as_bytes());
-
-                        let nonce =
-                            attestation_nonce.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let mut tx = arc_types::Transaction {
-                            tx_type: arc_types::TxType::InferenceAttestation,
-                            from: worker_address,
-                            nonce,
-                            body: arc_types::TxBody::InferenceAttestation(
-                                arc_types::transaction::InferenceAttestationBody {
-                                    model_id: worker_model_id_hash,
-                                    input_hash,
-                                    output_hash: hash,
-                                    challenge_period: 100,
-                                    bond: 0,
-                                    beneficiary: None,
-                                },
-                            ),
-                            fee: 0,
-                            gas_limit: 0,
-                            hash: arc_crypto::Hash256::ZERO,
-                            signature: arc_crypto::Signature::null(),
-                            sig_verified: false,
-                        };
-
-                        let signed_attestation = match assignment_transaction_domain {
-                            Some(domain) => tx.sign_in_domain(&worker_keypair, &domain),
-                            None => tx.sign(&worker_keypair),
-                        };
-                        let signed_attestation_hex = match signed_attestation {
-                            Ok(()) => bincode::serialize(&tx)
-                                .ok()
-                                .map(|b| format!("0x{}", hex::encode(b))),
-                            Err(e) => {
-                                tracing::warn!("attestation sign failed: {:?}", e);
-                                None
+                            Err(error) => {
+                                let reason = format!(
+                                    "durable community worker attestation signing task aborted: {error}"
+                                );
+                                tracing::error!(
+                                    job_id,
+                                    seed = %winner,
+                                    %error,
+                                    "Refusing to sign or submit community result after attestation task abort; stopping worker admission"
+                                );
+                                failure_control.halt_on_attestation_failure(reason);
+                                break;
                             }
                         };
+                        let attestation_hash =
+                            format!("0x{}", signed_attestation.transaction.hash.to_hex());
+                        tracing::debug!(
+                            job_id,
+                            attestation_nonce = signed_attestation.nonce,
+                            %attestation_hash,
+                            "Signed community worker attestation with durable monotonic nonce"
+                        );
 
                         let result_body = arc_node::community_worker::successful_work_result(
-                            &job, job_id.clone(), worker_address, generated, output_text,
-                            elapsed_ms, signed_attestation_hex,
+                            &job,
+                            job_id.clone(),
+                            worker_address,
+                            generated,
+                            output_text,
+                            elapsed_ms,
+                            Some(signed_attestation.signed_attestation_hex),
                         );
 
                         let submit_outcome = submit_community_result_with_retry(
@@ -10347,26 +10584,15 @@ async fn run_arc_node() -> Result<()> {
                             | CommunitySubmitOutcome::DeadlineExceeded
                             | CommunitySubmitOutcome::LocalError => JobOutcome::Failed,
                         });
-
-                        if let Some(body) = submit_outcome.response_body()
-                            && let Ok(body) = serde_json::from_str::<serde_json::Value>(body)
-                            && let Some(attestation) = body.get("attestation")
+                        if matches!(submit_outcome, CommunitySubmitOutcome::Rejected { .. })
+                            && let Some(body) = submit_outcome.response_body()
                         {
-                            let status = attestation
-                                .get("status")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("");
-                            let error = attestation
-                                .get("error")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("");
-                            if status == "rejected" && error.contains("InvalidNonce") {
-                                tracing::warn!(
-                                    "attestation nonce drifted; will re-query chain on next submit"
-                                );
-                                attestation_nonce_initialized
-                                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                            }
+                            tracing::debug!(
+                                job_id,
+                                seed = %winner,
+                                body = %community_log_body(body),
+                                "community work submission rejected by coordinator"
+                            );
                         }
                     }
                     if sleep_or_runtime_shutdown(
@@ -10529,6 +10755,7 @@ async fn run_arc_node() -> Result<()> {
         &mut runtime_tasks,
         consensus_thread,
         &desktop_shutdown_receipt,
+        whole_worker_fatal_error.as_ref(),
     )
     .await?
     {
@@ -11226,6 +11453,7 @@ mod worker_startup_main_tests {
         tokio::task::yield_now().await;
         assert!(!eth_completed.load(Ordering::Acquire));
 
+        let whole_worker_fatal_error = std::sync::Mutex::new(None);
         let cleanup_result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             finalize_post_rpc_shutdown(
@@ -11240,6 +11468,7 @@ mod worker_startup_main_tests {
                 &mut runtime_tasks,
                 Some(consensus_thread),
                 &receipt,
+                &whole_worker_fatal_error,
             ),
         )
         .await
@@ -11276,6 +11505,7 @@ mod worker_startup_main_tests {
             &mut runtime_tasks,
             None,
             &receipt,
+            &whole_worker_fatal_error,
         )
         .await
         .expect("clean shutdown path must succeed and acknowledge the armed receipt");
@@ -11293,6 +11523,264 @@ mod worker_startup_main_tests {
             reopened.height(),
             1,
             "committed block must survive reopen after final WAL durability barrier"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_shutdown_withholds_receipt_on_late_worker_failure_and_preserves_rpc_err() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let producer = hash_bytes(b"late-worker-failure-producer");
+        let genesis_hash = hash_bytes(b"late-worker-failure-genesis");
+        let state = Arc::new(
+            StateDB::with_genesis_persistent(&[(producer, 1_000)], &state_dir, genesis_hash)
+                .unwrap(),
+        );
+        assert!(state.is_persistent());
+
+        let admission = arc_node::native_inference::NativeRequestAdmission::new(false);
+        let shutdown_requested = AtomicBool::new(true);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (bg_tx, bg_rx) = tokio::sync::watch::channel(false);
+        let (rt_tx, mut rt_rx) = tokio::sync::watch::channel(false);
+        let (whole_worker_stop_tx, whole_worker_stop_rx) = tokio::sync::watch::channel(false);
+        let whole_worker_fatal_error = Arc::new(std::sync::Mutex::new(None));
+        let status = Arc::new(arc_node::community_worker::CommunityWorkerStatus::new(
+            "0x3333",
+            "late-failure-worker",
+            1,
+            false,
+        ));
+        status.record_registration_round(1);
+        let control = WholeWorkerFailureControl {
+            status: Arc::clone(&status),
+            whole_worker_stop_tx,
+            chain_participation: false,
+            background_admission_shutdown_tx: bg_tx.clone(),
+            shutdown_tx: shutdown_tx.clone(),
+            fatal_error: Arc::clone(&whole_worker_fatal_error),
+        };
+
+        let receipt_id =
+            arm_test_desktop_shutdown_receipt(&temp.path().join("receipt-late-worker-failure"));
+        let receipt_check = receipt_id.clone();
+        let receipt = std::sync::Mutex::new(Some(receipt_id));
+
+        let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (allow_fail_tx, allow_fail_rx) = tokio::sync::oneshot::channel::<()>();
+        let task_drained = Arc::new(AtomicBool::new(false));
+        let task_drained_clone = Arc::clone(&task_drained);
+        let task_state = Arc::clone(&state);
+        let mut runtime_tasks = vec![tokio::spawn(async move {
+            if !*rt_rx.borrow_and_update() {
+                let _ = rt_rx.changed().await;
+            }
+            let _ = drain_started_tx.send(());
+            let _ = allow_fail_rx.await;
+            task_state.execute_block(&[], producer).unwrap();
+            control.halt_on_attestation_failure(
+                "late durable attestation nonce reservation failed".to_string(),
+            );
+            task_drained_clone.store(true, Ordering::Release);
+        })];
+
+        let late_result = {
+            let finalize_fut = finalize_post_rpc_shutdown(
+                Ok(()),
+                None,
+                state.as_ref(),
+                &admission,
+                &shutdown_requested,
+                &shutdown_tx,
+                &bg_tx,
+                &rt_tx,
+                &mut runtime_tasks,
+                None,
+                &receipt,
+                whole_worker_fatal_error.as_ref(),
+            );
+            tokio::pin!(finalize_fut);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    result = &mut finalize_fut => {
+                        panic!("finalizer finished before owned runtime task drained: {result:?}");
+                    }
+                    ready = drain_started_rx => {
+                        ready.expect("owned runtime task must observe runtime_shutdown_tx");
+                    }
+                }
+            })
+            .await
+            .expect("finalizer must enter runtime task drain before timing out");
+            assert!(!task_drained.load(Ordering::Acquire));
+            assert!(receipt.lock().unwrap().is_some());
+            assert!(
+                !arc_crypto::secret_file::validate_desktop_shutdown_ack(
+                    &receipt_check.data_dir,
+                    &receipt_check.expected_token,
+                    &receipt_check.nonce,
+                    &receipt_check.executable,
+                    &receipt_check.genesis,
+                )
+                .unwrap()
+            );
+
+            allow_fail_tx.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut finalize_fut)
+                .await
+                .expect("finalizer must complete after draining task records failure")
+        };
+
+        let late_err =
+            late_result.expect_err("late worker failure during clean shutdown must fail closed");
+        assert!(
+            late_err
+                .to_string()
+                .contains("late durable attestation nonce reservation failed")
+        );
+        assert!(task_drained.load(Ordering::Acquire));
+        assert!(runtime_tasks.is_empty());
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot.jobs_failed, 1);
+        assert_eq!(snapshot.coordinators_registered, 0);
+        assert!(*whole_worker_stop_rx.borrow());
+        assert!(*bg_rx.borrow());
+        assert!(*shutdown_rx.borrow());
+        assert_eq!(state.height(), 1);
+        assert!(
+            receipt.lock().unwrap().is_some(),
+            "late worker failure must leave the desktop shutdown receipt armed"
+        );
+        assert!(
+            !arc_crypto::secret_file::validate_desktop_shutdown_ack(
+                &receipt_check.data_dir,
+                &receipt_check.expected_token,
+                &receipt_check.nonce,
+                &receipt_check.executable,
+                &receipt_check.genesis,
+            )
+            .unwrap()
+        );
+
+        shutdown_requested.store(false, Ordering::SeqCst);
+        *whole_worker_fatal_error.lock().unwrap() =
+            Some("worker own fatal nonce failure".to_string());
+        let own_fatal_err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            finalize_post_rpc_shutdown(
+                Ok(()),
+                None,
+                state.as_ref(),
+                &admission,
+                &shutdown_requested,
+                &shutdown_tx,
+                &bg_tx,
+                &rt_tx,
+                &mut runtime_tasks,
+                None,
+                &receipt,
+                whole_worker_fatal_error.as_ref(),
+            ),
+        )
+        .await
+        .expect("unrequested worker fatal shutdown must complete within timeout")
+        .expect_err("unrequested worker fatal shutdown must return the worker failure");
+        assert!(
+            own_fatal_err
+                .to_string()
+                .contains("worker own fatal nonce failure")
+        );
+        assert!(receipt.lock().unwrap().is_some());
+        assert!(
+            !arc_crypto::secret_file::validate_desktop_shutdown_ack(
+                &receipt_check.data_dir,
+                &receipt_check.expected_token,
+                &receipt_check.nonce,
+                &receipt_check.executable,
+                &receipt_check.genesis,
+            )
+            .unwrap()
+        );
+        shutdown_requested.store(true, Ordering::SeqCst);
+
+        *whole_worker_fatal_error.lock().unwrap() =
+            Some("late worker error must not mask rpc error".to_string());
+        let rpc_err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            finalize_post_rpc_shutdown(
+                Err(anyhow::anyhow!("original rpc server failure")),
+                None,
+                state.as_ref(),
+                &admission,
+                &shutdown_requested,
+                &shutdown_tx,
+                &bg_tx,
+                &rt_tx,
+                &mut runtime_tasks,
+                None,
+                &receipt,
+                whole_worker_fatal_error.as_ref(),
+            ),
+        )
+        .await
+        .expect("rpc precedence check must complete within timeout")
+        .expect_err("original rpc error must be preserved");
+        assert!(rpc_err.to_string().contains("original rpc server failure"));
+        assert!(receipt.lock().unwrap().is_some());
+        assert!(
+            !arc_crypto::secret_file::validate_desktop_shutdown_ack(
+                &receipt_check.data_dir,
+                &receipt_check.expected_token,
+                &receipt_check.nonce,
+                &receipt_check.executable,
+                &receipt_check.genesis,
+            )
+            .unwrap()
+        );
+
+        *whole_worker_fatal_error.lock().unwrap() = None;
+        let clean_shutdown = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            finalize_post_rpc_shutdown(
+                Ok(()),
+                None,
+                state.as_ref(),
+                &admission,
+                &shutdown_requested,
+                &shutdown_tx,
+                &bg_tx,
+                &rt_tx,
+                &mut runtime_tasks,
+                None,
+                &receipt,
+                whole_worker_fatal_error.as_ref(),
+            ),
+        )
+        .await
+        .expect("clean shutdown with no worker failure must complete within timeout")
+        .expect("clean shutdown with no worker failure must succeed");
+        assert!(clean_shutdown);
+        assert!(receipt.lock().unwrap().is_none());
+        assert!(
+            arc_crypto::secret_file::validate_desktop_shutdown_ack(
+                &receipt_check.data_dir,
+                &receipt_check.expected_token,
+                &receipt_check.nonce,
+                &receipt_check.executable,
+                &receipt_check.genesis,
+            )
+            .unwrap()
+        );
+
+        drop(state);
+        let reopened =
+            StateDB::with_genesis_persistent(&[(producer, 1_000)], &state_dir, genesis_hash)
+                .unwrap();
+        assert_eq!(
+            reopened.height(),
+            1,
+            "block committed during draining task must survive reopen after final WAL sync"
         );
     }
 
@@ -15157,5 +15645,177 @@ mod tests {
         let error = load_legacy_recovery_validator_file(path.to_str().unwrap()).unwrap_err();
         assert!(format!("{error:#}").contains("exactly 8 validators"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn whole_worker_attestation_nonce_store_role_gating_and_fail_closed_startup() {
+        assert!(!whole_model_community_worker_active(false, false));
+        assert!(!whole_model_community_worker_active(false, true));
+        assert!(!whole_model_community_worker_active(true, false));
+        assert!(whole_model_community_worker_active(true, true));
+
+        let dir = tempfile::tempdir().unwrap();
+        let worker = arc_crypto::KeyPair::generate_ed25519();
+
+        let disabled =
+            open_whole_worker_attestation_nonce_store(dir.path(), worker.address(), false).unwrap();
+        assert!(disabled.is_none());
+        assert!(
+            !dir.path()
+                .join(arc_node::worker_attestation_nonce::ATTESTATION_NONCE_DIR_NAME)
+                .exists()
+        );
+
+        let mut store =
+            open_whole_worker_attestation_nonce_store(dir.path(), worker.address(), true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            store.next_nonce(),
+            arc_node::worker_attestation_nonce::DURABLE_ATTESTATION_NONCE_BASE
+        );
+        let state_path = store.state_path().to_path_buf();
+        assert!(
+            open_whole_worker_attestation_nonce_store(dir.path(), worker.address(), true).is_err()
+        );
+        let reserved = store.reserve_next_nonce().unwrap();
+        assert_eq!(
+            reserved,
+            arc_node::worker_attestation_nonce::DURABLE_ATTESTATION_NONCE_BASE
+        );
+        drop(store);
+
+        let reopened =
+            open_whole_worker_attestation_nonce_store(dir.path(), worker.address(), true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            reopened.next_nonce(),
+            arc_node::worker_attestation_nonce::DURABLE_ATTESTATION_NONCE_BASE + 1
+        );
+        drop(reopened);
+
+        arc_crypto::secret_file::durably_replace_private(&state_path, b"corrupt-state").unwrap();
+        let corrupt_err =
+            open_whole_worker_attestation_nonce_store(dir.path(), worker.address(), true)
+                .unwrap_err();
+        assert!(
+            format!("{corrupt_err:#}").contains("durable community worker attestation nonce store")
+        );
+    }
+
+    #[tokio::test]
+    async fn whole_worker_failure_control_halts_registration_and_signals_owned_shutdown() {
+        use std::future::Future as _;
+
+        let status = Arc::new(arc_node::community_worker::CommunityWorkerStatus::new(
+            "0x1111",
+            "worker-test",
+            2,
+            false,
+        ));
+        status.record_registration_round(2);
+        let (whole_worker_stop_tx, whole_worker_stop_rx) = tokio::sync::watch::channel(false);
+        let (background_tx, background_rx) = tokio::sync::watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let fatal_error = Arc::new(std::sync::Mutex::new(None));
+        let control = WholeWorkerFailureControl {
+            status: status.clone(),
+            whole_worker_stop_tx,
+            chain_participation: false,
+            background_admission_shutdown_tx: background_tx,
+            shutdown_tx,
+            fatal_error: fatal_error.clone(),
+        };
+
+        let (primary_tx, primary_rx) = tokio::sync::watch::channel(false);
+        let mut primary = Some(primary_rx.clone());
+        let mut secondary = Some(whole_worker_stop_rx.clone());
+        let wait_fut = wait_for_any_runtime_shutdown(&mut primary, &mut secondary);
+        tokio::pin!(wait_fut);
+        let waker = std::task::Waker::noop();
+        let mut poll_cx = std::task::Context::from_waker(waker);
+        assert!(
+            matches!(
+                wait_fut.as_mut().poll(&mut poll_cx),
+                std::task::Poll::Pending
+            ),
+            "wait_for_any_runtime_shutdown must remain pending while both senders are alive and false"
+        );
+        assert!(!*primary_rx.borrow());
+        assert!(!*whole_worker_stop_rx.borrow());
+
+        control.halt_on_attestation_failure("nonce store exhausted".to_string());
+
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot.jobs_failed, 1);
+        assert_eq!(snapshot.coordinators_registered, 0);
+        assert_eq!(
+            snapshot.state,
+            arc_node::community_worker::WorkerState::Reconnecting
+        );
+        assert!(!*primary_rx.borrow());
+        assert!(*whole_worker_stop_rx.borrow());
+        assert!(*background_rx.borrow());
+        assert!(*shutdown_rx.borrow());
+        assert_eq!(
+            fatal_error.lock().unwrap().as_deref(),
+            Some("nonce store exhausted")
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait_fut)
+            .await
+            .expect("secondary whole_worker_stop_rx alone must wake wait_for_any_runtime_shutdown");
+        assert!(!*primary_rx.borrow());
+
+        let mut primary_after = Some(primary_rx.clone());
+        let mut secondary_after = Some(whole_worker_stop_rx);
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sleep_or_any_runtime_shutdown(
+                &mut primary_after,
+                &mut secondary_after,
+                std::time::Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("secondary whole_worker_stop_rx alone must wake sleep_or_any_runtime_shutdown");
+        assert!(stopped);
+        assert!(!*primary_rx.borrow());
+        drop(primary_tx);
+
+        let validator_status = Arc::new(arc_node::community_worker::CommunityWorkerStatus::new(
+            "0x2222",
+            "validator-test",
+            1,
+            false,
+        ));
+        validator_status.record_registration_round(1);
+        let (val_stop_tx, val_stop_rx) = tokio::sync::watch::channel(false);
+        let (val_bg_tx, val_bg_rx) = tokio::sync::watch::channel(false);
+        let (val_shutdown_tx, val_shutdown_rx) = tokio::sync::watch::channel(false);
+        let val_fatal_error = Arc::new(std::sync::Mutex::new(None));
+        let validator_control = WholeWorkerFailureControl {
+            status: validator_status.clone(),
+            whole_worker_stop_tx: val_stop_tx,
+            chain_participation: true,
+            background_admission_shutdown_tx: val_bg_tx,
+            shutdown_tx: val_shutdown_tx,
+            fatal_error: val_fatal_error.clone(),
+        };
+
+        validator_control.halt_on_attestation_failure("nonce io error".to_string());
+
+        let validator_snapshot = validator_status.snapshot();
+        assert_eq!(validator_snapshot.jobs_failed, 1);
+        assert_eq!(validator_snapshot.coordinators_registered, 0);
+        assert_eq!(
+            validator_snapshot.state,
+            arc_node::community_worker::WorkerState::Reconnecting
+        );
+        assert!(*val_stop_rx.borrow());
+        assert!(!*val_bg_rx.borrow());
+        assert!(!*val_shutdown_rx.borrow());
+        assert!(val_fatal_error.lock().unwrap().is_none());
     }
 }

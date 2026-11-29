@@ -7,6 +7,9 @@ import subprocess
 
 
 EXPECTED_BINARY_TESTS = {
+    'tests::whole_worker_attestation_nonce_store_role_gating_and_fail_closed_startup',
+    'tests::whole_worker_failure_control_halts_registration_and_signals_owned_shutdown',
+    'worker_startup_main_tests::clean_shutdown_withholds_receipt_on_late_worker_failure_and_preserves_rpc_err',
     'community_shard_cli::tests::cli_check_header_only_allows_missing_keyfile_and_conflicts_with_check_only',
     'community_shard_cli::tests::check_header_only_rejects_malformed_headers_geometry_pins_urls_threads_and_budgets',
     'community_shard_cli::tests::check_header_only_accepts_header_only_gguf_while_check_only_rejects_unverified',
@@ -55,6 +58,18 @@ EXPECTED_BINARY_TESTS = {
     'worker_startup_main_tests::post_bind_rpc_failure_cleanup_stops_tasks_syncs_wal_completes_eth_and_preserves_fatal_err',
 }
 EXPECTED_LIBRARY_TESTS = {
+    'rpc::tests::worker_attestation_nonce_tests::whole_worker_restart_durable_nonce_settles_and_rejects_replay',
+    'worker_attestation_nonce::tests::fresh_open_migrates_to_high_floor_and_restarts_advance_monotonically',
+    'worker_attestation_nonce::tests::identical_prompt_across_restarts_yields_distinct_non_legacy_certs',
+    'worker_attestation_nonce::tests::persist_before_sign_crash_before_persist_leaves_disk_unchanged_and_never_signs',
+    'worker_attestation_nonce::tests::persist_before_sign_crash_after_persist_never_reuses_reserved_nonce',
+    'worker_attestation_nonce::tests::overflow_at_u64_max_fails_closed_leaving_file_unchanged_on_reserve_and_reopen',
+    'worker_attestation_nonce::tests::corrupt_truncated_oversized_unknown_field_and_tampered_files_fail_closed_unchanged',
+    'worker_attestation_nonce::tests::signing_key_mismatch_fails_closed_before_advancing_nonce',
+    'worker_attestation_nonce::tests::distinct_workers_in_same_data_dir_have_isolated_durable_counters',
+    'worker_attestation_nonce::tests::concurrent_open_for_same_worker_fails_closed_until_owner_drops',
+    'worker_attestation_nonce::tests::non_regular_state_path_and_unix_symlink_targets_fail_closed',
+    'worker_attestation_nonce::tests::runtime_on_disk_tampering_or_rollback_before_reserve_fails_closed',
     'community_shard_worker::tests::duplicate_prior_lease_after_dropped_release_triggers_release_and_advances',
     'community_shard_worker::tests::duplicate_lease_mismatched_fields_regressed_seq_or_fenced_boot_fail_closed',
     'community_shard_worker::tests::auto_reconnect_recovers_reacquire_and_reregister_limits_and_cancels',
@@ -218,8 +233,8 @@ def expected_test_targets():
     targets = {
         "arc_state": (("wal::tests::verified_recovery_identity_probe_", "wal::tests::attach_verified_recovery_wal_", "recovery::tests::staged_attach_", "recovery::tests::prepared_recovery_restart_restores_rooted_native_migration_and_context", "recovery::tests::restart_quarantines_complete_first_block_without_a_checkpoint_to_empty_base", "recovery::tests::restart_quarantines_a_torn_first_post_recovery_frame_to_empty_base", "recovery::tests::streaming_recovery_reread_rejects_same_size_mutation_and_added_empty_plan_entry"), EXPECTED_STATE_TESTS),
         "arc_inference": (("canonical_shard_admission::candle_tests::", "golden_vectors::gguf_preparation::", "model_artifact::tests::cancellable_hashing_"), EXPECTED_INFERENCE_TESTS),
-        "arc-node": (("integrated_shard_worker_tests::", "community_shard_cli::tests::", "tests::recovery_peer_", "recovery_peer_qualification_tests::", "worker_startup_main_tests::"), EXPECTED_BINARY_TESTS),
-        "arc_node": (("rpc::community_sharded_routing_tests::", "rpc::community_shard_dispatch::inference_run_adapter_tests::", "community_worker::tests::partial_snapshot_", "rpc::community_shard_dispatch::tests::", "community_shard_worker::tests::", "rpc::community_shard_http::worker_tests::", "community_shard_executor::tests::", "community_sharding::tests::", "rpc::community_shard_http::tests::", "rpc::tests::community_auth_", "worker_startup::tests::"), EXPECTED_LIBRARY_TESTS),
+        "arc-node": (("integrated_shard_worker_tests::", "community_shard_cli::tests::", "tests::recovery_peer_", "tests::whole_worker_", "recovery_peer_qualification_tests::", "worker_startup_main_tests::"), EXPECTED_BINARY_TESTS),
+        "arc_node": (("rpc::community_sharded_routing_tests::", "rpc::community_shard_dispatch::inference_run_adapter_tests::", "community_worker::tests::partial_snapshot_", "rpc::community_shard_dispatch::tests::", "community_shard_worker::tests::", "rpc::community_shard_http::worker_tests::", "community_shard_executor::tests::", "community_sharding::tests::", "rpc::community_shard_http::tests::", "rpc::tests::community_auth_", "worker_startup::tests::", "worker_attestation_nonce::tests::", "rpc::tests::worker_attestation_nonce_tests::"), EXPECTED_LIBRARY_TESTS),
     }
     validate_selector_prefixes(targets)
     return targets

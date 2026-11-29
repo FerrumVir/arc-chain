@@ -512,6 +512,19 @@ when local resource limits prohibit compilation.
 
 ### Whole-model compatibility path
 
+- Whole-model community workers reserve a durable certificate nonce before
+  signing through `worker_attestation_nonce.rs`. A private, exclusively locked
+  per-identity record under `community-worker/` survives ordinary restarts;
+  each reservation persists the next counter before producing a signature.
+  New records begin at `2^63`, separating them from the ordinary legacy
+  low-counter sequence. This does not protect against restored older records,
+  deleted worker data, cloned identities, or arbitrary historic high nonces;
+  the unchanged chain certificate-replay guard remains authoritative.
+  Invalid records and reservation failures stop worker registration and claims.
+  Compute-only nodes drain before returning a fatal error, and a worker failure
+  discovered during clean shutdown withholds the desktop shutdown receipt after
+  the WAL barrier. Chain participants stop this worker path without stopping
+  consensus. Partial workers do not use these whole-job certificates.
 - Whole-model public jobs retain the two-permit compute limit described at
   `8949910b` (`rpc.rs:179`). The partial pipeline above has separate admission.
 - A whole-model worker job is not split. One stake-0 worker runs every layer
