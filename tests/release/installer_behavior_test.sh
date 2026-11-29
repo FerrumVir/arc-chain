@@ -599,7 +599,17 @@ EOF
 
 reset_legacy_supervisor_test_environment() {
     INSTALLER_OVERRIDE_UNDER_TEST=''
+    ARC_DIR_UNDER_TEST=''
+    ARC_TARGET_USER_UNDER_TEST=''
+    SUDO_USER_UNDER_TEST=''
+    MOCK_CURRENT_UID_UNDER_TEST=''
+    MOCK_CURRENT_USER_UNDER_TEST=''
+    MOCK_TARGET_USER_UNDER_TEST=''
+    MOCK_TARGET_GROUP_UNDER_TEST=''
+    MOCK_INSTALL_MARKER_UID_UNDER_TEST=''
+    MOCK_WORKER_POLICY_UID_UNDER_TEST=''
     MOCK_ROOT_OWNED_PREFIX_UNDER_TEST=''
+    MOCK_ROOT_OWNED_ANCESTORS_UNDER_TEST=false
     MOCK_SUDO_EXECUTE_UNDER_TEST=false
     MOCK_SYSTEMD_NODE_ACTIVE_UNDER_TEST=false
     MOCK_SYSTEMD_NODE_ENABLED_UNDER_TEST=false
@@ -610,7 +620,9 @@ reset_legacy_supervisor_test_environment() {
     MOCK_LEGACY_UPDATER_SERVICE_ACTIVE_UNDER_TEST=false
     MOCK_LEGACY_UPDATER_SERVICE_ENABLED_UNDER_TEST=false
     MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST=false
     MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST=false
     MOCK_LEGACY_LAUNCHD_NODE_LOADED_UNDER_TEST=false
     MOCK_LEGACY_LAUNCHD_UPDATER_LOADED_UNDER_TEST=false
     MOCK_LAUNCHD_NODE_PID_UNDER_TEST=''
@@ -622,10 +634,12 @@ reset_legacy_supervisor_test_environment() {
     MOCK_SYSTEMD_MAIN_PID_AFTER_UNDER_TEST=''
     MOCK_SYSTEMD_RESTART_DELAY_POLLS_UNDER_TEST=''
     MOCK_REAL_SLEEP_UNDER_TEST=false
+    MOCK_SERVICE_FAIL_MATCH_UNDER_TEST=''
     ARC_INSTALL_TEST_FAIL_AFTER_COPY_UNDER_TEST=''
     ARC_INSTALL_TEST_FAIL_AFTER_LEGACY_MARKER_FSYNC_UNDER_TEST=''
     ARC_NODE_VERSION_UNDER_TEST=''
     MOCK_HEALTH_PORT_UNDER_TEST=''
+    MOCK_HEALTH_STATUS_UNDER_TEST=''
     ARC_HEALTH_TIMEOUT_UNDER_TEST=''
     MOCK_TARGET_UID_UNDER_TEST=''
     MOCK_RELEASE_FIXTURE_DIR_UNDER_TEST=''
@@ -1616,7 +1630,8 @@ invoke_installer() {
         HOME="$sandbox/home" \
         USER='arc-community-test' \
         SUDO_USER="${SUDO_USER_UNDER_TEST:-}" \
-        ARC_DIR="$sandbox/arc" \
+        ARC_TARGET_USER="${ARC_TARGET_USER_UNDER_TEST:-}" \
+        ARC_DIR="${ARC_DIR_UNDER_TEST:-$sandbox/arc}" \
         ARC_NODE_VERSION="${ARC_NODE_VERSION_UNDER_TEST:-}" \
         TEST_UNAME_S="$os" \
         TEST_UNAME_M="$arch" \
@@ -1638,7 +1653,9 @@ invoke_installer() {
         MOCK_TARGET_UID="${MOCK_TARGET_UID_UNDER_TEST:-1000}" \
         MOCK_TARGET_GROUP="${MOCK_TARGET_GROUP_UNDER_TEST:-arc-community-test}" \
         MOCK_INSTALL_MARKER_UID="${MOCK_INSTALL_MARKER_UID_UNDER_TEST:-${MOCK_TARGET_UID_UNDER_TEST:-1000}}" \
+        MOCK_WORKER_POLICY_UID="${MOCK_WORKER_POLICY_UID_UNDER_TEST:-${MOCK_TARGET_UID_UNDER_TEST:-1000}}" \
         MOCK_ROOT_OWNED_PREFIX="${MOCK_ROOT_OWNED_PREFIX_UNDER_TEST:-}" \
+        MOCK_ROOT_OWNED_ANCESTORS="${MOCK_ROOT_OWNED_ANCESTORS_UNDER_TEST:-false}" \
         MOCK_SUDO_EXECUTE="${MOCK_SUDO_EXECUTE_UNDER_TEST:-false}" \
         MOCK_TARGET_HOME="$sandbox/home" \
         MOCK_HEALTH_PORT="${MOCK_HEALTH_PORT_UNDER_TEST:-}" \
@@ -1662,7 +1679,9 @@ invoke_installer() {
         MOCK_SYSTEMD_MAIN_PID_AFTER="${MOCK_SYSTEMD_MAIN_PID_AFTER_UNDER_TEST:-}" \
         MOCK_SYSTEMD_RESTART_DELAY_POLLS="${MOCK_SYSTEMD_RESTART_DELAY_POLLS_UNDER_TEST:-}" \
         MOCK_LAUNCHD_NODE_LOADED="${MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST:-false}" \
+        MOCK_LAUNCHD_NODE_DISABLED="${MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST:-false}" \
         MOCK_LAUNCHD_UPDATER_LOADED="${MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST:-false}" \
+        MOCK_LAUNCHD_UPDATER_DISABLED="${MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST:-false}" \
         MOCK_LEGACY_LAUNCHD_NODE_LOADED="${MOCK_LEGACY_LAUNCHD_NODE_LOADED_UNDER_TEST:-false}" \
         MOCK_LEGACY_LAUNCHD_UPDATER_LOADED="${MOCK_LEGACY_LAUNCHD_UPDATER_LOADED_UNDER_TEST:-false}" \
         MOCK_LAUNCHD_NODE_PID="${MOCK_LAUNCHD_NODE_PID_UNDER_TEST:-}" \
@@ -2725,6 +2744,1598 @@ transaction_contract_covers_every_service_scope() {
         'installer never commits the full transaction after health succeeds' || return 1
 }
 
+SPAWNED_PID=""
+SPAWNED_WAITER_PID=""
+spawn_reaped_sleep_pid() {
+    local pid_file="$1"
+    rm -f "$pid_file"
+    (
+        /bin/sleep 300 &
+        printf '%s\n' "$!" >"$pid_file"
+        wait "$!"
+    ) &
+    SPAWNED_WAITER_PID=$!
+    while [ ! -s "$pid_file" ]; do /bin/sleep 0.01; done
+    SPAWNED_PID="$(sed -n '1p' "$pid_file")"
+    ACTIVE_TEST_PIDS="$ACTIVE_TEST_PIDS $SPAWNED_PID $SPAWNED_WAITER_PID"
+}
+
+stop_reaped_sleep_pid() {
+    local real_pid="$1" waiter_pid="$2"
+    kill -KILL "$real_pid" "$waiter_pid" 2>/dev/null || true
+    wait "$waiter_pid" 2>/dev/null || true
+}
+
+wait_for_pid_exit() {
+    local pid="$1" tries=0
+    while [ "$tries" -lt 40 ]; do
+        kill -0 "$pid" 2>/dev/null || return 0
+        /bin/sleep 0.05
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
+install_stateful_systemctl_shim() {
+    local sandbox="$1"
+    rm -f "$sandbox/bin/systemctl"
+    cat >"$sandbox/bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+set -u
+printf 'systemctl %s\n' "$*" >>"${MOCK_SERVICE_LOG:?MOCK_SERVICE_LOG is required}"
+state_dir="${MOCK_SYSTEMD_STATE_DIR:?MOCK_SYSTEMD_STATE_DIR is required}"
+mkdir -p "$state_dir"
+if [ "${1:-}" = --user ]; then
+    shift
+fi
+action="${1:-}"
+shift || true
+case "$action" in
+    show-environment) exit 0 ;;
+    show)
+        property=""
+        unit=""
+        for candidate in "$@"; do
+            case "$candidate" in
+                --property=*) property="${candidate#--property=}" ;;
+                --*) ;;
+                *) unit="$candidate" ;;
+            esac
+        done
+        if [ -f "$state_dir/${unit}.show_fail" ]; then
+            exit 1
+        fi
+        script_file="$state_dir/${unit}.script"
+        poll_file="$state_dir/${unit}.poll"
+        [ -f "$script_file" ] || exit 1
+        poll=0
+        if [ -f "$poll_file" ]; then
+            poll="$(sed -n '1p' "$poll_file")"
+        fi
+        total_lines="$(wc -l < "$script_file" | tr -d '[:space:]')"
+        [ "${total_lines:-0}" -ge 1 ] || exit 1
+        if [ "$property" = MainPID ]; then
+            poll=$((poll + 1))
+            printf '%s\n' "$poll" >"$poll_file"
+        fi
+        line_num="$poll"
+        if [ "$line_num" -lt 1 ]; then
+            line_num=1
+        fi
+        if [ "$line_num" -gt "$total_lines" ]; then
+            line_num="$total_lines"
+        fi
+        row="$(sed -n "${line_num}p" "$script_file")"
+        active_state="$(printf '%s\n' "$row" | cut -d'|' -f1)"
+        sub_state="$(printf '%s\n' "$row" | cut -d'|' -f2)"
+        main_pid="$(printf '%s\n' "$row" | cut -d'|' -f3)"
+        case "$property" in
+            ActiveState) printf '%s\n' "$active_state" ;;
+            SubState) printf '%s\n' "$sub_state" ;;
+            MainPID) printf '%s\n' "$main_pid" ;;
+            *) exit 1 ;;
+        esac
+        exit 0
+        ;;
+    is-active)
+        unit=""
+        for candidate in "$@"; do
+            case "$candidate" in
+                --*) ;;
+                *) unit="$candidate" ;;
+            esac
+        done
+        if [ -f "$state_dir/${unit}.script" ]; then
+            poll=0
+            if [ -f "$state_dir/${unit}.poll" ]; then
+                poll="$(sed -n '1p' "$state_dir/${unit}.poll")"
+            fi
+            total_lines="$(wc -l < "$state_dir/${unit}.script" | tr -d '[:space:]')"
+            line_num="$poll"
+            [ "$line_num" -ge 1 ] || line_num=1
+            [ "$line_num" -le "$total_lines" ] || line_num="$total_lines"
+            row="$(sed -n "${line_num}p" "$state_dir/${unit}.script")"
+            active_state="$(printf '%s\n' "$row" | cut -d'|' -f1)"
+            [ "$active_state" = active ] && exit 0
+            exit 1
+        fi
+        if [ -f "$state_dir/${unit}.active" ] && [ "$(sed -n '1p' "$state_dir/${unit}.active")" = true ]; then
+            exit 0
+        fi
+        exit 1
+        ;;
+    is-enabled)
+        unit=""
+        for candidate in "$@"; do
+            case "$candidate" in
+                --*) ;;
+                *) unit="$candidate" ;;
+            esac
+        done
+        if [ -f "$state_dir/${unit}.enabled" ] && [ "$(sed -n '1p' "$state_dir/${unit}.enabled")" = true ]; then
+            exit 0
+        fi
+        exit 1
+        ;;
+    daemon-reload|start|restart|stop|enable|disable|reset-failed|set-property)
+        if [ -f "$state_dir/forbid_mutate" ]; then
+            printf 'forbidden mutating systemctl %s %s\n' "$action" "$*" >>"$state_dir/forbidden-systemctl.log"
+            exit 99
+        fi
+        now=false
+        for candidate in "$@"; do
+            case "$candidate" in
+                --now) now=true ;;
+                --*) ;;
+                *)
+                    case "$action" in
+                        start|restart)
+                            if [ -f "$state_dir/${candidate}.start_limit_hit" ]; then
+                                printf 'Job for %s failed because start of the service was attempted too often.\n' "$candidate" >&2
+                                exit 1
+                            fi
+                            printf 'true\n' >"$state_dir/${candidate}.active"
+                            if [ "$candidate" = arc-node.service ]; then
+                                printf 'active|running|4242\n' >"$state_dir/${candidate}.script"
+                                printf '0\n' >"$state_dir/${candidate}.poll"
+                            fi
+                            ;;
+                        reset-failed)
+                            if [ -f "$state_dir/${candidate}.reset_failed_fail" ]; then
+                                printf 'Failed to reset failed state of unit %s\n' "$candidate" >&2
+                                exit 1
+                            fi
+                            rm -f "$state_dir/${candidate}.start_limit_hit"
+                            ;;
+                        stop)
+                            printf 'false\n' >"$state_dir/${candidate}.active"
+                            if [ "$candidate" = arc-node.service ]; then
+                                printf 'inactive|dead|0\n' >"$state_dir/${candidate}.script"
+                                printf '0\n' >"$state_dir/${candidate}.poll"
+                            fi
+                            ;;
+                        enable)
+                            printf 'true\n' >"$state_dir/${candidate}.enabled"
+                            if [ "$now" = true ]; then
+                                printf 'true\n' >"$state_dir/${candidate}.active"
+                                if [ "$candidate" = arc-node.service ]; then
+                                    printf 'active|running|4242\n' >"$state_dir/${candidate}.script"
+                                    printf '0\n' >"$state_dir/${candidate}.poll"
+                                fi
+                            fi
+                            ;;
+                        disable)
+                            printf 'false\n' >"$state_dir/${candidate}.enabled"
+                            if [ "$now" = true ]; then
+                                printf 'false\n' >"$state_dir/${candidate}.active"
+                                if [ "$candidate" = arc-node.service ]; then
+                                    printf 'inactive|dead|0\n' >"$state_dir/${candidate}.script"
+                                    printf '0\n' >"$state_dir/${candidate}.poll"
+                                fi
+                            fi
+                            ;;
+                    esac
+                    ;;
+            esac
+        done
+        exit 0
+        ;;
+    *)
+        if [ -f "$state_dir/forbid_mutate" ]; then
+            printf 'forbidden unexpected systemctl %s %s\n' "$action" "$*" >>"$state_dir/forbidden-systemctl.log"
+            exit 99
+        fi
+        exit 0
+        ;;
+esac
+SH
+    chmod +x "$sandbox/bin/systemctl"
+}
+
+install_pid_table_ps_shim() {
+    local sandbox="$1"
+    rm -f "$sandbox/bin/ps"
+    cat >"$sandbox/bin/ps" <<'SH'
+#!/usr/bin/env bash
+set -u
+table_file="${MOCK_SYSTEMD_STATE_DIR:?MOCK_SYSTEMD_STATE_DIR is required}/ps-table"
+requested_pid=""
+format=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = -p ]; then
+        requested_pid="$arg"
+    elif [ "$prev" = -o ]; then
+        format="$arg"
+    fi
+    prev="$arg"
+done
+case " $* " in
+    *' -axo pid=,uid=,rss=,command='*|*' -axo pid=,uid=,command='*)
+        exit 0
+        ;;
+esac
+[ -n "$requested_pid" ] && [ -f "$table_file" ] || exit 1
+while IFS='|' read -r row_pid row_uid row_cmd; do
+    [ -n "$row_pid" ] || continue
+    if [ "$row_pid" = "$requested_pid" ]; then
+        case "$format" in
+            uid=) printf '%s\n' "$row_uid"; exit 0 ;;
+            command=) printf '%s\n' "$row_cmd"; exit 0 ;;
+            rss=) printf '0\n'; exit 0 ;;
+            *) exit 1 ;;
+        esac
+    fi
+done <"$table_file"
+exit 1
+SH
+    chmod +x "$sandbox/bin/ps"
+}
+
+install_forbidden_sudo_shim() {
+    local sandbox="$1"
+    rm -f "$sandbox/bin/sudo"
+    cat >"$sandbox/bin/sudo" <<'SH'
+#!/usr/bin/env bash
+set -u
+printf 'sudo %s\n' "$*" >>"${MOCK_SERVICE_LOG:?MOCK_SERVICE_LOG is required}"
+printf 'forbidden sudo %s\n' "$*" >>"${MOCK_SYSTEMD_STATE_DIR:?MOCK_SYSTEMD_STATE_DIR is required}/forbidden-sudo.log"
+printf 'sudo is forbidden in unprivileged system-user mode\n' >&2
+exit 98
+SH
+    chmod +x "$sandbox/bin/sudo"
+}
+
+install_modern_launchctl_disabled_shim() {
+    local sandbox="$1"
+    mkdir -p "$sandbox/bin/launchctl-real"
+    ln -sf "$sandbox/bin/platform-command" "$sandbox/bin/launchctl-real/launchctl"
+    rm -f "$sandbox/bin/launchctl"
+    cat >"$sandbox/bin/launchctl" <<'SH'
+#!/usr/bin/env bash
+set -u
+if [ "${1:-}" = print-disabled ]; then
+    printf 'launchctl %s\n' "$*" >>"${MOCK_SERVICE_LOG:?MOCK_SERVICE_LOG is required}"
+    printf 'disabled services = {\n'
+    [ "${MOCK_LAUNCHD_NODE_DISABLED:-false}" = true ] \
+        && printf '    "network.arc.node" => disabled\n'
+    [ "${MOCK_LAUNCHD_UPDATER_DISABLED:-false}" = true ] \
+        && printf '    "network.arc.update" => disabled\n'
+    printf '}\n'
+    exit 0
+fi
+exec "$(dirname "$0")/launchctl-real/launchctl" "$@"
+SH
+    chmod +x "$sandbox/bin/launchctl"
+}
+
+install_bootout_failing_launchctl_shim() {
+    local sandbox="$1"
+    mkdir -p "$sandbox/bin/launchctl-real"
+    ln -sf "$sandbox/bin/platform-command" "$sandbox/bin/launchctl-real/launchctl"
+    rm -f "$sandbox/bin/launchctl"
+    cat >"$sandbox/bin/launchctl" <<'SH'
+#!/usr/bin/env bash
+set -u
+if [ "${1:-}" = bootout ]; then
+    printf 'launchctl %s\n' "$*" >>"${MOCK_SERVICE_LOG:?MOCK_SERVICE_LOG is required}"
+    printf 'Boot-out failed: 5: Input/output error\n' >&2
+    exit 1
+fi
+exec "$(dirname "$0")/launchctl-real/launchctl" "$@"
+SH
+    chmod +x "$sandbox/bin/launchctl"
+}
+
+new_system_scope_sandbox() {
+    local base_root="${ARC_INSTALLER_TEST_TMPDIR:-${HOME:-}}"
+    case "$base_root" in
+        ''|/tmp|/tmp/*|/var/tmp|/var/tmp/*) base_root="$REPO_ROOT" ;;
+    esac
+    ARC_INSTALLER_TEST_TMPDIR="$base_root" new_sandbox
+}
+
+update_only_systemd_state_matrix_preserves_stopped_disabled_and_recovers_enabled_failed() {
+    local scope case_name active_state sub_state node_enabled timer_active timer_enabled health_status expect_kind
+    local sandbox arc_dir data_dir unit_dir state_dir output sc_prefix
+    local before_node_sha before_unit_sha status reset_line restart_line
+    local matrix='
+inactive-disabled|inactive|dead|false|false|false|unreachable|staged_stopped
+inactive-enabled|inactive|dead|true|false|true|unreachable|staged_stopped
+failed-disabled|failed|failed|false|false|false|unreachable|staged_stopped
+failed-enabled-ok|failed|failed|true|true|true|ok|restart_keep_enabled
+failed-enabled-start-limit-hit|failed|failed|true|true|true|ok|restart_reset_failed_ok
+failed-enabled-reset-failed-error|failed|failed|true|true|true|ok|rollback_reset_failed_error
+failed-enabled-health-fail|failed|failed|true|true|true|starting|rollback_failed_enabled
+active-disabled-timer-stopped|active|running|false|false|false|ok|restart_keep_disabled_timer_stopped
+active-disabled-timer-active|active|running|false|true|false|ok|restart_keep_disabled_timer_active
+active-disabled-health-fail|active|running|false|false|false|starting|rollback_disabled_active
+activating-disabled-health-fail|activating|auto-restart|false|false|false|starting|rollback_disabled_active
+active-enabled-ok|active|running|true|true|true|ok|restart_keep_enabled
+unknown-state|maintenance|custom|true|true|true|ok|fail_before_swap
+show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
+'
+    for scope in user system; do
+        while IFS='|' read -r case_name active_state sub_state node_enabled timer_active timer_enabled health_status expect_kind; do
+            [ -n "$case_name" ] || continue
+            reset_legacy_supervisor_test_environment
+            if [ "$scope" = system ]; then
+                new_system_scope_sandbox
+            else
+                new_sandbox
+            fi
+            sandbox="$NEW_SANDBOX"
+            state_dir="$sandbox/systemd-state"
+            mkdir -p "$state_dir"
+            ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+            MOCK_HEALTH_PORT_UNDER_TEST=18444
+            MOCK_HEALTH_STATUS_UNDER_TEST=ok
+            ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+            output="$sandbox/base-$scope-$case_name.out"
+
+            if [ "$scope" = user ]; then
+                arc_dir="$sandbox/arc"
+                unit_dir="$sandbox/home/.config/systemd/user"
+                sc_prefix='systemctl --user'
+                printf 'local test model bytes\n' >"$sandbox/model.gguf"
+                if ! invoke_installer "$sandbox" Linux x86_64 \
+                    "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
+                    --user-service --port 18444 --model "$sandbox/model.gguf" --worker-mode full >"$output" 2>&1; then
+                    sed -n '1,180p' "$output"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+            else
+                prepare_installer_systemd_sandbox "$sandbox"
+                mkdir -p "$sandbox/system-root"
+                chmod 755 "$sandbox" "$sandbox/systemd-system" "$sandbox/system-root"
+                arc_dir="$sandbox/system-root/arc-chain"
+                data_dir="$sandbox/system-root/arc-data"
+                unit_dir="$sandbox/systemd-system"
+                sc_prefix='systemctl'
+                ARC_DIR_UNDER_TEST="$arc_dir"
+                MOCK_CURRENT_UID_UNDER_TEST=0
+                MOCK_CURRENT_USER_UNDER_TEST=root
+                SUDO_USER_UNDER_TEST=arc-community-test
+                MOCK_TARGET_USER_UNDER_TEST=arc-community-test
+                MOCK_TARGET_UID_UNDER_TEST=1000
+                MOCK_TARGET_GROUP_UNDER_TEST=arc-community-test
+                MOCK_INSTALL_MARKER_UID_UNDER_TEST=0
+                MOCK_WORKER_POLICY_UID_UNDER_TEST=0
+                MOCK_ROOT_OWNED_PREFIX_UNDER_TEST="$sandbox"
+                MOCK_ROOT_OWNED_ANCESTORS_UNDER_TEST=true
+                MOCK_SUDO_EXECUTE_UNDER_TEST=true
+                if ! invoke_installer "$sandbox" Linux x86_64 \
+                    "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
+                    --system-service --install-dir "$arc_dir" --data-dir "$data_dir" --port 18444 >"$output" 2>&1; then
+                    sed -n '1,180p' "$output"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                SUDO_USER_UNDER_TEST=''
+                ARC_TARGET_USER_UNDER_TEST=arc-community-test
+            fi
+
+            before_node_sha="$(file_sha256 "$arc_dir/bin/arc-node")"
+            before_unit_sha="$(file_sha256 "$unit_dir/arc-node.service")"
+            install_stateful_systemctl_shim "$sandbox"
+            rm -f "$state_dir/arc-node.service.poll" \
+                "$state_dir/arc-node.service.show_fail" \
+                "$state_dir/arc-node.service.start_limit_hit" \
+                "$state_dir/arc-node.service.reset_failed_fail"
+            if [ "$active_state" = show_fail ]; then
+                : >"$state_dir/arc-node.service.show_fail"
+            else
+                printf '%s|%s|4242\n' "$active_state" "$sub_state" >"$state_dir/arc-node.service.script"
+            fi
+            if [ "$case_name" = failed-enabled-start-limit-hit ]; then
+                : >"$state_dir/arc-node.service.start_limit_hit"
+            elif [ "$case_name" = failed-enabled-reset-failed-error ]; then
+                : >"$state_dir/arc-node.service.start_limit_hit"
+                : >"$state_dir/arc-node.service.reset_failed_fail"
+            fi
+            printf '%s\n' "$node_enabled" >"$state_dir/arc-node.service.enabled"
+            printf '%s\n' "$timer_active" >"$state_dir/arc-node-update.timer.active"
+            printf '%s\n' "$timer_enabled" >"$state_dir/arc-node-update.timer.enabled"
+            : >"$sandbox/service.log"
+            : >"$sandbox/curl.log"
+
+            ARC_NODE_VERSION_UNDER_TEST=''
+            MOCK_HEALTH_STATUS_UNDER_TEST="$health_status"
+            output="$sandbox/update-$scope-$case_name.out"
+            if [ "$scope" = user ]; then
+                invoke_installer "$sandbox" Linux x86_64 \
+                    "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+                    --update-only >"$output" 2>&1
+            else
+                invoke_installer "$sandbox" Linux x86_64 \
+                    "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+                    --update-only --install-dir "$arc_dir" --service-scope system >"$output" 2>&1
+            fi
+            status=$?
+
+            case "$expect_kind" in
+                staged_stopped)
+                    if [ "$status" -ne 0 ]; then
+                        printf '%s/%s unexpectedly failed (exit %s):\n' "$scope" "$case_name" "$status"
+                        sed -n '1,180p' "$output"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    fi
+                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.23' || {
+                        printf '%s/%s did not stage v0.8.23 binary\n' "$scope" "$case_name"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix (enable|start|restart|reset-failed) arc-node\\.service" \
+                        "$scope/$case_name enabled, reset, or started stopped/disabled node service" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix (enable|start|restart) arc-node-update\\.timer" \
+                        "$scope/$case_name re-enabled or started stopped/disabled updater timer" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.enabled" "^$node_enabled\$" \
+                        "$scope/$case_name mutated node enablement" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node-update.timer.enabled" "^$timer_enabled\$" \
+                        "$scope/$case_name mutated updater timer enablement" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node-update.timer.active" "^$timer_active\$" \
+                        "$scope/$case_name started stopped updater timer" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$output" 'staged stopped/disabled; not started or serving inference' \
+                        "$scope/$case_name omitted truthful staged-stopped summary" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$output" 'is reachable and reports status=ok' \
+                        "$scope/$case_name falsely claimed running health" || { reset_legacy_supervisor_test_environment; return 1; }
+                    if [ "$scope" = user ]; then
+                        assert_file_contains "$output" 'full-integer-worker \(staged stopped, not serving; configured=full\)' \
+                            "$scope/$case_name claimed active inference on staged-stopped worker" || { reset_legacy_supervisor_test_environment; return 1; }
+                    fi
+                    ;;
+                restart_keep_enabled|restart_reset_failed_ok)
+                    if [ "$status" -ne 0 ]; then
+                        printf '%s/%s unexpectedly failed (exit %s):\n' "$scope" "$case_name" "$status"
+                        sed -n '1,180p' "$output"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    fi
+                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.23' || {
+                        printf '%s/%s did not commit v0.8.23\n' "$scope" "$case_name"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    }
+                    assert_log_contains_literal "$sandbox/service.log" "$sc_prefix restart arc-node.service" \
+                        "$scope/$case_name did not restart node service" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_log_contains_literal "$sandbox/service.log" "$sc_prefix restart arc-node-update.timer" \
+                        "$scope/$case_name did not refresh active updater timer" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix enable " \
+                        "$scope/$case_name unnecessarily re-enabled units on --update-only" || { reset_legacy_supervisor_test_environment; return 1; }
+                    if [ "$active_state" = failed ]; then
+                        reset_line="$(grep -Fn "$sc_prefix reset-failed arc-node.service" "$sandbox/service.log" | sed -n '1s/:.*//p')"
+                        restart_line="$(grep -Fn "$sc_prefix restart arc-node.service" "$sandbox/service.log" | sed -n '1s/:.*//p')"
+                        if [ -z "$reset_line" ] || [ -z "$restart_line" ] || [ "$reset_line" -ge "$restart_line" ]; then
+                            printf '%s/%s did not run scoped reset-failed before restart (reset=%s restart=%s)\n' \
+                                "$scope" "$case_name" "${reset_line:-missing}" "${restart_line:-missing}"
+                            reset_legacy_supervisor_test_environment
+                            return 1
+                        fi
+                        [ ! -e "$state_dir/arc-node.service.start_limit_hit" ] || {
+                            printf '%s/%s left start-limit-hit latched after recovery\n' "$scope" "$case_name"
+                            reset_legacy_supervisor_test_environment
+                            return 1
+                        }
+                    fi
+                    assert_file_contains "$state_dir/arc-node.service.enabled" '^true$' \
+                        "$scope/$case_name lost node enablement" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$output" 'is reachable and reports status=ok' \
+                        "$scope/$case_name skipped health verification" || { reset_legacy_supervisor_test_environment; return 1; }
+                    ;;
+                rollback_reset_failed_error)
+                    if [ "$status" -eq 0 ]; then
+                        printf '%s/%s swallowed a reset-failed failure\n' "$scope" "$case_name"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    fi
+                    assert_log_contains_literal "$sandbox/service.log" "$sc_prefix reset-failed arc-node.service" \
+                        "$scope/$case_name did not invoke scoped reset-failed" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix restart arc-node\\.service\$" \
+                        "$scope/$case_name proceeded to restart after reset-failed failed" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_equals "$before_node_sha" "$(file_sha256 "$arc_dir/bin/arc-node")" \
+                        "$scope/$case_name did not roll back arc-node binary after reset-failed error" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_equals "$before_unit_sha" "$(file_sha256 "$unit_dir/arc-node.service")" \
+                        "$scope/$case_name did not roll back unit file after reset-failed error" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.enabled" '^true$' \
+                        "$scope/$case_name lost enabled state on reset-failed rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.active" '^false$' \
+                        "$scope/$case_name started node during reset-failed rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    ;;
+                restart_keep_disabled_timer_stopped)
+                    if [ "$status" -ne 0 ]; then
+                        printf '%s/%s unexpectedly failed (exit %s):\n' "$scope" "$case_name" "$status"
+                        sed -n '1,180p' "$output"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    fi
+                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.23' || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_log_contains_literal "$sandbox/service.log" "$sc_prefix restart arc-node.service" \
+                        "$scope/$case_name did not restart active disabled node" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix enable " \
+                        "$scope/$case_name re-enabled disabled units" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix (start|restart) arc-node-update\\.timer" \
+                        "$scope/$case_name started stopped updater timer" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.enabled" '^false$' \
+                        "$scope/$case_name re-enabled disabled active node" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node-update.timer.enabled" '^false$' \
+                        "$scope/$case_name re-enabled disabled updater timer" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node-update.timer.active" '^false$' \
+                        "$scope/$case_name activated stopped updater timer" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$output" 'is reachable and reports status=ok' \
+                        "$scope/$case_name skipped health check for active node" || { reset_legacy_supervisor_test_environment; return 1; }
+                    ;;
+                restart_keep_disabled_timer_active)
+                    if [ "$status" -ne 0 ]; then
+                        printf '%s/%s unexpectedly failed (exit %s):\n' "$scope" "$case_name" "$status"
+                        sed -n '1,180p' "$output"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    fi
+                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.23' || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_log_contains_literal "$sandbox/service.log" "$sc_prefix restart arc-node.service" \
+                        "$scope/$case_name did not restart active disabled node" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_log_contains_literal "$sandbox/service.log" "$sc_prefix restart arc-node-update.timer" \
+                        "$scope/$case_name did not refresh active disabled updater timer" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix enable " \
+                        "$scope/$case_name re-enabled disabled units" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.enabled" '^false$' \
+                        "$scope/$case_name re-enabled disabled node" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node-update.timer.enabled" '^false$' \
+                        "$scope/$case_name re-enabled disabled updater timer" || { reset_legacy_supervisor_test_environment; return 1; }
+                    ;;
+                rollback_failed_enabled)
+                    if [ "$status" -eq 0 ]; then
+                        printf '%s/%s unexpectedly succeeded despite non-ready health\n' "$scope" "$case_name"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    fi
+                    assert_equals "$before_node_sha" "$(file_sha256 "$arc_dir/bin/arc-node")" \
+                        "$scope/$case_name did not roll back arc-node binary" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_equals "$before_unit_sha" "$(file_sha256 "$unit_dir/arc-node.service")" \
+                        "$scope/$case_name did not roll back unit file" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.enabled" '^true$' \
+                        "$scope/$case_name lost enabled state on rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.active" '^false$' \
+                        "$scope/$case_name left failed node running after rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    ;;
+                rollback_disabled_active)
+                    if [ "$status" -eq 0 ]; then
+                        printf '%s/%s unexpectedly succeeded despite non-ready health\n' "$scope" "$case_name"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    fi
+                    assert_equals "$before_node_sha" "$(file_sha256 "$arc_dir/bin/arc-node")" \
+                        "$scope/$case_name did not roll back arc-node binary" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix enable " \
+                        "$scope/$case_name re-enabled disabled units during update or rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.enabled" '^false$' \
+                        "$scope/$case_name re-enabled disabled live node on rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node.service.active" '^true$' \
+                        "$scope/$case_name stopped previously live node on rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node-update.timer.enabled" '^false$' \
+                        "$scope/$case_name re-enabled updater timer on rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$state_dir/arc-node-update.timer.active" '^false$' \
+                        "$scope/$case_name started updater timer on rollback" || { reset_legacy_supervisor_test_environment; return 1; }
+                    ;;
+                fail_before_swap)
+                    if [ "$status" -eq 0 ]; then
+                        printf '%s/%s unexpectedly accepted unknown/unreadable systemd state\n' "$scope" "$case_name"
+                        reset_legacy_supervisor_test_environment
+                        return 1
+                    fi
+                    assert_equals "$before_node_sha" "$(file_sha256 "$arc_dir/bin/arc-node")" \
+                        "$scope/$case_name modified arc-node despite unknown/unreadable state" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_not_contains "$sandbox/service.log" "^$sc_prefix (enable|start|restart) " \
+                        "$scope/$case_name mutated service state on unknown/unreadable capture" || { reset_legacy_supervisor_test_environment; return 1; }
+                    ;;
+            esac
+            reset_legacy_supervisor_test_environment
+        done <<EOF
+$matrix
+EOF
+    done
+
+    reset_legacy_supervisor_test_environment
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    state_dir="$sandbox/systemd-state"
+    mkdir -p "$state_dir"
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    MOCK_HEALTH_PORT_UNDER_TEST=18444
+    MOCK_HEALTH_STATUS_UNDER_TEST=ok
+    ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+    output="$sandbox/no-auto-update-base.out"
+    if ! invoke_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
+        --user-service --port 18444 >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    install_stateful_systemctl_shim "$sandbox"
+    printf 'active|running|4242\n' >"$state_dir/arc-node.service.script"
+    printf 'true\n' >"$state_dir/arc-node.service.enabled"
+    printf 'true\n' >"$state_dir/arc-node-update.timer.active"
+    printf 'true\n' >"$state_dir/arc-node-update.timer.enabled"
+    : >"$sandbox/service.log"
+    ARC_NODE_VERSION_UNDER_TEST=''
+    output="$sandbox/no-auto-update-upgrade.out"
+    if ! invoke_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --update-only --no-auto-update >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    reset_legacy_supervisor_test_environment
+    assert_log_contains_literal "$sandbox/service.log" 'systemctl --user disable --now arc-node-update.timer' \
+        '--no-auto-update did not disable the existing updater timer on --update-only' || return 1
+    [ ! -e "$sandbox/home/.config/systemd/user/arc-node-update.timer" ] \
+        && [ ! -e "$sandbox/home/.config/systemd/user/arc-node-update.service" ] || {
+        printf '--no-auto-update left updater unit files behind on --update-only\n'
+        return 1
+    }
+}
+
+update_only_launchd_state_matrix_preserves_unloaded_and_disabled() {
+    local case_name node_loaded node_disabled updater_loaded updater_disabled disabled_syntax expect_mode
+    local sandbox host_uid output status node_pid node_waiter before_node_sha
+    local bootout_line kickstart_line last_enable_line last_disable_line rb_tail
+    local matrix='
+unloaded-enabled|false|false|false|false|legacy|staged_stopped
+unloaded-disabled-legacy|false|true|false|true|legacy|staged_stopped
+loaded-disabled-legacy|true|true|true|true|legacy|staged_stopped
+loaded-disabled-modern|true|true|true|true|modern|staged_stopped
+active-node-disabled-updater|true|false|false|true|modern|active_node_disabled_updater
+active-both|true|false|true|false|legacy|active_both
+'
+    host_uid="$(id -u)"
+    while IFS='|' read -r case_name node_loaded node_disabled updater_loaded updater_disabled disabled_syntax expect_mode; do
+        [ -n "$case_name" ] || continue
+        reset_legacy_supervisor_test_environment
+        new_sandbox
+        sandbox="$NEW_SANDBOX"
+        printf 'local test model bytes\n' >"$sandbox/model.gguf"
+        MOCK_TARGET_UID_UNDER_TEST="$host_uid"
+        MOCK_HEALTH_PORT_UNDER_TEST=18444
+        MOCK_HEALTH_STATUS_UNDER_TEST=ok
+        ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+        ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+        output="$sandbox/launchd-base-$case_name.out"
+        if ! invoke_installer "$sandbox" Darwin x86_64 \
+            "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
+            --port 18444 --model "$sandbox/model.gguf" --worker-mode full >"$output" 2>&1; then
+            sed -n '1,180p' "$output"
+            reset_legacy_supervisor_test_environment
+            return 1
+        fi
+
+        if [ "$disabled_syntax" = modern ]; then
+            install_modern_launchctl_disabled_shim "$sandbox"
+        fi
+        printf '%s\n' "$node_loaded" >"$sandbox/launchd-state/network.arc.node.loaded"
+        printf '%s\n' "$updater_loaded" >"$sandbox/launchd-state/network.arc.update.loaded"
+        MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST="$node_loaded"
+        MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST="$node_disabled"
+        MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST="$updater_loaded"
+        MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST="$updater_disabled"
+        ARC_NODE_VERSION_UNDER_TEST=''
+        node_pid=""
+        node_waiter=""
+        if [ "$expect_mode" = staged_stopped ]; then
+            MOCK_HEALTH_STATUS_UNDER_TEST=unreachable
+        else
+            spawn_reaped_sleep_pid "$sandbox/launchd-node.pid"
+            node_pid="$SPAWNED_PID"
+            node_waiter="$SPAWNED_WAITER_PID"
+            MOCK_LAUNCHD_NODE_PID_UNDER_TEST="$node_pid"
+            MOCK_PS_COMMAND_UNDER_TEST="$sandbox/arc/bin/arc-node --rpc 127.0.0.1:18444"
+            MOCK_HEALTH_STATUS_UNDER_TEST=ok
+        fi
+        : >"$sandbox/service.log"
+        output="$sandbox/launchd-update-$case_name.out"
+        invoke_installer "$sandbox" Darwin x86_64 \
+            "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+            --update-only >"$output" 2>&1
+        status=$?
+
+        if [ -n "$node_pid" ]; then
+            if ! wait_for_pid_exit "$node_pid"; then
+                stop_reaped_sleep_pid "$node_pid" "$node_waiter"
+                reset_legacy_supervisor_test_environment
+                printf 'launchd/%s did not gracefully terminate prior node PID\n' "$case_name"
+                return 1
+            fi
+            stop_reaped_sleep_pid "$node_pid" "$node_waiter"
+        fi
+        reset_legacy_supervisor_test_environment
+
+        if [ "$status" -ne 0 ]; then
+            printf 'launchd/%s failed unexpectedly (exit %s):\n' "$case_name" "$status"
+            sed -n '1,180p' "$output"
+            return 1
+        fi
+        "$sandbox/arc/bin/arc-node" --version | grep -Fq '0.8.23' || {
+            printf 'launchd/%s did not stage/commit v0.8.23\n' "$case_name"
+            return 1
+        }
+        [ -f "$sandbox/home/Library/LaunchAgents/network.arc.node.plist" ] \
+            && [ -f "$sandbox/home/Library/LaunchAgents/network.arc.update.plist" ] || {
+            printf 'launchd/%s did not retain updated plists\n' "$case_name"
+            return 1
+        }
+
+        case "$expect_mode" in
+            staged_stopped)
+                assert_file_not_contains "$sandbox/service.log" '^launchctl (enable|bootstrap|kickstart|bootout) ' \
+                    "launchd/$case_name enabled, bootstrapped, kickstarted, or booted out an unloaded/disabled agent" || return 1
+                assert_file_contains "$sandbox/launchd-state/network.arc.node.loaded" "^$node_loaded\$" \
+                    "launchd/$case_name changed node loaded state" || return 1
+                assert_file_contains "$sandbox/launchd-state/network.arc.update.loaded" "^$updater_loaded\$" \
+                    "launchd/$case_name changed updater loaded state" || return 1
+                assert_file_contains "$output" 'staged stopped/disabled; not started or serving inference' \
+                    "launchd/$case_name omitted truthful staged-stopped summary" || return 1
+                assert_file_contains "$output" 'full-integer-worker \(staged stopped, not serving; configured=full\)' \
+                    "launchd/$case_name claimed active inference when staged stopped" || return 1
+                assert_file_not_contains "$output" 'is reachable and reports status=ok' \
+                    "launchd/$case_name falsely reported running health" || return 1
+                ;;
+            active_node_disabled_updater)
+                assert_file_contains "$sandbox/service.log" '^launchctl kickstart (gui|user)/[0-9]+/network\.arc\.node$' \
+                    "launchd/$case_name did not kickstart loaded enabled node" || return 1
+                assert_file_not_contains "$sandbox/service.log" '^launchctl (enable|bootstrap) .*(network\.arc\.update|network\.arc\.update\.plist)' \
+                    "launchd/$case_name re-enabled or bootstrapped disabled/unloaded updater" || return 1
+                assert_file_contains "$sandbox/launchd-state/network.arc.update.loaded" '^false$' \
+                    "launchd/$case_name loaded an unloaded disabled updater" || return 1
+                assert_file_contains "$output" 'is reachable and reports status=ok' \
+                    "launchd/$case_name skipped health check for active node" || return 1
+                ;;
+            active_both)
+                assert_file_contains "$sandbox/service.log" '^launchctl kickstart (gui|user)/[0-9]+/network\.arc\.node$' \
+                    "launchd/$case_name did not kickstart active node" || return 1
+                assert_file_not_contains "$sandbox/service.log" '^launchctl bootout (gui|user)/[0-9]+/network\.arc\.update$' \
+                    "launchd/$case_name unloaded its active updater" || return 1
+                assert_file_contains "$sandbox/launchd-state/network.arc.update.loaded" '^true$' \
+                    "launchd/$case_name unloaded updater state" || return 1
+                assert_file_contains "$output" 'is reachable and reports status=ok' \
+                    "launchd/$case_name skipped health check for active node" || return 1
+                ;;
+        esac
+    done <<EOF
+$matrix
+EOF
+
+    reset_legacy_supervisor_test_environment
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    MOCK_TARGET_UID_UNDER_TEST="$host_uid"
+    MOCK_HEALTH_PORT_UNDER_TEST=18444
+    MOCK_HEALTH_STATUS_UNDER_TEST=ok
+    ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    output="$sandbox/launchd-rb-base.out"
+    if ! invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    before_node_sha="$(file_sha256 "$sandbox/arc/bin/arc-node")"
+    printf 'true\n' >"$sandbox/launchd-state/network.arc.node.loaded"
+    printf 'true\n' >"$sandbox/launchd-state/network.arc.update.loaded"
+    MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST=true
+    MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST=true
+    MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST=true
+    MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST=true
+    ARC_NODE_VERSION_UNDER_TEST=''
+    ARC_INSTALL_TEST_FAIL_AFTER_COPY_UNDER_TEST=4
+    : >"$sandbox/service.log"
+    output="$sandbox/launchd-rb-disabled.out"
+    invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --update-only >"$output" 2>&1
+    status=$?
+    reset_legacy_supervisor_test_environment
+    if [ "$status" -eq 0 ]; then
+        printf 'launchd disabled rollback injection unexpectedly succeeded\n'
+        return 1
+    fi
+    assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
+        'launchd disabled rollback did not restore v0.8.0 binary' || return 1
+    assert_file_not_contains "$sandbox/service.log" '^launchctl (enable|bootstrap|kickstart|bootout) ' \
+        'launchd untouched disabled+loaded rollback mutated launchd jobs' || return 1
+    assert_file_contains "$sandbox/launchd-state/network.arc.node.loaded" '^true$' \
+        'launchd untouched disabled+loaded rollback unloaded node job' || return 1
+    assert_file_contains "$sandbox/launchd-state/network.arc.update.loaded" '^true$' \
+        'launchd untouched disabled+loaded rollback unloaded updater job' || return 1
+    assert_file_contains "$output" 'Previous ARC installation and service state restored' \
+        'launchd untouched disabled+loaded rollback did not report clean restoration' || return 1
+
+    reset_legacy_supervisor_test_environment
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    MOCK_TARGET_UID_UNDER_TEST="$host_uid"
+    MOCK_HEALTH_PORT_UNDER_TEST=18444
+    MOCK_HEALTH_STATUS_UNDER_TEST=ok
+    ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    output="$sandbox/launchd-reinstall-dis-unloaded-base.out"
+    if ! invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    before_node_sha="$(file_sha256 "$sandbox/arc/bin/arc-node")"
+    spawn_reaped_sleep_pid "$sandbox/launchd-reinstall-node.pid"
+    node_pid="$SPAWNED_PID"
+    node_waiter="$SPAWNED_WAITER_PID"
+    printf 'false\n' >"$sandbox/launchd-state/network.arc.node.loaded"
+    printf 'false\n' >"$sandbox/launchd-state/network.arc.update.loaded"
+    MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST=true
+    MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST=true
+    MOCK_LAUNCHD_NODE_PID_UNDER_TEST="$node_pid"
+    MOCK_PS_COMMAND_UNDER_TEST="$sandbox/arc/bin/arc-node --rpc 127.0.0.1:18444"
+    MOCK_HEALTH_STATUS_UNDER_TEST=starting
+    ARC_NODE_VERSION_UNDER_TEST=''
+    : >"$sandbox/service.log"
+    output="$sandbox/launchd-reinstall-dis-unloaded-rb.out"
+    invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --port 18444 >"$output" 2>&1
+    status=$?
+    if ! wait_for_pid_exit "$node_pid"; then
+        stop_reaped_sleep_pid "$node_pid" "$node_waiter"
+        reset_legacy_supervisor_test_environment
+        printf 'launchd non-update-only rollback left newly kickstarted node PID running\n'
+        return 1
+    fi
+    stop_reaped_sleep_pid "$node_pid" "$node_waiter"
+    reset_legacy_supervisor_test_environment
+    if [ "$status" -eq 0 ]; then
+        printf 'launchd reinstall with non-ready health unexpectedly succeeded\n'
+        return 1
+    fi
+    assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
+        'launchd reinstall disabled+unloaded rollback did not restore v0.8.0 binary' || return 1
+    assert_file_contains "$sandbox/launchd-state/network.arc.node.loaded" '^false$' \
+        'launchd reinstall rollback left newly bootstrapped node loaded' || return 1
+    assert_file_contains "$sandbox/launchd-state/network.arc.update.loaded" '^false$' \
+        'launchd reinstall rollback left newly bootstrapped updater loaded' || return 1
+    bootout_line="$(grep -En '^launchctl bootout (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | tail -n1 | cut -d: -f1)"
+    [ -n "$bootout_line" ] || {
+        printf 'launchd reinstall rollback did not boot out network.arc.node\n'
+        return 1
+    }
+    rb_tail="$sandbox/launchd-reinstall-dis-unloaded-tail.log"
+    sed -n "${bootout_line},\$p" "$sandbox/service.log" >"$rb_tail"
+    assert_file_contains "$rb_tail" '^launchctl bootout (gui|user)/[0-9]+/network\.arc\.update$' \
+        'launchd reinstall rollback did not boot out network.arc.update' || return 1
+    assert_file_contains "$rb_tail" '^launchctl disable (gui|user)/[0-9]+/network\.arc\.node$' \
+        'launchd reinstall rollback did not retain disabled state for node' || return 1
+    assert_file_contains "$rb_tail" '^launchctl disable (gui|user)/[0-9]+/network\.arc\.update$' \
+        'launchd reinstall rollback did not retain disabled state for updater' || return 1
+    assert_file_not_contains "$rb_tail" '^launchctl (enable|bootstrap|kickstart) ' \
+        'launchd reinstall rollback enabled or bootstrapped disabled labels' || return 1
+    assert_file_contains "$output" 'Previous ARC installation and service state restored' \
+        'launchd reinstall disabled+unloaded rollback did not report clean restoration' || return 1
+
+    reset_legacy_supervisor_test_environment
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    MOCK_TARGET_UID_UNDER_TEST="$host_uid"
+    MOCK_HEALTH_PORT_UNDER_TEST=18444
+    MOCK_HEALTH_STATUS_UNDER_TEST=ok
+    ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    output="$sandbox/launchd-reinstall-dis-loaded-base.out"
+    if ! invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    before_node_sha="$(file_sha256 "$sandbox/arc/bin/arc-node")"
+    spawn_reaped_sleep_pid "$sandbox/launchd-reinstall-loaded.pid"
+    node_pid="$SPAWNED_PID"
+    node_waiter="$SPAWNED_WAITER_PID"
+    printf 'true\n' >"$sandbox/launchd-state/network.arc.node.loaded"
+    printf 'true\n' >"$sandbox/launchd-state/network.arc.update.loaded"
+    MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST=true
+    MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST=true
+    MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST=true
+    MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST=true
+    MOCK_LAUNCHD_NODE_PID_UNDER_TEST="$node_pid"
+    MOCK_PS_COMMAND_UNDER_TEST="$sandbox/arc/bin/arc-node --rpc 127.0.0.1:18444"
+    MOCK_HEALTH_STATUS_UNDER_TEST=starting
+    ARC_NODE_VERSION_UNDER_TEST=''
+    : >"$sandbox/service.log"
+    output="$sandbox/launchd-reinstall-dis-loaded-rb.out"
+    invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --port 18444 >"$output" 2>&1
+    status=$?
+    stop_reaped_sleep_pid "$node_pid" "$node_waiter"
+    reset_legacy_supervisor_test_environment
+    if [ "$status" -eq 0 ]; then
+        printf 'launchd reinstall from disabled+loaded with non-ready health unexpectedly succeeded\n'
+        return 1
+    fi
+    assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
+        'launchd reinstall disabled+loaded rollback did not restore v0.8.0 binary' || return 1
+    assert_file_contains "$sandbox/launchd-state/network.arc.node.loaded" '^false$' \
+        'launchd mutated disabled+loaded rollback left node loaded' || return 1
+    assert_file_contains "$sandbox/launchd-state/network.arc.update.loaded" '^false$' \
+        'launchd mutated disabled+loaded rollback left updater loaded' || return 1
+    kickstart_line="$(grep -En '^launchctl kickstart (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | tail -n1 | cut -d: -f1)"
+    bootout_line="$(grep -En '^launchctl bootout (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | tail -n1 | cut -d: -f1)"
+    if [ -z "$kickstart_line" ] || [ -z "$bootout_line" ] || [ "$bootout_line" -le "$kickstart_line" ]; then
+        printf 'launchd mutated disabled+loaded rollback did not boot out after kickstart\n'
+        return 1
+    fi
+    rb_tail="$sandbox/launchd-reinstall-dis-loaded-tail.log"
+    sed -n "${bootout_line},\$p" "$sandbox/service.log" >"$rb_tail"
+    assert_file_not_contains "$rb_tail" '^launchctl (enable|bootstrap|kickstart) ' \
+        'launchd mutated disabled+loaded rollback enabled or bootstrapped disabled agents' || return 1
+    assert_file_not_contains "$output" 'Previous ARC installation and service state restored' \
+        'launchd mutated disabled+loaded rollback falsely claimed full service restoration' || return 1
+    assert_file_contains "$output" 'Rollback encountered an error' \
+        'launchd mutated disabled+loaded rollback did not report partial rollback warning' || return 1
+
+    reset_legacy_supervisor_test_environment
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    MOCK_TARGET_UID_UNDER_TEST="$host_uid"
+    MOCK_HEALTH_PORT_UNDER_TEST=18444
+    MOCK_HEALTH_STATUS_UNDER_TEST=ok
+    ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    output="$sandbox/launchd-stop-fail-base.out"
+    if ! invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    before_node_sha="$(file_sha256 "$sandbox/arc/bin/arc-node")"
+    spawn_reaped_sleep_pid "$sandbox/launchd-stop-fail.pid"
+    node_pid="$SPAWNED_PID"
+    node_waiter="$SPAWNED_WAITER_PID"
+    printf 'false\n' >"$sandbox/launchd-state/network.arc.node.loaded"
+    printf 'false\n' >"$sandbox/launchd-state/network.arc.update.loaded"
+    MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST=false
+    MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST=false
+    MOCK_LAUNCHD_NODE_PID_UNDER_TEST="$node_pid"
+    MOCK_PS_COMMAND_UNDER_TEST='/usr/bin/sleep 300'
+    MOCK_HEALTH_STATUS_UNDER_TEST=starting
+    ARC_NODE_VERSION_UNDER_TEST=''
+    : >"$sandbox/service.log"
+    output="$sandbox/launchd-stop-fail-rb.out"
+    invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --port 18444 >"$output" 2>&1
+    status=$?
+    kill -0 "$node_pid" 2>/dev/null || {
+        stop_reaped_sleep_pid "$node_pid" "$node_waiter"
+        reset_legacy_supervisor_test_environment
+        printf 'launchd stop-failure negative case killed unverified PID\n'
+        return 1
+    }
+    stop_reaped_sleep_pid "$node_pid" "$node_waiter"
+    reset_legacy_supervisor_test_environment
+    if [ "$status" -eq 0 ]; then
+        printf 'launchd stop-failure rollback case unexpectedly succeeded\n'
+        return 1
+    fi
+    assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
+        'launchd stop-failure rollback did not restore v0.8.0 binary' || return 1
+    last_enable_line="$(grep -En '^launchctl enable (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | tail -n1 | cut -d: -f1)"
+    last_disable_line="$(grep -En '^launchctl disable (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | tail -n1 | cut -d: -f1)"
+    if [ -z "$last_enable_line" ] || [ -z "$last_disable_line" ] || [ "$last_disable_line" -le "$last_enable_line" ]; then
+        printf 'launchd stop-failure rollback re-enabled a failed-to-stop live binary (enable=%s disable=%s)\n' \
+            "${last_enable_line:-missing}" "${last_disable_line:-missing}"
+        return 1
+    fi
+    assert_file_not_contains "$output" 'Previous ARC installation and service state restored' \
+        'launchd stop-failure rollback falsely claimed clean service restoration' || return 1
+    assert_file_contains "$output" 'Rollback encountered an error' \
+        'launchd stop-failure rollback did not report rollback error' || return 1
+
+    reset_legacy_supervisor_test_environment
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    MOCK_TARGET_UID_UNDER_TEST="$host_uid"
+    MOCK_HEALTH_PORT_UNDER_TEST=18444
+    MOCK_HEALTH_STATUS_UNDER_TEST=ok
+    ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    output="$sandbox/launchd-bootout-fail-base.out"
+    if ! invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    before_node_sha="$(file_sha256 "$sandbox/arc/bin/arc-node")"
+    install_bootout_failing_launchctl_shim "$sandbox"
+    printf 'false\n' >"$sandbox/launchd-state/network.arc.node.loaded"
+    printf 'false\n' >"$sandbox/launchd-state/network.arc.update.loaded"
+    MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST=true
+    MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST=true
+    MOCK_HEALTH_STATUS_UNDER_TEST=starting
+    ARC_NODE_VERSION_UNDER_TEST=''
+    : >"$sandbox/service.log"
+    output="$sandbox/launchd-bootout-fail-rb.out"
+    invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --port 18444 >"$output" 2>&1
+    status=$?
+    reset_legacy_supervisor_test_environment
+    if [ "$status" -eq 0 ]; then
+        printf 'launchd bootout-failure rollback case unexpectedly succeeded\n'
+        return 1
+    fi
+    assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
+        'launchd bootout-failure rollback did not restore v0.8.0 binary' || return 1
+    bootout_line="$(grep -En '^launchctl bootout (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | sed -n '1s/:.*//p')"
+    [ -n "$bootout_line" ] || {
+        printf 'launchd bootout-failure rollback never attempted bootout\n'
+        return 1
+    }
+    rb_tail="$sandbox/launchd-bootout-fail-tail.log"
+    sed -n "${bootout_line},\$p" "$sandbox/service.log" >"$rb_tail"
+    assert_file_contains "$rb_tail" '^launchctl disable (gui|user)/[0-9]+/network\.arc\.node$' \
+        'launchd bootout-failure rollback did not retain disabled node state' || return 1
+    assert_file_contains "$rb_tail" '^launchctl disable (gui|user)/[0-9]+/network\.arc\.update$' \
+        'launchd bootout-failure rollback did not retain disabled updater state' || return 1
+    assert_file_not_contains "$rb_tail" '^launchctl (enable|bootstrap|kickstart) ' \
+        'launchd bootout-failure rollback enabled or bootstrapped after bootout failure' || return 1
+    assert_file_not_contains "$output" 'Previous ARC installation and service state restored' \
+        'launchd bootout-failure rollback falsely claimed clean service restoration' || return 1
+    assert_file_contains "$output" 'Rollback encountered an error' \
+        'launchd bootout-failure rollback did not report rollback error' || return 1
+
+    reset_legacy_supervisor_test_environment
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    MOCK_TARGET_UID_UNDER_TEST="$host_uid"
+    MOCK_HEALTH_PORT_UNDER_TEST=18444
+    MOCK_HEALTH_STATUS_UNDER_TEST=ok
+    ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    output="$sandbox/launchd-no-updater-base.out"
+    if ! invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    printf 'false\n' >"$sandbox/launchd-state/network.arc.node.loaded"
+    printf 'true\n' >"$sandbox/launchd-state/network.arc.update.loaded"
+    MOCK_LAUNCHD_NODE_LOADED_UNDER_TEST=false
+    MOCK_LAUNCHD_NODE_DISABLED_UNDER_TEST=false
+    MOCK_LAUNCHD_UPDATER_LOADED_UNDER_TEST=true
+    MOCK_LAUNCHD_UPDATER_DISABLED_UNDER_TEST=false
+    MOCK_HEALTH_STATUS_UNDER_TEST=unreachable
+    ARC_NODE_VERSION_UNDER_TEST=''
+    : >"$sandbox/service.log"
+    output="$sandbox/launchd-no-updater-upgrade.out"
+    if ! invoke_installer "$sandbox" Darwin x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --update-only --no-auto-update >"$output" 2>&1; then
+        sed -n '1,180p' "$output"
+        reset_legacy_supervisor_test_environment
+        return 1
+    fi
+    reset_legacy_supervisor_test_environment
+    assert_file_contains "$sandbox/service.log" '^launchctl bootout (gui|user)/[0-9]+/network\.arc\.update$' \
+        'launchd --no-auto-update did not boot out updater on --update-only' || return 1
+    [ ! -e "$sandbox/home/Library/LaunchAgents/network.arc.update.plist" ] || {
+        printf 'launchd --no-auto-update left network.arc.update.plist behind\n'
+        return 1
+    }
+}
+
+update_only_system_user_state_matrix_enforces_unprivileged_boundaries() {
+    local case_name sandbox legacy_root unit_dir state_dir output host_uid foreign_uid status
+    local before_node_sha before_conf_sha before_runner_sha before_policy_sha
+    local pid1 waiter1 pid2 waiter2 pid3 waiter3
+    host_uid="$(id -u)"
+    foreign_uid=$((host_uid + 1))
+
+    for case_name in \
+        activating-wrapper-respawn \
+        vanished-pid-repoll \
+        disabled-active-restart \
+        inactive-enabled \
+        inactive-disabled \
+        failed-enabled \
+        failed-disabled \
+        activating-to-failed \
+        activating-to-inactive \
+        foreign-active-cmd \
+        foreign-active-uid \
+        unknown-ownership-live-pid \
+        activating-to-foreign \
+        activating-timeout \
+        health-failure-rollback \
+        unknown-state \
+        update-only-no-auto-update-refused
+    do
+        reset_legacy_supervisor_test_environment
+        new_sandbox
+        sandbox="$NEW_SANDBOX"
+        legacy_root="$sandbox/home/.arc"
+        unit_dir="$sandbox/systemd-system"
+        state_dir="$sandbox/systemd-state"
+        mkdir -p "$state_dir"
+        write_legacy_v07_fixture "$legacy_root"
+        prepare_installer_systemd_sandbox "$sandbox"
+        write_legacy_linux_supervisor_fixture "$legacy_root" "$unit_dir" 18444 18445
+        MOCK_CURRENT_UID_UNDER_TEST="$host_uid"
+        MOCK_TARGET_UID_UNDER_TEST="$host_uid"
+        MOCK_SYSTEMD_NODE_ACTIVE_UNDER_TEST=true
+        MOCK_SYSTEMD_MAIN_PID_UNDER_TEST=999999
+        MOCK_SYSTEMD_NODE_ENABLED_UNDER_TEST=true
+        MOCK_HEALTH_PORT_UNDER_TEST=18444
+        MOCK_HEALTH_STATUS_UNDER_TEST=ok
+        ARC_HEALTH_TIMEOUT_UNDER_TEST=2
+        output="$sandbox/su-base-$case_name.out"
+        if ! invoke_installer "$sandbox" Linux x86_64 \
+            "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
+            --install-dir "$legacy_root" >"$output" 2>&1; then
+            sed -n '1,220p' "$output"
+            reset_legacy_supervisor_test_environment
+            return 1
+        fi
+
+        before_node_sha="$(file_sha256 "$legacy_root/bin/arc-node")"
+        before_conf_sha="$(file_sha256 "$legacy_root/install.conf")"
+        before_runner_sha="$(file_sha256 "$legacy_root/bin/run-arc-node")"
+        before_policy_sha="$(file_sha256 "$legacy_root/worker-policy.conf")"
+
+        if [ "$case_name" = activating-timeout ]; then
+            sed 's/^SYSTEM_USER_RESTART_TIMEOUT_SECS=.*/SYSTEM_USER_RESTART_TIMEOUT_SECS=3/' \
+                "$sandbox/install-under-test.sh" >"$sandbox/install-timeout-under-test.sh"
+            chmod +x "$sandbox/install-timeout-under-test.sh"
+            INSTALLER_OVERRIDE_UNDER_TEST="$sandbox/install-timeout-under-test.sh"
+        fi
+
+        install_forbidden_sudo_shim "$sandbox"
+        install_stateful_systemctl_shim "$sandbox"
+        install_pid_table_ps_shim "$sandbox"
+        : >"$state_dir/forbid_mutate"
+        rm -f "$state_dir/arc-node.service.poll" "$state_dir/forbidden-systemctl.log" "$state_dir/forbidden-sudo.log"
+        : >"$state_dir/ps-table"
+        : >"$sandbox/service.log"
+        : >"$sandbox/curl.log"
+        MOCK_SUDO_EXECUTE_UNDER_TEST=false
+        ARC_NODE_VERSION_UNDER_TEST=''
+        MOCK_HEALTH_STATUS_UNDER_TEST=ok
+        pid1=""; waiter1=""; pid2=""; waiter2=""; pid3=""; waiter3=""
+
+        case "$case_name" in
+            activating-wrapper-respawn)
+                spawn_reaped_sleep_pid "$sandbox/pid1"
+                pid1="$SPAWNED_PID"; waiter1="$SPAWNED_WAITER_PID"
+                spawn_reaped_sleep_pid "$sandbox/pid2"
+                pid2="$SPAWNED_PID"; waiter2="$SPAWNED_WAITER_PID"
+                spawn_reaped_sleep_pid "$sandbox/pid3"
+                pid3="$SPAWNED_PID"; waiter3="$SPAWNED_WAITER_PID"
+                printf '%s|%s|/usr/bin/env bash %s/bin/run-arc-node\n' "$pid1" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf '%s|%s|/bin/env bash %s/bin/run-arc-node\n' "$pid2" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf '%s|%s|%s/bin/arc-node --rpc 127.0.0.1:18444\n' "$pid3" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf 'activating|auto-restart|0\nactive|running|%s\nactive|running|%s\nactive|running|%s\n' \
+                    "$pid1" "$pid2" "$pid3" >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            vanished-pid-repoll)
+                spawn_reaped_sleep_pid "$sandbox/pid1"
+                pid1="$SPAWNED_PID"; waiter1="$SPAWNED_WAITER_PID"
+                stop_reaped_sleep_pid "$pid1" "$waiter1"
+                wait_for_pid_exit "$pid1" || {
+                    reset_legacy_supervisor_test_environment
+                    printf 'vanished-pid-repoll fixture could not reap temporary PID\n'
+                    return 1
+                }
+                spawn_reaped_sleep_pid "$sandbox/pid2"
+                pid2="$SPAWNED_PID"; waiter2="$SPAWNED_WAITER_PID"
+                printf '%s|%s|%s/bin/arc-node --rpc 127.0.0.1:18444\n' "$pid2" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf 'active|running|%s\nactivating|auto-restart|0\nactive|running|%s\n' \
+                    "$pid1" "$pid2" >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            disabled-active-restart)
+                spawn_reaped_sleep_pid "$sandbox/pid1"
+                pid1="$SPAWNED_PID"; waiter1="$SPAWNED_WAITER_PID"
+                spawn_reaped_sleep_pid "$sandbox/pid2"
+                pid2="$SPAWNED_PID"; waiter2="$SPAWNED_WAITER_PID"
+                printf '%s|%s|%s/bin/arc-node --rpc 127.0.0.1:18444\n' "$pid1" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf '%s|%s|%s/bin/arc-node --rpc 127.0.0.1:18444\n' "$pid2" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf 'active|running|%s\ndeactivating|stop-sigterm|%s\nactivating|auto-restart|0\nactive|running|%s\n' \
+                    "$pid1" "$pid1" "$pid2" >"$state_dir/arc-node.service.script"
+                printf 'false\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            inactive-enabled)
+                printf 'inactive|dead|0\n' >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                MOCK_HEALTH_STATUS_UNDER_TEST=unreachable
+                ;;
+            inactive-disabled)
+                printf 'inactive|dead|0\n' >"$state_dir/arc-node.service.script"
+                printf 'false\n' >"$state_dir/arc-node.service.enabled"
+                MOCK_HEALTH_STATUS_UNDER_TEST=unreachable
+                ;;
+            failed-enabled)
+                printf 'failed|failed|0\n' >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            failed-disabled)
+                printf 'failed|failed|0\n' >"$state_dir/arc-node.service.script"
+                printf 'false\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            activating-to-failed)
+                printf 'activating|auto-restart|0\nfailed|failed|0\n' >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            activating-to-inactive)
+                printf 'activating|auto-restart|0\ninactive|dead|0\n' >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            foreign-active-cmd)
+                spawn_reaped_sleep_pid "$sandbox/pid1"
+                pid1="$SPAWNED_PID"; waiter1="$SPAWNED_WAITER_PID"
+                printf '%s|%s|/usr/bin/sleep 300\n' "$pid1" "$host_uid" >>"$state_dir/ps-table"
+                printf 'active|running|%s\n' "$pid1" >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            foreign-active-uid)
+                spawn_reaped_sleep_pid "$sandbox/pid1"
+                pid1="$SPAWNED_PID"; waiter1="$SPAWNED_WAITER_PID"
+                printf '%s|%s|%s/bin/arc-node --rpc 127.0.0.1:18444\n' "$pid1" "$foreign_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf 'active|running|%s\n' "$pid1" >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            unknown-ownership-live-pid)
+                spawn_reaped_sleep_pid "$sandbox/pid1"
+                pid1="$SPAWNED_PID"; waiter1="$SPAWNED_WAITER_PID"
+                printf 'active|running|%s\n' "$pid1" >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            activating-to-foreign)
+                spawn_reaped_sleep_pid "$sandbox/pid1"
+                pid1="$SPAWNED_PID"; waiter1="$SPAWNED_WAITER_PID"
+                printf '%s|%s|/usr/bin/sleep 300\n' "$pid1" "$host_uid" >>"$state_dir/ps-table"
+                printf 'activating|auto-restart|0\nactive|running|%s\n' "$pid1" >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            activating-timeout)
+                printf 'activating|auto-restart|0\n' >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            health-failure-rollback)
+                spawn_reaped_sleep_pid "$sandbox/pid1"
+                pid1="$SPAWNED_PID"; waiter1="$SPAWNED_WAITER_PID"
+                spawn_reaped_sleep_pid "$sandbox/pid2"
+                pid2="$SPAWNED_PID"; waiter2="$SPAWNED_WAITER_PID"
+                spawn_reaped_sleep_pid "$sandbox/pid3"
+                pid3="$SPAWNED_PID"; waiter3="$SPAWNED_WAITER_PID"
+                printf '%s|%s|%s/bin/arc-node --rpc 127.0.0.1:18444\n' "$pid1" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf '%s|%s|%s/bin/arc-node --rpc 127.0.0.1:18444\n' "$pid2" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf '%s|%s|%s/bin/arc-node --rpc 127.0.0.1:18444\n' "$pid3" "$host_uid" "$legacy_root" >>"$state_dir/ps-table"
+                printf 'active|running|%s\ndeactivating|stop-sigterm|%s\nactive|running|%s\nactive|running|%s\ndeactivating|stop-sigterm|%s\nactive|running|%s\n' \
+                    "$pid1" "$pid1" "$pid2" "$pid2" "$pid2" "$pid3" >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                MOCK_HEALTH_STATUS_UNDER_TEST=starting
+                ;;
+            unknown-state)
+                printf 'maintenance|custom|0\n' >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+            update-only-no-auto-update-refused)
+                printf 'active|running|4242\n' >"$state_dir/arc-node.service.script"
+                printf 'true\n' >"$state_dir/arc-node.service.enabled"
+                ;;
+        esac
+
+        output="$sandbox/su-update-$case_name.out"
+        if [ "$case_name" = update-only-no-auto-update-refused ]; then
+            invoke_installer "$sandbox" Linux x86_64 \
+                "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+                --install-dir "$legacy_root" --update-only --no-auto-update >"$output" 2>&1
+        else
+            invoke_installer "$sandbox" Linux x86_64 \
+                "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+                --install-dir "$legacy_root" --update-only >"$output" 2>&1
+        fi
+        status=$?
+
+        if [ -s "$state_dir/forbidden-sudo.log" ]; then
+            printf 'system-user/%s attempted forbidden sudo escalation:\n' "$case_name"
+            cat "$state_dir/forbidden-sudo.log"
+            [ -z "$pid1" ] || stop_reaped_sleep_pid "$pid1" "$waiter1"
+            [ -z "$pid2" ] || stop_reaped_sleep_pid "$pid2" "$waiter2"
+            [ -z "$pid3" ] || stop_reaped_sleep_pid "$pid3" "$waiter3"
+            reset_legacy_supervisor_test_environment
+            return 1
+        fi
+        if [ -s "$state_dir/forbidden-systemctl.log" ]; then
+            printf 'system-user/%s attempted forbidden mutating systemctl call:\n' "$case_name"
+            cat "$state_dir/forbidden-systemctl.log"
+            [ -z "$pid1" ] || stop_reaped_sleep_pid "$pid1" "$waiter1"
+            [ -z "$pid2" ] || stop_reaped_sleep_pid "$pid2" "$waiter2"
+            [ -z "$pid3" ] || stop_reaped_sleep_pid "$pid3" "$waiter3"
+            reset_legacy_supervisor_test_environment
+            return 1
+        fi
+
+        case "$case_name" in
+            activating-wrapper-respawn)
+                if [ "$status" -ne 0 ]; then
+                    printf 'system-user/%s failed (exit %s):\n' "$case_name" "$status"
+                    sed -n '1,220p' "$output"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    stop_reaped_sleep_pid "$pid3" "$waiter3"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                kill -0 "$pid1" 2>/dev/null || {
+                    printf 'system-user/%s signaled /usr/bin/env bash wrapper PID\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    stop_reaped_sleep_pid "$pid3" "$waiter3"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                }
+                kill -0 "$pid2" 2>/dev/null || {
+                    printf 'system-user/%s signaled /bin/env bash wrapper PID\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    stop_reaped_sleep_pid "$pid3" "$waiter3"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                }
+                kill -0 "$pid3" 2>/dev/null || {
+                    printf 'system-user/%s terminated the freshly respawned arc-node PID\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    stop_reaped_sleep_pid "$pid3" "$waiter3"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                }
+                stop_reaped_sleep_pid "$pid1" "$waiter1"
+                stop_reaped_sleep_pid "$pid2" "$waiter2"
+                stop_reaped_sleep_pid "$pid3" "$waiter3"
+                "$legacy_root/bin/arc-node" --version | grep -Fq '0.8.23' || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'is reachable and reports status=ok' \
+                    "system-user/$case_name skipped health check after respawn" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            vanished-pid-repoll)
+                if [ "$status" -ne 0 ]; then
+                    printf 'system-user/%s failed to repoll after vanished PID (exit %s):\n' "$case_name" "$status"
+                    sed -n '1,220p' "$output"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                kill -0 "$pid2" 2>/dev/null || {
+                    printf 'system-user/%s terminated respawned arc-node PID after vanished repoll\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                }
+                stop_reaped_sleep_pid "$pid2" "$waiter2"
+                "$legacy_root/bin/arc-node" --version | grep -Fq '0.8.23' || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'is reachable and reports status=ok' \
+                    "system-user/$case_name skipped health check after vanished-PID repoll" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            disabled-active-restart)
+                if [ "$status" -ne 0 ]; then
+                    printf 'system-user/%s failed (exit %s):\n' "$case_name" "$status"
+                    sed -n '1,220p' "$output"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                if ! wait_for_pid_exit "$pid1"; then
+                    printf 'system-user/%s did not send SIGTERM to prior active arc-node PID\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                kill -0 "$pid2" 2>/dev/null || {
+                    printf 'system-user/%s terminated replacement PID\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                }
+                stop_reaped_sleep_pid "$pid1" "$waiter1"
+                stop_reaped_sleep_pid "$pid2" "$waiter2"
+                "$legacy_root/bin/arc-node" --version | grep -Fq '0.8.23' || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'is reachable and reports status=ok' \
+                    "system-user/$case_name skipped health verification" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            inactive-enabled|inactive-disabled)
+                if [ "$status" -ne 0 ]; then
+                    printf 'system-user/%s failed (exit %s):\n' "$case_name" "$status"
+                    sed -n '1,220p' "$output"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                "$legacy_root/bin/arc-node" --version | grep -Fq '0.8.23' || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'staged stopped/disabled; not started or serving inference' \
+                    "system-user/$case_name omitted truthful staged-stopped summary" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'staged stopped, not serving' \
+                    "system-user/$case_name claimed active inference when staged stopped" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_not_contains "$output" 'is reachable and reports status=ok' \
+                    "system-user/$case_name falsely claimed healthy running node" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            failed-enabled|failed-disabled|activating-to-failed|activating-to-inactive)
+                if [ "$status" -eq 0 ]; then
+                    printf 'system-user/%s unexpectedly succeeded on failed/inactive unit\n' "$case_name"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                assert_equals "$before_node_sha" "$(file_sha256 "$legacy_root/bin/arc-node")" \
+                    "system-user/$case_name did not roll back arc-node binary" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_equals "$before_conf_sha" "$(file_sha256 "$legacy_root/install.conf")" \
+                    "system-user/$case_name did not roll back install.conf" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_equals "$before_runner_sha" "$(file_sha256 "$legacy_root/bin/run-arc-node")" \
+                    "system-user/$case_name did not roll back run-arc-node" || { reset_legacy_supervisor_test_environment; return 1; }
+                if [ "$case_name" = activating-to-inactive ]; then
+                    assert_file_contains "$output" 'transitioned to inactive during managed restart' \
+                        "system-user/$case_name omitted inactive transition error" || { reset_legacy_supervisor_test_environment; return 1; }
+                else
+                    assert_log_contains_literal "$output" 'sudo systemctl reset-failed arc-node.service && sudo systemctl restart arc-node.service' \
+                        "system-user/$case_name did not print actionable admin recovery instructions" || { reset_legacy_supervisor_test_environment; return 1; }
+                fi
+                if [ "$case_name" = activating-to-failed ] || [ "$case_name" = activating-to-inactive ]; then
+                    assert_file_not_contains "$output" 'Previous ARC installation and service state restored' \
+                        "system-user/$case_name falsely claimed service state restored when live unit became $case_name" || { reset_legacy_supervisor_test_environment; return 1; }
+                    assert_file_contains "$output" 'Rollback encountered an error' \
+                        "system-user/$case_name omitted rollback warning for degraded prior-live unit" || { reset_legacy_supervisor_test_environment; return 1; }
+                fi
+                assert_file_not_contains "$output" 'ARC headless install complete' \
+                    "system-user/$case_name claimed completion despite failed unit" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            foreign-active-cmd|foreign-active-uid|unknown-ownership-live-pid|activating-to-foreign)
+                if [ "$status" -eq 0 ]; then
+                    printf 'system-user/%s unexpectedly accepted foreign or unknown-ownership MainPID\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                kill -0 "$pid1" 2>/dev/null || {
+                    printf 'system-user/%s sent SIGTERM to foreign/unowned PID %s\n' "$case_name" "$pid1"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                }
+                stop_reaped_sleep_pid "$pid1" "$waiter1"
+                assert_equals "$before_node_sha" "$(file_sha256 "$legacy_root/bin/arc-node")" \
+                    "system-user/$case_name did not roll back arc-node binary" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_equals "$before_runner_sha" "$(file_sha256 "$legacy_root/bin/run-arc-node")" \
+                    "system-user/$case_name did not roll back run-arc-node" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'Refusing to signal unverified or foreign|failed process ownership verification' \
+                    "system-user/$case_name omitted ownership rejection detail" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            activating-timeout)
+                if [ "$status" -eq 0 ]; then
+                    printf 'system-user/%s unexpectedly succeeded despite respawn timeout\n' "$case_name"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                assert_equals "$before_node_sha" "$(file_sha256 "$legacy_root/bin/arc-node")" \
+                    "system-user/$case_name did not roll back arc-node binary on timeout" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'Timed out after 3s waiting for arc-node\.service to run a fresh verified arc-node process' \
+                    "system-user/$case_name did not report bounded respawn timeout" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'Previous ARC installation and service state restored' \
+                    "system-user/$case_name did not cleanly restore files after timeout" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            health-failure-rollback)
+                if [ "$status" -eq 0 ]; then
+                    printf 'system-user/%s unexpectedly succeeded despite non-ready health\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    stop_reaped_sleep_pid "$pid3" "$waiter3"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                if ! wait_for_pid_exit "$pid1" || ! wait_for_pid_exit "$pid2"; then
+                    printf 'system-user/%s did not drain both pre-upgrade and failed-upgrade PIDs during rollback\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    stop_reaped_sleep_pid "$pid3" "$waiter3"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                kill -0 "$pid3" 2>/dev/null || {
+                    printf 'system-user/%s terminated rolled-back v0.8.0 node PID\n' "$case_name"
+                    stop_reaped_sleep_pid "$pid1" "$waiter1"
+                    stop_reaped_sleep_pid "$pid2" "$waiter2"
+                    stop_reaped_sleep_pid "$pid3" "$waiter3"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                }
+                stop_reaped_sleep_pid "$pid1" "$waiter1"
+                stop_reaped_sleep_pid "$pid2" "$waiter2"
+                stop_reaped_sleep_pid "$pid3" "$waiter3"
+                assert_equals "$before_node_sha" "$(file_sha256 "$legacy_root/bin/arc-node")" \
+                    "system-user/$case_name did not roll back arc-node binary" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" 'Previous ARC installation and service state restored' \
+                    "system-user/$case_name did not report full rollback restoration" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            unknown-state)
+                if [ "$status" -eq 0 ]; then
+                    printf 'system-user/%s unexpectedly accepted unknown ActiveState\n' "$case_name"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                assert_equals "$before_node_sha" "$(file_sha256 "$legacy_root/bin/arc-node")" \
+                    "system-user/$case_name modified arc-node despite unknown ActiveState" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_file_contains "$output" "unexpected ActiveState 'maintenance'" \
+                    "system-user/$case_name did not report unexpected ActiveState" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+            update-only-no-auto-update-refused)
+                if [ "$status" -eq 0 ]; then
+                    printf 'system-user/%s unexpectedly allowed unprivileged --no-auto-update\n' "$case_name"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                fi
+                [ ! -s "$sandbox/curl.log" ] || {
+                    printf 'system-user/%s reached network downloads before failing preflight:\n' "$case_name"
+                    cat "$sandbox/curl.log"
+                    reset_legacy_supervisor_test_environment
+                    return 1
+                }
+                assert_equals "$before_node_sha" "$(file_sha256 "$legacy_root/bin/arc-node")" \
+                    "system-user/$case_name modified arc-node despite preflight refusal" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_equals "$before_conf_sha" "$(file_sha256 "$legacy_root/install.conf")" \
+                    "system-user/$case_name modified install.conf despite preflight refusal" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_equals "$before_runner_sha" "$(file_sha256 "$legacy_root/bin/run-arc-node")" \
+                    "system-user/$case_name modified run-arc-node despite preflight refusal" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_equals "$before_policy_sha" "$(file_sha256 "$legacy_root/worker-policy.conf")" \
+                    "system-user/$case_name modified worker-policy.conf despite preflight refusal" || { reset_legacy_supervisor_test_environment; return 1; }
+                assert_log_contains_literal "$output" 'sudo systemctl disable --now arc-node-update.timer' \
+                    "system-user/$case_name omitted actionable admin disable command" || { reset_legacy_supervisor_test_environment; return 1; }
+                ;;
+        esac
+        reset_legacy_supervisor_test_environment
+    done
+}
+
 run_test 'offline platform aliases install exact-tag node + CLI assets without starting' install_only_platform_matrix
 run_test 'minified GitHub API JSON with no trailing newline installs exact-tag assets' minified_github_api_json_without_newline_installs_exact_assets
 run_test 'v0.8 channel ignores global latest plus body/nested tag injection and resolves the highest exact tag' v08_channel_selection_ignores_global_latest_and_nested_tags
@@ -2775,5 +4386,8 @@ run_test 'mid-copy update failure restores the complete prior install transactio
 run_test 'service restart failure restores files and prior service state' service_failure_restores_full_install
 run_test 'non-ready health failure restores files and prior service state' health_failure_restores_full_install
 run_test 'systemd system/user and launchd files share the full transaction boundary' transaction_contract_covers_every_service_scope
+run_test 'systemd update-only state matrix preserves stopped/disabled nodes and timers and recovers enabled failed units' update_only_systemd_state_matrix_preserves_stopped_disabled_and_recovers_enabled_failed
+run_test 'launchd update-only state matrix preserves unloaded and disabled node and updater agents' update_only_launchd_state_matrix_preserves_unloaded_and_disabled
+run_test 'system-user update-only state matrix enforces unprivileged boundaries, auto-restart recovery, and rollback' update_only_system_user_state_matrix_enforces_unprivileged_boundaries
 
 finish_tests

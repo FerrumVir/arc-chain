@@ -7869,8 +7869,8 @@ mod tests {
                 let rpc = base + i * 10;
                 let p2p = base + 1 + i * 10;
                 match (
-                    TcpListener::bind(([127, 0, 0, 1], rpc)),
-                    UdpSocket::bind(([127, 0, 0, 1], p2p)),
+                    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, rpc)),
+                    UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, p2p)),
                 ) {
                     (Ok(t), Ok(u)) => {
                         tcp.push(t);
@@ -7894,7 +7894,7 @@ mod tests {
     fn bind_all_rpc_fallbacks(rpc_port: u16) -> Vec<TcpListener> {
         (0..5u16)
             .map(|i| {
-                TcpListener::bind(([127, 0, 0, 1], rpc_port + i * 10))
+                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, rpc_port + i * 10))
                     .expect("test RPC fallback port must be bindable")
             })
             .collect()

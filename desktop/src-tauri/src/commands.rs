@@ -9111,6 +9111,7 @@ mod slow_crash_wait_update_tests {
     #[tokio::test]
     async fn update_prepare_cancels_external_download_lease_without_scheduler_assumptions() {
         use crate::startup_retry::{AttemptOutcome, LoopDirective};
+        use std::sync::Arc;
 
         let (_temp, _app_data, data, state) = idle_update_state_with_identity(true);
         let mut guard = state.arm_startup_retry().unwrap();

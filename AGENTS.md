@@ -616,6 +616,21 @@ while that user's transaction snapshots stay in a separate private directory;
 the release staging directory remains private to the installer. Signed release
 verification, legacy migration fences and data preservation remain required.
 Installer regressions run in the remote release-contract gate for this release.
+During `--update-only`, captured service state distinguishes an automatic
+restart from an intentionally stopped installation. System and user services
+retain enablement, recover enabled failed units, and leave inactive units
+stopped; disabled failed units remain stopped. Recovering a failed system or
+user unit first clears its scoped start-limit state; failure to do so rolls back.
+Unloaded or disabled launchd
+jobs and stopped or disabled updater schedules retain their prior state.
+The unprivileged `system-user` updater waits through bounded automatic-restart
+transitions and verifies the replacement process identity without acquiring
+additional privileges. A failed root-owned unit requires explicit operator
+recovery, and an unprivileged request to disable its updater is refused before
+changing files. Rollback unloads newly activated launchd jobs and reports any
+service state it cannot restore. Health verification remains mandatory when a service is expected to
+run; staging files for a positively identified stopped service is reported as
+staged, never as serving inference.
 
 The macOS bundle sealer reads the release version from the repository Tauri
 configuration and rejects mismatched app identity or version before modifying
