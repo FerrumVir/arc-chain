@@ -605,7 +605,7 @@ mod tests {
         let worker = test_worker_keypair();
         let model_id = arc_crypto::hash_bytes(b"pinned-canonical-model");
         let output_hash = arc_crypto::hash_bytes(b"!I");
-        let domain = Some(arc_crypto::hash_bytes(b"recovery-transaction-domain"));
+        let domain = arc_crypto::hash_bytes(b"recovery-transaction-domain");
         let prompt = "Hello";
 
         let mut legacy_hashes = HashSet::new();
@@ -616,7 +616,7 @@ mod tests {
                 model_id,
                 prompt,
                 output_hash,
-                domain,
+                Some(domain),
             )
             .unwrap();
             assert!(legacy_hashes.insert(legacy.transaction.hash));
@@ -632,7 +632,7 @@ mod tests {
                 model_id,
                 prompt,
                 output_hash,
-                domain,
+                Some(domain),
             )
             .unwrap();
             assert_eq!(signed.nonce, DURABLE_ATTESTATION_NONCE_BASE + restart);
@@ -641,7 +641,7 @@ mod tests {
             assert!(durable_hashes.insert(signed.transaction.hash));
             signed
                 .transaction
-                .verify_signature_in_domain(&domain.unwrap())
+                .verify_signature_in_domain(&domain)
                 .unwrap();
             let raw = hex::decode(signed.signed_attestation_hex.trim_start_matches("0x")).unwrap();
             let decoded: arc_types::Transaction = bincode::deserialize(&raw).unwrap();

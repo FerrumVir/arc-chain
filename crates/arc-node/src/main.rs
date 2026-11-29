@@ -10609,6 +10609,7 @@ async fn run_arc_node() -> Result<()> {
                         tracing::warn!(%error, "community decline task failed during shutdown");
                     }
                 }
+                drop(attestation_nonce_store);
                 tracing::info!("Community inference worker stopped at the lifecycle barrier");
             }));
             tracing::info!("Community inference worker loop spawned");

@@ -723,7 +723,7 @@ class BundleSealingTests(unittest.TestCase):
         self.assertFalse((self.dmg_dir / f".{self.dmg.stem}.sealed.tmp.dmg").exists())
 
     def test_verify_disk_image_never_retries_nonmatching_errors_timeouts_or_other_commands(self) -> None:
-        dmg_tmp = self.dmg_dir / ".ARC Node.sealed.tmp.dmg"
+        dmg_tmp = self.root / "standalone-verification-input.dmg"
         dmg_tmp.write_bytes(b"valid disk image bytes")
         exact_eagain_stderr = (
             f'hdiutil: verify: unable to recognize "{dmg_tmp}" as a disk image. '
@@ -832,6 +832,11 @@ class BundleSealingTests(unittest.TestCase):
                 self.assertEqual(calls, 1)
                 self.assertEqual(clock.sleeps, [])
 
+        self.assertEqual(
+            list(self.dmg_dir.glob("*.dmg")),
+            [self.dmg],
+            "standalone verifier fixtures must live outside the release package directory",
+        )
         other_command_cases = (
             ("codesign-sign", lambda cmd: cmd[0] == str(seal.CODE_SIGN) and "--sign" in cmd),
             ("tar-create", lambda cmd: cmd[0] == str(seal.TAR) and "-czf" in cmd),
