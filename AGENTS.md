@@ -640,7 +640,12 @@ subprocess helper wraps non-zero exits and timeouts in compatible subclasses
 and append bounded decoded `stdout` and `stderr` diagnostics without exposing
 environment variables, and mounted DMG and temporary-directory cleanup preserve
 the original operation error while surfacing cleanup failures if `hdiutil detach`
-or directory removal also fails.
+or directory removal also fails. Read-only DMG verification retries only the
+exact native image-recognition `EAGAIN` failure, with at most three production
+attempts within one 180-second deadline. It rechecks the same nonempty regular
+image before retries, retains prior diagnostics, and still requires mounted
+bundle signature and executable-hash verification before replacing packages.
+Other packaging commands remain single-attempt.
 
 - The version is in `Cargo.toml:28`, `desktop/package.json:4`,
   `desktop/src-tauri/tauri.conf.json:4` and `desktop/src-tauri/Cargo.toml:3`
