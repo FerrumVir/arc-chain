@@ -2,6 +2,8 @@ pub mod batch_prover;
 pub mod blake3_commit;
 pub mod bls;
 pub mod circuits;
+#[cfg(test)]
+mod dalek_regression_tests;
 pub mod hash;
 pub mod inference_proof;
 pub mod merkle;

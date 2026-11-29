@@ -67,7 +67,7 @@ manifest.
 | `crates/arc-legacy-bridge` | One-time launcher that moves a v0.7 install onto a pinned v0.8 stake-0 node |
 | `crates/arc-olm` | Deterministic reasoning by typed DAG search |
 | `agents/`, `relayer/` | Example agents; the Ethereum bridge relayer |
-| `vendor/` | Vendored and patched dependencies (`stwo`, `wasmer-compiler`, `wasmer-derive`, `shared-buffer`, `third_party/glib-0.18.5`) |
+| `vendor/` | Vendored and patched dependencies (`stwo`, `wasmer-compiler`, `wasmer-derive`, `shared-buffer`, `third_party/glib-0.18.5`, `third_party/curve25519-dalek-4.1.3`) |
 | `desktop/` | Tauri desktop app (TypeScript UI; Rust side in `desktop/src-tauri`) |
 | `shared/` | Code both node and desktop use (`keep_awake.rs`) and front-end network config |
 | `dashboard/`, `explorer/`, `wallet/` | Static web front ends |
@@ -244,6 +244,15 @@ the unit tests (`scripts/ci_check.sh:219-242`), so it is heavy too.
   one-bit difference would split consensus
   (`crates/arc-crypto/src/lib.rs:1-4`). The allowed-lints list is deliberate
   (`Cargo.toml:182-205`).
+  Both workspace lockfiles resolve Curve25519 4.1.3 through the vendored upstream
+  RUSTSEC-2026-0620 backport. Its IFMA negation uses the upstream 32p bias;
+  APIs, wire formats and backend selection remain unchanged. The source contract
+  reconstructs the original archive's file tree and pins the two changed files. Registry-shadow
+  auditing retains the advisory and rejects source drift, suppression and new
+  findings. The public arithmetic regression pins the upstream answer across
+  platforms; the remote IFMA qualification also requires the vulnerable original
+  to fail and the original serial backend to pass. Earlier native qualification
+  does not qualify a binary built with changed cryptographic source.
 - **Test-only features.** `benchmark-tools` exposes predictable signing keys
   and must never reach a default or release build
   (`crates/arc-crypto/Cargo.toml:10-12`; `crates/arc-node/Cargo.toml:20`).

@@ -14,6 +14,7 @@ on:
           - desktop-shard
           - desktop-ui
           - worker-startup
+          - curve25519-backport
   push:
     branches: [arc-chain-v2-implementation-20260919, arc-native-low-residency-20260927, arc-desktop-unattended-availability-20260927]
 
@@ -116,7 +117,7 @@ jobs:
           retention-days: 14
 
   recovered-v3-paid-lifecycle:
-    if: inputs.qualification != 'desktop-ui' && inputs.qualification != 'recovery-peer' && inputs.qualification != 'desktop-shard' && inputs.qualification != 'worker-startup'
+    if: inputs.qualification != 'desktop-ui' && inputs.qualification != 'recovery-peer' && inputs.qualification != 'desktop-shard' && inputs.qualification != 'worker-startup' && inputs.qualification != 'curve25519-backport'
     name: Recovered-v3 paid lifecycle (isolated Linux process test)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -258,7 +259,7 @@ jobs:
           retention-days: 14
 
   desktop-native-paid-test:
-    if: inputs.qualification != 'desktop-ui' && inputs.qualification != 'recovery-peer' && inputs.qualification != 'worker-startup'
+    if: inputs.qualification != 'desktop-ui' && inputs.qualification != 'recovery-peer' && inputs.qualification != 'worker-startup' && inputs.qualification != 'curve25519-backport'
     name: Desktop lifecycle and native paid Rust tests (macOS)
     runs-on: ${{ startsWith(vars.ARC_MACOS_ARM_RUNNER, '[') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) && fromJSON(vars.ARC_MACOS_ARM_RUNNER) || 'macos-15' }}
     timeout-minutes: 45
@@ -353,7 +354,7 @@ jobs:
           exit 0
 
   linux-candidate:
-    if: inputs.qualification != 'desktop-ui' && inputs.qualification != 'recovery-peer' && inputs.qualification != 'desktop-shard' && inputs.qualification != 'worker-startup'
+    if: inputs.qualification != 'desktop-ui' && inputs.qualification != 'recovery-peer' && inputs.qualification != 'desktop-shard' && inputs.qualification != 'worker-startup' && inputs.qualification != 'curve25519-backport'
     name: Linux production candidate
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -495,7 +496,7 @@ jobs:
 
   real-model-conformance:
     name: Fresh-runner real-model conformance (${{ matrix.layout }})
-    if: inputs.qualification != 'desktop-ui' && inputs.qualification != 'recovery-peer' && inputs.qualification != 'desktop-shard' && inputs.qualification != 'worker-startup' && github.ref == 'refs/heads/arc-native-low-residency-20260927'
+    if: inputs.qualification != 'desktop-ui' && inputs.qualification != 'recovery-peer' && inputs.qualification != 'desktop-shard' && inputs.qualification != 'worker-startup' && inputs.qualification != 'curve25519-backport' && github.ref == 'refs/heads/arc-native-low-residency-20260927'
     strategy:
       fail-fast: false
       matrix:
@@ -854,4 +855,130 @@ jobs:
             ${{ runner.temp }}/worker-startup-evidence/
             ${{ runner.temp }}/worker-startup-meta/
           if-no-files-found: warn
+          retention-days: 14
+
+  curve25519-backport:
+    if: inputs.qualification == 'curve25519-backport'
+    name: Curve25519 AVX-512 IFMA backport qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 1
+      RUSTUP_TOOLCHAIN: nightly-2026-03-16
+      RAYON_NUM_THREADS: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify candidate commit and qualification hygiene
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 scripts/ci/no_comments.py
+          python3 -B -m unittest \
+            scripts/qualification/test_qualify_curve25519_backport.py \
+            scripts/qualification/test_qualify_curve25519_processes.py \
+            scripts/qualification/test_qualify_curve25519_runtime.py
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: nightly-2026-03-16
+
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c
+        with:
+          shared-key: curve25519-backport
+          cache-on-failure: true
+
+      - name: Qualify Curve25519 AVX-512 IFMA backport and negative control
+        timeout-minutes: 25
+        env:
+          CANDIDATE_SHA: ${{ github.sha }}
+          EVIDENCE_DIR: ${{ runner.temp }}/curve25519-backport-evidence
+          WORK_DIR: ${{ runner.temp }}/curve25519-backport-work
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ -e "$EVIDENCE_DIR" || -L "$EVIDENCE_DIR" ]]; then
+            echo "refusing to reuse stale curve25519 evidence directory: $EVIDENCE_DIR" >&2
+            exit 1
+          fi
+          if [[ -e "$WORK_DIR" || -L "$WORK_DIR" ]]; then
+            echo "refusing to reuse stale curve25519 work directory: $WORK_DIR" >&2
+            exit 1
+          fi
+          timeout --signal=TERM --kill-after=30s 24m \
+            python3 scripts/qualification/qualify_curve25519_backport.py \
+              --repo-root "$GITHUB_WORKSPACE" \
+              --output-dir "$EVIDENCE_DIR" \
+              --work-dir "$WORK_DIR" \
+              --expected-commit "$CANDIDATE_SHA" \
+              --step-timeout-seconds 600 \
+              --probe-timeout-seconds 120 \
+              --cargo-build-jobs 1
+
+          python3 - "$EVIDENCE_DIR/summary.json" "$CANDIDATE_SHA" <<'PY'
+          import json
+          import sys
+
+          summary = json.load(open(sys.argv[1], encoding="utf-8"))
+          if summary.get("pass") is not True:
+              raise SystemExit("curve25519-backport qualification did not record pass=true")
+          if summary.get("candidate_commit") != sys.argv[2]:
+              raise SystemExit("curve25519-backport qualification commit mismatch")
+          toolchain = summary.get("toolchain") or {}
+          if (
+              toolchain.get("env_rustup_toolchain") != "nightly-2026-03-16"
+              or toolchain.get("active_toolchain_matches_pin") is not True
+              or toolchain.get("matches_rustup_pinned_rustc") is not True
+              or toolchain.get("matches_rustup_pinned_cargo") is not True
+          ):
+              raise SystemExit("curve25519-backport qualification did not verify pinned nightly-2026-03-16 toolchain")
+          probe = (summary.get("hardware") or {}).get("probe") or {}
+          if probe.get("avx512ifma") is not True or probe.get("avx512vl") is not True:
+              raise SystemExit("curve25519-backport qualification missing verified avx512ifma+avx512vl hardware")
+          cases = summary.get("cases") or {}
+          for name in (
+              "patched_default_nightly",
+              "vulnerable_default_nightly_negative_control",
+              "vulnerable_serial_reference",
+          ):
+              case = cases.get(name) or {}
+              if (
+                  case.get("qualified") is not True
+                  or case.get("output_limit_exceeded") is not False
+                  or (case.get("process_group_drain") or {}).get("drained") is not True
+              ):
+                  raise SystemExit(f"curve25519-backport case not qualified: {name}")
+          neg_parsed = (cases.get("vulnerable_default_nightly_negative_control") or {}).get("parsed_libtest") or {}
+          if (
+              not neg_parsed.get("matched_arithmetic_markers")
+              or neg_parsed.get("matched_forbidden_setup_markers")
+          ):
+              raise SystemExit("curve25519-backport negative control lacked specific KAT arithmetic assertion marker")
+          cleanup = summary.get("cleanup") or {}
+          if (
+              cleanup.get("restored_disposable_field_verified") is not True
+              or cleanup.get("disposable_work_dir_removed") is not True
+              or cleanup.get("original_checkout_untouched") is not True
+          ):
+              raise SystemExit("curve25519-backport cleanup or original checkout integrity check failed")
+          PY
+
+          (cd "$EVIDENCE_DIR" && sha256sum -c SHA256SUMS)
+
+      - name: Upload Curve25519 backport qualification evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: arc-curve25519-backport-qualification-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/curve25519-backport-evidence/
+          if-no-files-found: error
           retention-days: 14
