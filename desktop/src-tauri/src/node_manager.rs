@@ -7859,35 +7859,321 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
-    fn reserve_test_port_range() -> (u16, u16, Vec<TcpListener>) {
-        for base in (38_000..58_000).step_by(100) {
-            let mut tcp = Vec::with_capacity(5);
-            let mut udp = Vec::with_capacity(5);
-            let mut ok = true;
-            for i in 0..5u16 {
-                let rpc = base + i * 10;
-                let p2p = base + 1 + i * 10;
-                match (
-                    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, rpc)),
-                    UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, p2p)),
-                ) {
-                    (Ok(t), Ok(u)) => {
-                        tcp.push(t);
-                        udp.push(u);
-                    }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                drop(udp);
-                return (base, base + 1, tcp);
+    const TEST_PORT_RANGE_START: u16 = 38_000;
+    const TEST_PORT_RANGE_END_EXCLUSIVE: u16 = 58_000;
+    const TEST_PORT_RANGE_STRIDE: u16 = 100;
+    const TEST_PORT_FALLBACK_SLOTS: u16 = 5;
+    const TEST_PORT_FALLBACK_STEP: u16 = 10;
+    const TEST_PORT_RANGE_MAX_OFFSET: u16 =
+        (TEST_PORT_FALLBACK_SLOTS - 1) * TEST_PORT_FALLBACK_STEP + 1;
+
+    struct TestPortRangeAllocator {
+        start: u16,
+        end_exclusive: u16,
+        stride: u16,
+        next_base: std::sync::atomic::AtomicU32,
+    }
+
+    impl TestPortRangeAllocator {
+        const fn new(start: u16, end_exclusive: u16, stride: u16) -> Self {
+            assert!(stride > TEST_PORT_RANGE_MAX_OFFSET);
+            Self {
+                start,
+                end_exclusive,
+                stride,
+                next_base: std::sync::atomic::AtomicU32::new(start as u32),
             }
         }
-        panic!("could not reserve a free 5-slot test port range");
+
+        fn next_candidate(&self) -> Option<u16> {
+            let end_exclusive = u32::from(self.end_exclusive);
+            let stride = u32::from(self.stride);
+            let max_offset = u32::from(TEST_PORT_RANGE_MAX_OFFSET);
+            loop {
+                let current = self.next_base.load(std::sync::atomic::Ordering::Acquire);
+                let max_port = current.checked_add(max_offset)?;
+                if max_port >= end_exclusive {
+                    return None;
+                }
+                let next = current.saturating_add(stride);
+                if self
+                    .next_base
+                    .compare_exchange_weak(
+                        current,
+                        next,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return u16::try_from(current).ok();
+                }
+            }
+        }
+
+        fn reserve_with(
+            &self,
+            mut is_range_available: impl FnMut(u16) -> bool,
+        ) -> Result<(u16, u16), String> {
+            let mut probed = 0usize;
+            while let Some(base) = self.next_candidate() {
+                probed += 1;
+                if is_range_available(base) {
+                    let p2p = base.checked_add(1).ok_or_else(|| {
+                        format!(
+                            "test port range allocator overflowed p2p port for base {base} in {}..{}",
+                            self.start, self.end_exclusive
+                        )
+                    })?;
+                    return Ok((base, p2p));
+                }
+            }
+            Err(format!(
+                "exhausted monotonic 5-slot test port range allocator {}..{} (stride {}, probed {} candidates)",
+                self.start, self.end_exclusive, self.stride, probed
+            ))
+        }
+
+        fn reserve_live(&self) -> Result<(u16, u16), String> {
+            self.reserve_with(probe_test_port_range_available)
+        }
+    }
+
+    fn probe_test_port_range_available(base: u16) -> bool {
+        let mut tcp = Vec::with_capacity(usize::from(TEST_PORT_FALLBACK_SLOTS));
+        let mut udp = Vec::with_capacity(usize::from(TEST_PORT_FALLBACK_SLOTS));
+        for slot in 0..TEST_PORT_FALLBACK_SLOTS {
+            let Some(offset) = slot.checked_mul(TEST_PORT_FALLBACK_STEP) else {
+                return false;
+            };
+            let Some(rpc) = base.checked_add(offset) else {
+                return false;
+            };
+            let Some(p2p) = rpc.checked_add(1) else {
+                return false;
+            };
+            match (
+                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, rpc)),
+                UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, p2p)),
+            ) {
+                (Ok(listener), Ok(socket)) => {
+                    tcp.push(listener);
+                    udp.push(socket);
+                }
+                _ => return false,
+            }
+        }
+        drop(udp);
+        drop(tcp);
+        true
+    }
+
+    #[cfg(unix)]
+    static TEST_PORT_RANGE_ALLOCATOR: TestPortRangeAllocator = TestPortRangeAllocator::new(
+        TEST_PORT_RANGE_START,
+        TEST_PORT_RANGE_END_EXCLUSIVE,
+        TEST_PORT_RANGE_STRIDE,
+    );
+
+    #[cfg(unix)]
+    fn reserve_test_port_range() -> (u16, u16) {
+        TEST_PORT_RANGE_ALLOCATOR
+            .reserve_live()
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn test_port_range_allocator_is_monotonic_skips_busy_ranges_and_fails_on_exhaustion() {
+        let default_allocator = TestPortRangeAllocator::new(
+            TEST_PORT_RANGE_START,
+            TEST_PORT_RANGE_END_EXCLUSIVE,
+            TEST_PORT_RANGE_STRIDE,
+        );
+        let mut default_ranges = Vec::new();
+        while let Ok(pair) = default_allocator.reserve_with(|_| true) {
+            default_ranges.push(pair);
+        }
+        assert_eq!(default_ranges.len(), 200);
+        assert_eq!(default_ranges.first().copied(), Some((38_000, 38_001)));
+        let (last_rpc, last_p2p) = *default_ranges.last().unwrap();
+        assert_eq!((last_rpc, last_p2p), (57_900, 57_901));
+        assert!(last_rpc + TEST_PORT_RANGE_MAX_OFFSET < TEST_PORT_RANGE_END_EXCLUSIVE);
+        for pair in default_ranges.windows(2) {
+            assert_eq!(pair[1].0 - pair[0].0, TEST_PORT_RANGE_STRIDE);
+            assert!(pair[0].0 + TEST_PORT_RANGE_MAX_OFFSET < pair[1].0);
+        }
+
+        let allocator = TestPortRangeAllocator::new(40_000, 40_500, TEST_PORT_RANGE_STRIDE);
+        let mut probed = Vec::new();
+
+        let first = allocator
+            .reserve_with(|base| {
+                probed.push(base);
+                true
+            })
+            .expect("first range must succeed");
+        assert_eq!(first, (40_000, 40_001));
+
+        let second = allocator
+            .reserve_with(|base| {
+                probed.push(base);
+                (0..TEST_PORT_FALLBACK_SLOTS).all(|slot| {
+                    let rpc = base + slot * TEST_PORT_FALLBACK_STEP;
+                    let p2p = rpc + 1;
+                    rpc != 40_120 && p2p != 40_241
+                })
+            })
+            .expect("busy tcp/udp fallback slots must advance to next disjoint range");
+        assert_eq!(second, (40_300, 40_301));
+
+        let third = allocator
+            .reserve_with(|base| {
+                probed.push(base);
+                true
+            })
+            .expect("allocator must never reissue earlier released or skipped ranges");
+        assert_eq!(third, (40_400, 40_401));
+
+        let exhausted = allocator
+            .reserve_with(|base| {
+                probed.push(base);
+                true
+            })
+            .expect_err("allocator must fail clearly once exhausted");
+        assert!(exhausted.contains("exhausted"), "{exhausted}");
+        assert!(exhausted.contains("40000..40500"), "{exhausted}");
+        assert!(exhausted.contains("probed 0 candidates"), "{exhausted}");
+
+        let still_exhausted = allocator
+            .reserve_with(|base| {
+                probed.push(base);
+                true
+            })
+            .expect_err("exhausted allocator must never wrap around");
+        assert!(still_exhausted.contains("exhausted"), "{still_exhausted}");
+        assert_eq!(probed, [40_000, 40_100, 40_200, 40_300, 40_400]);
+
+        let undersized = TestPortRangeAllocator::new(40_000, 40_041, TEST_PORT_RANGE_STRIDE);
+        let undersized_err = undersized
+            .reserve_with(|_| true)
+            .expect_err("range narrower than 5 fallback slots must fail immediately");
+        assert!(undersized_err.contains("exhausted"), "{undersized_err}");
+        assert!(
+            undersized_err.contains("probed 0 candidates"),
+            "{undersized_err}"
+        );
+
+        let exact_fit = TestPortRangeAllocator::new(40_000, 40_042, TEST_PORT_RANGE_STRIDE);
+        assert_eq!(exact_fit.reserve_with(|_| true).unwrap(), (40_000, 40_001));
+        assert!(exact_fit.reserve_with(|_| true).is_err());
+    }
+
+    #[test]
+    fn test_port_range_allocator_issues_disjoint_ranges_across_parallel_threads() {
+        let allocator = Arc::new(TestPortRangeAllocator::new(
+            40_000,
+            48_000,
+            TEST_PORT_RANGE_STRIDE,
+        ));
+        let probed_bases = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+
+        for _ in 0..8 {
+            let allocator = Arc::clone(&allocator);
+            let probed_bases = Arc::clone(&probed_bases);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut allocated = Vec::new();
+                loop {
+                    match allocator.reserve_with(|base| {
+                        probed_bases.lock().unwrap().push(base);
+                        base % 500 != 0
+                    }) {
+                        Ok(pair) => allocated.push(pair),
+                        Err(error) => {
+                            assert!(error.contains("exhausted"), "{error}");
+                            break;
+                        }
+                    }
+                }
+                allocated
+            }));
+        }
+
+        let mut all_allocated = Vec::new();
+        for handle in handles {
+            all_allocated.extend(handle.join().unwrap());
+        }
+
+        let probed = probed_bases.lock().unwrap();
+        assert_eq!(probed.len(), 80);
+        let unique_probed: std::collections::HashSet<u16> = probed.iter().copied().collect();
+        assert_eq!(unique_probed.len(), 80);
+        drop(probed);
+
+        assert_eq!(all_allocated.len(), 64);
+        let mut all_ports = std::collections::HashSet::with_capacity(640);
+        for (rpc, p2p) in all_allocated {
+            assert_eq!(p2p, rpc + 1);
+            assert_ne!(rpc % 500, 0);
+            for slot in 0..TEST_PORT_FALLBACK_SLOTS {
+                let offset = slot * TEST_PORT_FALLBACK_STEP;
+                assert!(all_ports.insert(rpc + offset));
+                assert!(all_ports.insert(p2p + offset));
+            }
+        }
+        assert_eq!(all_ports.len(), 640);
+    }
+
+    #[test]
+    fn test_port_range_allocator_live_probes_skip_busy_tcp_and_udp_without_reissuing() {
+        let finder = TestPortRangeAllocator::new(33_000, 37_900, TEST_PORT_RANGE_STRIDE);
+
+        let (tcp_busy_base, _) = finder
+            .reserve_live()
+            .expect("find free base for TCP probe regression");
+        let tcp_blocker = TcpListener::bind((
+            std::net::Ipv4Addr::LOCALHOST,
+            tcp_busy_base + 2 * TEST_PORT_FALLBACK_STEP,
+        ))
+        .expect("bind TCP fallback slot 2 blocker");
+        let tcp_allocator =
+            TestPortRangeAllocator::new(tcp_busy_base, 37_900, TEST_PORT_RANGE_STRIDE);
+        let (tcp_first_rpc, tcp_first_p2p) = tcp_allocator
+            .reserve_live()
+            .expect("live probe must skip TCP-busy fallback range");
+        assert!(tcp_first_rpc >= tcp_busy_base + TEST_PORT_RANGE_STRIDE);
+        assert_eq!(tcp_first_p2p, tcp_first_rpc + 1);
+        drop(tcp_blocker);
+        let (tcp_second_rpc, tcp_second_p2p) = tcp_allocator
+            .reserve_live()
+            .expect("allocator must advance monotonically after TCP blocker drops");
+        assert!(tcp_second_rpc >= tcp_first_rpc + TEST_PORT_RANGE_STRIDE);
+        assert_eq!(tcp_second_p2p, tcp_second_rpc + 1);
+
+        let (udp_busy_base, _) = finder
+            .reserve_live()
+            .expect("find free base for UDP probe regression");
+        let udp_blocker = UdpSocket::bind((
+            std::net::Ipv4Addr::LOCALHOST,
+            udp_busy_base + 1 + 3 * TEST_PORT_FALLBACK_STEP,
+        ))
+        .expect("bind UDP fallback slot 3 blocker");
+        let udp_allocator =
+            TestPortRangeAllocator::new(udp_busy_base, 37_900, TEST_PORT_RANGE_STRIDE);
+        let (udp_first_rpc, udp_first_p2p) = udp_allocator
+            .reserve_live()
+            .expect("live probe must skip UDP-busy fallback range");
+        assert!(udp_first_rpc >= udp_busy_base + TEST_PORT_RANGE_STRIDE);
+        assert_eq!(udp_first_p2p, udp_first_rpc + 1);
+        drop(udp_blocker);
+        let (udp_second_rpc, udp_second_p2p) = udp_allocator
+            .reserve_live()
+            .expect("allocator must advance monotonically after UDP blocker drops");
+        assert!(udp_second_rpc >= udp_first_rpc + TEST_PORT_RANGE_STRIDE);
+        assert_eq!(udp_second_p2p, udp_second_rpc + 1);
     }
 
     #[cfg(unix)]
@@ -7999,8 +8285,7 @@ mod tests {
     #[tokio::test]
     async fn recoverable_spawn_failure_retains_plan_receipt_and_backoff_through_observer_recovery()
     {
-        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
-        drop(reserved);
+        let (rpc_port, p2p_port) = reserve_test_port_range();
         let (root, configured, mut manager, plan) =
             recoverable_crash_fixture("recoverable-spawn-backoff", rpc_port, p2p_port);
         manager.abort_update_relaunch().await.unwrap();
@@ -8075,8 +8360,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn recoverable_port_exhaustion_retains_plan_and_recovers_when_ports_free() {
-        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
-        drop(reserved);
+        let (rpc_port, p2p_port) = reserve_test_port_range();
         let (root, configured, mut manager, plan) =
             recoverable_crash_fixture("recoverable-port-exhaustion", rpc_port, p2p_port);
         manager.abort_update_relaunch().await.unwrap();
@@ -8133,8 +8417,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn post_observer_recovery_spawn_and_port_failures_retain_plan_and_lease() {
-        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
-        drop(reserved);
+        let (rpc_port, p2p_port) = reserve_test_port_range();
         let (root, configured, mut manager, plan) =
             recoverable_crash_fixture("post-recovery-recoverable-failures", rpc_port, p2p_port);
         manager.abort_update_relaunch().await.unwrap();
@@ -8213,8 +8496,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn recoverable_pre_spawn_failures_still_stop_after_five_attempts_when_autostart_is_off() {
-        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
-        drop(reserved);
+        let (rpc_port, p2p_port) = reserve_test_port_range();
         let (root, configured, mut manager, _plan) =
             recoverable_crash_fixture("recoverable-autostart-off-cap", rpc_port, p2p_port);
         manager.abort_update_relaunch().await.unwrap();
@@ -8265,8 +8547,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn fatal_receipt_and_missing_flag_errors_still_stop_crash_restart_even_with_autostart() {
-        let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
-        drop(reserved);
+        let (rpc_port, p2p_port) = reserve_test_port_range();
         let (root_a, configured_a, mut manager_a, _plan_a) =
             recoverable_crash_fixture("fatal-receipt-corrupt", rpc_port, p2p_port);
         manager_a.abort_update_relaunch().await.unwrap();
@@ -8298,8 +8579,7 @@ mod tests {
         drop(manager_a);
         std::fs::remove_dir_all(root_a).unwrap();
 
-        let (rpc_port_b, p2p_port_b, reserved_b) = reserve_test_port_range();
-        drop(reserved_b);
+        let (rpc_port_b, p2p_port_b) = reserve_test_port_range();
         let (root_b, _configured_b, mut manager_b, plan_b) =
             recoverable_crash_fixture("fatal-missing-flag", rpc_port_b, p2p_port_b);
         std::fs::write(root_b.join("omit-flags"), b"omit").unwrap();
@@ -8502,8 +8782,7 @@ mod tests {
                 std::io::ErrorKind::InvalidInput,
             ),
         ] {
-            let (rpc_port, p2p_port, reserved) = reserve_test_port_range();
-            drop(reserved);
+            let (rpc_port, p2p_port) = reserve_test_port_range();
             let (root, configured, mut manager, _plan) =
                 recoverable_crash_fixture(label, rpc_port, p2p_port);
             manager.abort_update_relaunch().await.unwrap();
