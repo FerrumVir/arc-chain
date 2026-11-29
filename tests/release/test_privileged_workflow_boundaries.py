@@ -36,6 +36,161 @@ class Job:
     steps: tuple[Step, ...]
 
 
+@dataclass(frozen=True)
+class ScopedMutation:
+    text: str
+    job_name: str
+    step_name: str
+    step_start: int
+    step_end: int
+    match_start: int
+    match_end: int
+    mutated_step_end: int
+
+
+def locate_unique_job_step_span(
+    text: str,
+    *,
+    job_name: str,
+    step_name: str,
+) -> tuple[int, int]:
+    lines = text.splitlines(keepends=True)
+    line_offsets: list[int] = []
+    offset = 0
+    for line in lines:
+        line_offsets.append(offset)
+        offset += len(line)
+    line_offsets.append(offset)
+
+    jobs_section_start: int | None = None
+    jobs_section_end = len(lines)
+    for index, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if jobs_section_start is None:
+            if stripped == "jobs:":
+                jobs_section_start = index + 1
+            continue
+        if stripped and not stripped[0].isspace():
+            jobs_section_end = index
+            break
+    if jobs_section_start is None:
+        raise ValueError("workflow lacks top-level jobs section")
+
+    job_starts = [
+        (index, match.group(1))
+        for index in range(jobs_section_start, jobs_section_end)
+        if (match := re.fullmatch(r"  ([A-Za-z0-9_-]+):", lines[index].rstrip("\r\n")))
+    ]
+    matching_jobs = [
+        position
+        for position, (_, name) in enumerate(job_starts)
+        if name == job_name
+    ]
+    if len(matching_jobs) != 1:
+        raise ValueError(
+            f"expected unique job {job_name!r}, found {len(matching_jobs)}"
+        )
+    job_position = matching_jobs[0]
+    job_line_start = job_starts[job_position][0]
+    job_line_end = (
+        job_starts[job_position + 1][0]
+        if job_position + 1 < len(job_starts)
+        else jobs_section_end
+    )
+    job_lines = lines[job_line_start:job_line_end]
+
+    step_starts = [
+        index
+        for index, line in enumerate(job_lines)
+        if re.match(r"^      - (?:name|id|uses):", line)
+    ]
+    matching_steps: list[tuple[int, int]] = []
+    for step_position, rel_start in enumerate(step_starts):
+        rel_end = (
+            step_starts[step_position + 1]
+            if step_position + 1 < len(step_starts)
+            else len(job_lines)
+        )
+        step_text = "\n".join(
+            line.rstrip("\r\n") for line in job_lines[rel_start:rel_end]
+        )
+        name_match = re.search(r"^      - name: (.+)$", step_text, re.MULTILINE)
+        if name_match is None:
+            name_match = re.search(r"^        name: (.+)$", step_text, re.MULTILINE)
+        if name_match is None:
+            uses_match = re.search(r"^      - uses: ([^ ]+)", step_text, re.MULTILINE)
+            found_name = f"uses {uses_match.group(1) if uses_match else 'unknown'}"
+        else:
+            found_name = name_match.group(1)
+        if found_name == step_name:
+            matching_steps.append(
+                (
+                    line_offsets[job_line_start + rel_start],
+                    line_offsets[job_line_start + rel_end],
+                )
+            )
+    if len(matching_steps) != 1:
+        raise ValueError(
+            f"expected unique step {step_name!r} in job {job_name!r}, "
+            f"found {len(matching_steps)}"
+        )
+    return matching_steps[0]
+
+
+def mutate_unique_in_job_step(
+    text: str,
+    *,
+    job_name: str,
+    step_name: str,
+    old: str,
+    new: str,
+) -> ScopedMutation:
+    if not old:
+        raise ValueError("mutation target must not be empty")
+    if old == new:
+        raise ValueError("mutation replacement must differ from target")
+    step_start, step_end = locate_unique_job_step_span(
+        text, job_name=job_name, step_name=step_name
+    )
+    step_body = text[step_start:step_end]
+    positions: list[int] = []
+    search_from = 0
+    while True:
+        found = step_body.find(old, search_from)
+        if found < 0:
+            break
+        positions.append(found)
+        search_from = found + 1
+    if len(positions) != 1:
+        raise ValueError(
+            f"expected unique target in {job_name}/{step_name}, found {len(positions)}"
+        )
+    match_start = step_start + positions[0]
+    match_end = match_start + len(old)
+    mutated = text[:match_start] + new + text[match_end:]
+    mutated_step_end = step_end - len(old) + len(new)
+    if (
+        mutated[:step_start].encode("utf-8") != text[:step_start].encode("utf-8")
+        or mutated[mutated_step_end:].encode("utf-8") != text[step_end:].encode("utf-8")
+        or mutated[step_start:match_start].encode("utf-8")
+        != text[step_start:match_start].encode("utf-8")
+        or mutated[match_start + len(new) : mutated_step_end].encode("utf-8")
+        != text[match_end:step_end].encode("utf-8")
+        or mutated[match_start : match_start + len(new)] != new
+    ):
+        raise AssertionError("scoped mutation modified non-target bytes")
+    return ScopedMutation(
+        text=mutated,
+        job_name=job_name,
+        step_name=step_name,
+        step_start=step_start,
+        step_end=step_end,
+        match_start=match_start,
+        match_end=match_end,
+        mutated_step_end=mutated_step_end,
+    )
+
+
 def parse_jobs(text: str) -> dict[str, Job]:
     lines = text.splitlines()
     starts = [
@@ -904,12 +1059,94 @@ class PrivilegedWorkflowBoundaryTests(unittest.TestCase):
             with self.subTest(invalid=value):
                 self.assertFalse(accepted(value))
 
+    WINDOWS_PYTHON_RUNTIME_JOB = "desktop-bundle"
+    WINDOWS_PYTHON_RUNTIME_STEP = (
+        "Validate the sealed handoff and make payloads non-executable"
+    )
+    WINDOWS_PYTHON_RUNTIME_ATTACKS = (
+        (
+            'python_candidate="$(command -v python.exe)"',
+            'python_candidate="$(command -v python3)"',
+        ),
+        (
+            '[ -f "$python_bin" ] && [ ! -L "$python_bin" ] && [ -x "$python_bin" ]',
+            '[ -x "$python_bin" ]',
+        ),
+        ('[ "$current_python_sha256" = "$python_sha256" ]', "true"),
+        (
+            '"$python_bin" -I - "$GITHUB_REPOSITORY" "$EXPECTED_SHA"',
+            '"$python_bin" - "$GITHUB_REPOSITORY" "$EXPECTED_SHA"',
+        ),
+    )
+
     def assert_secret_mutation_rejected(self, workflow: str, old: str, new: str) -> None:
         mutated = dict(self.texts)
         self.assertIn(old, mutated[workflow])
         mutated[workflow] = mutated[workflow].replace(old, new, 1)
         with self.assertRaises(BoundaryError):
             validate_secret_workflows(mutated)
+
+    def assert_secret_step_mutation_rejected(
+        self,
+        workflow: str,
+        job_name: str,
+        step_name: str,
+        old: str,
+        new: str,
+        *,
+        texts: dict[str, str] | None = None,
+    ) -> ScopedMutation:
+        source_texts = self.texts if texts is None else texts
+        original_text = source_texts[workflow]
+        scoped = mutate_unique_in_job_step(
+            original_text,
+            job_name=job_name,
+            step_name=step_name,
+            old=old,
+            new=new,
+        )
+        self.assertEqual(
+            scoped.text[: scoped.step_start].encode("utf-8"),
+            original_text[: scoped.step_start].encode("utf-8"),
+        )
+        self.assertEqual(
+            scoped.text[scoped.mutated_step_end :].encode("utf-8"),
+            original_text[scoped.step_end :].encode("utf-8"),
+        )
+        self.assertNotEqual(
+            scoped.text[scoped.step_start : scoped.mutated_step_end].encode("utf-8"),
+            original_text[scoped.step_start : scoped.step_end].encode("utf-8"),
+        )
+        original_jobs = parse_jobs(original_text)
+        mutated_jobs = parse_jobs(scoped.text)
+        self.assertEqual(list(original_jobs), list(mutated_jobs))
+        for name, original_job in original_jobs.items():
+            if name != job_name:
+                self.assertEqual(
+                    mutated_jobs[name].text.encode("utf-8"),
+                    original_job.text.encode("utf-8"),
+                )
+                continue
+            self.assertEqual(len(mutated_jobs[name].steps), len(original_job.steps))
+            for original_step, mutated_step in zip(
+                original_job.steps, mutated_jobs[name].steps
+            ):
+                self.assertEqual(mutated_step.name, original_step.name)
+                if original_step.name == step_name:
+                    self.assertNotEqual(
+                        mutated_step.text.encode("utf-8"),
+                        original_step.text.encode("utf-8"),
+                    )
+                else:
+                    self.assertEqual(
+                        mutated_step.text.encode("utf-8"),
+                        original_step.text.encode("utf-8"),
+                    )
+        mutated = dict(source_texts)
+        mutated[workflow] = scoped.text
+        with self.assertRaises(BoundaryError):
+            validate_secret_workflows(mutated)
+        return scoped
 
     def test_rejects_materialize_time_repository_substitution(self) -> None:
         marker = "      - name: Sign only the verified updater payload"
@@ -1094,22 +1331,150 @@ class PrivilegedWorkflowBoundaryTests(unittest.TestCase):
                         validate_secret_workflows(mutated)
 
     def test_rejects_unfrozen_or_nonisolated_windows_python_runtime(self) -> None:
-        attacks = (
-            ('python_candidate="$(command -v python.exe)"',
-             'python_candidate="$(command -v python3)"'),
-            (
-                '[ -f "$python_bin" ] && [ ! -L "$python_bin" ] && [ -x "$python_bin" ]',
-                '[ -x "$python_bin" ]',
-            ),
-            ('[ "$current_python_sha256" = "$python_sha256" ]', 'true'),
-            (
-                '"$python_bin" -I - "$GITHUB_REPOSITORY" "$EXPECTED_SHA"',
-                '"$python_bin" - "$GITHUB_REPOSITORY" "$EXPECTED_SHA"',
-            ),
-        )
-        for old, new in attacks:
+        for old, new in self.WINDOWS_PYTHON_RUNTIME_ATTACKS:
             with self.subTest(old=old):
-                self.assert_secret_mutation_rejected("preflight", old, new)
+                self.assert_secret_step_mutation_rejected(
+                    "preflight",
+                    self.WINDOWS_PYTHON_RUNTIME_JOB,
+                    self.WINDOWS_PYTHON_RUNTIME_STEP,
+                    old,
+                    new,
+                )
+
+    def test_scoped_mutation_ignores_earlier_identical_guards_and_requires_uniqueness(
+        self,
+    ) -> None:
+        preflight = self.texts["preflight"]
+        regular_file_guard = (
+            '[ -f "$python_bin" ] && [ ! -L "$python_bin" ] && [ -x "$python_bin" ]'
+        )
+        weakened_guard = '[ -x "$python_bin" ]'
+        headless_start, headless_end = locate_unique_job_step_span(
+            preflight,
+            job_name="headless-runtime",
+            step_name="Boot the headless node and require a truthful health response",
+        )
+        signer_start, signer_end = locate_unique_job_step_span(
+            preflight,
+            job_name=self.WINDOWS_PYTHON_RUNTIME_JOB,
+            step_name=self.WINDOWS_PYTHON_RUNTIME_STEP,
+        )
+        self.assertLessEqual(headless_end, signer_start)
+        self.assertIn(regular_file_guard, preflight[headless_start:headless_end])
+        self.assertIn(regular_file_guard, preflight[signer_start:signer_end])
+
+        unscoped = dict(self.texts)
+        unscoped["preflight"] = preflight.replace(
+            regular_file_guard, weakened_guard, 1
+        )
+        delta = len(weakened_guard) - len(regular_file_guard)
+        self.assertEqual(
+            unscoped["preflight"][signer_start + delta : signer_end + delta].encode(
+                "utf-8"
+            ),
+            preflight[signer_start:signer_end].encode("utf-8"),
+        )
+        validate_secret_workflows(unscoped)
+
+        scoped_live = self.assert_secret_step_mutation_rejected(
+            "preflight",
+            self.WINDOWS_PYTHON_RUNTIME_JOB,
+            self.WINDOWS_PYTHON_RUNTIME_STEP,
+            regular_file_guard,
+            weakened_guard,
+        )
+        self.assertEqual(
+            scoped_live.text[headless_start:headless_end].encode("utf-8"),
+            preflight[headless_start:headless_end].encode("utf-8"),
+        )
+
+        anchor = (
+            "      - name: Boot the headless node and require a truthful health response\n"
+        )
+        self.assertEqual(preflight.count(anchor), 1)
+        decoy_step = (
+            "      - name: Earlier unprivileged runtime guard decoy\n"
+            "        shell: bash\n"
+            "        run: |\n"
+            "          set -Eeuo pipefail\n"
+            '          python_candidate="$(command -v python.exe)"\n'
+            '          [ -f "$python_bin" ] && [ ! -L "$python_bin" ] && [ -x "$python_bin" ]\n'
+            '          [ "$current_python_sha256" = "$python_sha256" ]\n'
+            '          "$python_bin" -I - "$GITHUB_REPOSITORY" "$EXPECTED_SHA"\n\n'
+        )
+        with_decoy = dict(self.texts)
+        with_decoy["preflight"] = preflight.replace(anchor, decoy_step + anchor, 1)
+        validate_secret_workflows(with_decoy)
+        decoy_start, decoy_end = locate_unique_job_step_span(
+            with_decoy["preflight"],
+            job_name="headless-runtime",
+            step_name="Earlier unprivileged runtime guard decoy",
+        )
+        for old, new in self.WINDOWS_PYTHON_RUNTIME_ATTACKS:
+            with self.subTest(decoy_old=old):
+                scoped = self.assert_secret_step_mutation_rejected(
+                    "preflight",
+                    self.WINDOWS_PYTHON_RUNTIME_JOB,
+                    self.WINDOWS_PYTHON_RUNTIME_STEP,
+                    old,
+                    new,
+                    texts=with_decoy,
+                )
+                self.assertLessEqual(decoy_end, scoped.step_start)
+                self.assertEqual(
+                    scoped.text[decoy_start:decoy_end].encode("utf-8"),
+                    with_decoy["preflight"][decoy_start:decoy_end].encode("utf-8"),
+                )
+
+        duplicated = mutate_unique_in_job_step(
+            preflight,
+            job_name=self.WINDOWS_PYTHON_RUNTIME_JOB,
+            step_name=self.WINDOWS_PYTHON_RUNTIME_STEP,
+            old=regular_file_guard,
+            new=f"{regular_file_guard}\n          {regular_file_guard}",
+        ).text
+        with self.assertRaisesRegex(ValueError, "expected unique target"):
+            mutate_unique_in_job_step(
+                duplicated,
+                job_name=self.WINDOWS_PYTHON_RUNTIME_JOB,
+                step_name=self.WINDOWS_PYTHON_RUNTIME_STEP,
+                old=regular_file_guard,
+                new=weakened_guard,
+            )
+
+        earlier_only_token = 'decoy_only_guard="$(command -v python.exe)"'
+        earlier_only_step = (
+            "      - name: Earlier unprivileged unique token\n"
+            "        shell: bash\n"
+            "        run: |\n"
+            f"          {earlier_only_token}\n\n"
+        )
+        with_earlier_only = preflight.replace(anchor, earlier_only_step + anchor, 1)
+        with self.assertRaisesRegex(ValueError, "expected unique target"):
+            mutate_unique_in_job_step(
+                with_earlier_only,
+                job_name=self.WINDOWS_PYTHON_RUNTIME_JOB,
+                step_name=self.WINDOWS_PYTHON_RUNTIME_STEP,
+                old=earlier_only_token,
+                new="true",
+            )
+
+        with self.assertRaisesRegex(ValueError, "expected unique job"):
+            mutate_unique_in_job_step(
+                preflight,
+                job_name="nonexistent-job",
+                step_name=self.WINDOWS_PYTHON_RUNTIME_STEP,
+                old=regular_file_guard,
+                new=weakened_guard,
+            )
+        with self.assertRaisesRegex(ValueError, "expected unique step"):
+            mutate_unique_in_job_step(
+                preflight,
+                job_name=self.WINDOWS_PYTHON_RUNTIME_JOB,
+                step_name="Nonexistent protected step",
+                old=regular_file_guard,
+                new=weakened_guard,
+            )
 
     def test_rejects_extensionless_windows_updater_verifier(self) -> None:
         for suffix_name in ("exe-suffix", "binary-suffix"):

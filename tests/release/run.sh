@@ -66,4 +66,7 @@ python3 "$TEST_DIR/test_desktop_update_profile.py" || status=1
 printf '# %s\n' "test_npm_audit_gate.py"
 python3 -I -B "$TEST_DIR/test_npm_audit_gate.py" || status=1
 
+printf '# %s\n' "test_headless_smoke_ownership.py"
+python3 -I -B "$TEST_DIR/test_headless_smoke_ownership.py" || status=1
+
 exit "$status"
