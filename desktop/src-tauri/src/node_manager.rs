@@ -11887,7 +11887,8 @@ mod managed_shard_launch_tests {
             .and_then(|(_, v)| v.map(|value| value.to_str().unwrap().to_owned()));
         let removed_envs = std_cmd
             .get_envs()
-            .filter_map(|(k, v)| v.is_none().then(|| k.to_str().unwrap().to_owned()))
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_str().unwrap().to_owned())
             .collect();
         (args, rayon_env, removed_envs)
     }

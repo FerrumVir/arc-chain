@@ -8985,18 +8985,13 @@ mod model_download_tests {
     }
 
     impl PartialFlusher for GatedPartialFlusher {
-        fn flush_partial<'a>(
-            &'a self,
-            file: &'a mut tokio::fs::File,
-        ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'a {
-            async move {
-                self.entered.notify_one();
-                self.release.notified().await;
-                let result = file.flush().await;
-                self.completed
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                result
-            }
+        async fn flush_partial(&self, file: &mut tokio::fs::File) -> std::io::Result<()> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            let result = file.flush().await;
+            self.completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            result
         }
     }
 
