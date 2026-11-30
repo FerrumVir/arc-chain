@@ -5169,7 +5169,7 @@ for ($i = 0; $i -lt $args.Length; $i++) {{\r\n\
 if (-not $tokenFile -or -not (Test-Path -LiteralPath $tokenFile)) {{ exit 91 }}\r\n\
 if (-not $lifecycleNonce -or $lifecycleNonce.Length -ne 64) {{ exit 90 }}\r\n\
 $token = (Get-Content -Raw -LiteralPath $tokenFile).Trim()\r\n\
-$requestFile = Join-Path (Split-Path -Parent $tokenFile) 'request'\r\n\
+$requestFile = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($tokenFile), 'request')\r\n\
 Set-Content -LiteralPath {ready} -Value $PID -NoNewline\r\n\
 $mode = {mode}\r\n\
 if ($mode -eq 'ignore_shutdown') {{\r\n\
