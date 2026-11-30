@@ -698,8 +698,13 @@ enrollment and admission at each retry boundary and never overlapping
 preparation children. Stop/cancellation, explicit opt-outs, and unsupported
 memory suppress further preparation (keeping unsupported-memory hosts in
 observer mode with no lowered floor), while terminal configuration, integrity,
-protocol, and unknown failures (including fresh digest, size, or non-transient
-HTTP 4xx fetch refusals as `EX_CONFIG`) fail closed without indefinite retries.
+protocol, and unknown failures (including fresh digest mismatch, fresh oversize,
+or non-transient HTTP 4xx fetch refusals such as fresh HTTP 416 as `EX_CONFIG`)
+fail closed without indefinite retries. Resumed or pre-existing partial digest
+mismatches discard the partial and remain `EX_UNAVAILABLE`, and narrow transient
+post-download verification/rename I/O errors (`Interrupted`, `WouldBlock`, and
+Windows sharing/lock violations 32/33) retry while preserving a verified partial
+and map exhaustion to `EX_UNAVAILABLE`.
 Symlinked model paths are rejected before activation for every role. The bridge
 defaults to `auto` worker mode (persisted separately in `compute-worker-mode`
 so `BridgeState` keeps its v0.7.14 schema): on Linux, macOS and Windows, when

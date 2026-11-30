@@ -27,9 +27,14 @@ the healthy observer, rechecking enrollment and memory/mode admission at every
 retry boundary and never overlapping preparation children. Stop/cancellation,
 explicit opt-outs, and unsupported memory suppress further preparation while
 preserving observer behavior with no lowered floor; terminal configuration,
-integrity, protocol, and unknown failures (including fresh digest, size, or
-non-transient HTTP 4xx fetch refusals returning `EX_CONFIG`) fail closed in
-observer mode without indefinite retries. Symlinked model paths are rejected
+integrity, protocol, and unknown failures (including fresh digest mismatch,
+fresh oversize, or non-transient HTTP 4xx fetch refusals such as fresh HTTP 416
+returning `EX_CONFIG`) fail closed in observer mode without indefinite retries.
+Resumed or pre-existing partial digest mismatches discard the partial and remain
+`EX_UNAVAILABLE`, and narrow transient post-download verification/rename I/O
+errors (`Interrupted`, `WouldBlock`, and Windows sharing/lock violations 32/33)
+retry while keeping a verified partial reusable and map exhaustion to
+`EX_UNAVAILABLE`. Symlinked model paths are rejected
 before compute activation for every role. The launcher defaults to
 `--worker-mode auto`: when the compiled pins include `shard_worker` (derived
 from the pinned release's `install.sh` via `pin-release.py --write`) and the

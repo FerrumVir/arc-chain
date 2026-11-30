@@ -5704,35 +5704,24 @@ mod tests {
                 &unavail_prep,
                 &format!("#!/bin/sh\nexit {}\n", exit::EX_UNAVAILABLE),
             );
+            let obs_ready = temp.path().join("optout-cd-obs-ready");
             let release_opt_out = temp.path().join("release-opt-out");
             let obs_script = temp.path().join("optout-cd-obs.sh");
             write_exec(
                 &obs_script,
                 &format!(
-                    "#!/bin/sh\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nexit 0\n",
+                    "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nexit 0\n",
+                    obs_ready.display(),
                     release_opt_out.display()
                 ),
             );
 
             let state_path = layout.state_file();
-            let layout_for_watcher = layout.clone();
             let release_trigger = release_opt_out.clone();
             let watcher = std::thread::spawn(move || {
                 let started = Instant::now();
-                let mut saw_cooldown = false;
-                while started.elapsed() < Duration::from_secs(5) {
-                    if let Ok(state) = BridgeState::read(&state_path)
-                        && state.compute.contains("will retry after cooldown")
-                    {
-                        saw_cooldown = true;
-                        consent::write_consent(&layout_for_watcher, false).unwrap();
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
                 let mut saw_opt_out = false;
-                let wait_opt_out = Instant::now();
-                while wait_opt_out.elapsed() < Duration::from_secs(5) {
+                while started.elapsed() < Duration::from_secs(5) {
                     if let Ok(state) = BridgeState::read(&state_path)
                         && state.compute == "off: the operator turned compute contribution off"
                     {
@@ -5741,49 +5730,108 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(Duration::from_millis(150));
                 let _ = fs::write(&release_trigger, b"go");
-                (saw_cooldown, saw_opt_out)
+                saw_opt_out
             });
 
             let observer_plan = fake_observer_plan(&layout, &obs_script);
             let mut observer = OwnedObserverChild::spawn(&observer_plan).unwrap();
+            let obs_pid = observer.id() as libc::pid_t;
+            wait_for_file(&obs_ready, Duration::from_secs(2));
+            let initial_pid_text = fs::read_to_string(&obs_ready).unwrap();
+
+            let opt_out_cooldown = Duration::from_millis(60);
             let attempts = Arc::new(AtomicU32::new(0));
             let seen_attempts = Arc::clone(&attempts);
+            let opt_out_checks = Arc::new(AtomicU32::new(0));
+            let seen_opt_out_checks = Arc::clone(&opt_out_checks);
+            let saw_cooldown = Arc::new(AtomicBool::new(false));
+            let saw_cooldown_for_check = Arc::clone(&saw_cooldown);
+            let opt_out_spawns: Arc<std::sync::Mutex<Vec<Instant>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let spawns_for_check = Arc::clone(&opt_out_spawns);
+            let spawns_for_spawn = Arc::clone(&opt_out_spawns);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let timed_out = std::cell::Cell::new(false);
             let mut log = Log::stderr_only();
-            let outcome = supervise_loop(
+            let outcome = supervise_loop_with_admission(
                 &ctx,
                 &observer_plan,
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
-                    retry_cooldown: Duration::from_millis(300),
+                    retry_cooldown: opt_out_cooldown,
                     poll_interval: Duration::from_millis(10),
                     drain_timeout: Duration::from_secs(2),
                     stop_drain_timeout: Duration::from_secs(2),
                 },
                 &mut log,
-                || None,
+                || {
+                    if Instant::now() >= deadline {
+                        timed_out.set(true);
+                        Some(libc::SIGTERM)
+                    } else {
+                        None
+                    }
+                },
+                |log| {
+                    let check = seen_opt_out_checks.fetch_add(1, Ordering::SeqCst) + 1;
+                    if check == MAX_PREP_ATTEMPTS + 1 {
+                        let cooldown_state = BridgeState::read(&layout.state_file()).unwrap();
+                        assert!(
+                            cooldown_state.compute.contains("will retry after cooldown"),
+                            "{}",
+                            cooldown_state.compute
+                        );
+                        let third_spawn = spawns_for_check.lock().unwrap()[2];
+                        assert!(
+                            third_spawn.elapsed() >= opt_out_cooldown,
+                            "cooldown retry admission check fired before cooldown elapsed"
+                        );
+                        saw_cooldown_for_check.store(true, Ordering::SeqCst);
+                        consent::write_consent(&layout, false).unwrap();
+                    }
+                    check_prep_admission_with(&ctx, log, || Ok(8 * shard_policy::GIB))
+                },
                 |_| {
                     seen_attempts.fetch_add(1, Ordering::SeqCst);
+                    spawns_for_spawn.lock().unwrap().push(Instant::now());
                     let mut cmd = std::process::Command::new(&unavail_prep);
                     OwnedPrepChild::spawn_command(&mut cmd)
                 },
                 |_| unreachable!("opt-out during cooldown must suppress promotion"),
             )
             .unwrap();
-            let (saw_cooldown, saw_opt_out) = watcher.join().unwrap();
-            assert!(saw_cooldown, "supervisor never entered cooldown");
+            assert!(!timed_out.get(), "opt-out cooldown test exceeded deadline");
+            let saw_opt_out = watcher.join().unwrap();
+            assert!(
+                saw_cooldown.load(Ordering::SeqCst),
+                "supervisor never entered cooldown before opt-out"
+            );
             assert!(
                 saw_opt_out,
                 "supervisor never observed opt-out at cooldown retry boundary"
             );
             assert_eq!(outcome, SupervisorOutcome::Exit(0));
             assert_eq!(attempts.load(Ordering::SeqCst), MAX_PREP_ATTEMPTS);
+            assert_eq!(opt_out_checks.load(Ordering::SeqCst), MAX_PREP_ATTEMPTS + 1);
+            assert_eq!(
+                fs::read_to_string(&obs_ready).unwrap(),
+                initial_pid_text,
+                "observer must remain the same process across cooldown opt-out"
+            );
+            assert_pid_gone(obs_pid);
+            let state1 = BridgeState::read(&layout.state_file()).unwrap();
+            assert_eq!(
+                state1.compute,
+                "off: the operator turned compute contribution off"
+            );
 
             let _ = fs::remove_file(layout.consent_file());
             let _ = fs::remove_file(layout.state_file());
             let _ = fs::remove_file(&release_opt_out);
+            let _ = fs::remove_file(&obs_ready);
             let state_path2 = layout.state_file();
             let watcher2 = std::thread::spawn(move || {
                 let started = Instant::now();
@@ -5803,10 +5851,16 @@ mod tests {
             });
 
             let mut observer2 = OwnedObserverChild::spawn(&observer_plan).unwrap();
+            let obs_pid2 = observer2.id() as libc::pid_t;
+            wait_for_file(&obs_ready, Duration::from_secs(2));
+            let initial_pid_text2 = fs::read_to_string(&obs_ready).unwrap();
+
             let attempts2 = Arc::new(AtomicU32::new(0));
             let seen_attempts2 = Arc::clone(&attempts2);
             let admission_checks = Arc::new(AtomicU32::new(0));
             let seen_checks = Arc::clone(&admission_checks);
+            let deadline2 = Instant::now() + Duration::from_secs(60);
+            let timed_out2 = std::cell::Cell::new(false);
             let outcome2 = supervise_loop_with_admission(
                 &ctx,
                 &observer_plan,
@@ -5819,9 +5873,24 @@ mod tests {
                     stop_drain_timeout: Duration::from_secs(2),
                 },
                 &mut log,
-                || None,
+                || {
+                    if Instant::now() >= deadline2 {
+                        timed_out2.set(true);
+                        Some(libc::SIGTERM)
+                    } else {
+                        None
+                    }
+                },
                 |log| {
                     let check = seen_checks.fetch_add(1, Ordering::SeqCst) + 1;
+                    if check == MAX_PREP_ATTEMPTS + 1 {
+                        let cooldown_state = BridgeState::read(&layout.state_file()).unwrap();
+                        assert!(
+                            cooldown_state.compute.contains("will retry after cooldown"),
+                            "{}",
+                            cooldown_state.compute
+                        );
+                    }
                     check_prep_admission_with(&ctx, log, || {
                         if check <= MAX_PREP_ATTEMPTS {
                             Ok(8 * shard_policy::GIB)
@@ -5842,6 +5911,10 @@ mod tests {
             )
             .unwrap();
             assert!(
+                !timed_out2.get(),
+                "admission-loss cooldown test exceeded deadline"
+            );
+            assert!(
                 watcher2.join().unwrap(),
                 "supervisor never recorded memory disqualification at cooldown retry boundary"
             );
@@ -5851,6 +5924,12 @@ mod tests {
                 admission_checks.load(Ordering::SeqCst),
                 MAX_PREP_ATTEMPTS + 1
             );
+            assert_eq!(
+                fs::read_to_string(&obs_ready).unwrap(),
+                initial_pid_text2,
+                "observer must remain the same process after cooldown admission loss"
+            );
+            assert_pid_gone(obs_pid2);
             let state2 = BridgeState::read(&layout.state_file()).unwrap();
             assert!(
                 state2.compute.starts_with("off: ")

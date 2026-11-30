@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,6 +11,10 @@ use crate::logging::Log;
 
 pub const USER_AGENT: &str = concat!("arc-legacy-bridge/", env!("CARGO_PKG_VERSION"));
 const ATTEMPTS: u32 = 3;
+#[cfg(any(windows, test))]
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(any(windows, test))]
+const WINDOWS_ERROR_LOCK_VIOLATION: i32 = 33;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DownloadStart {
@@ -19,7 +23,36 @@ enum DownloadStart {
 }
 
 fn is_transient_http_status(status: u16) -> bool {
-    matches!(status, 408 | 416 | 429 | 500..=599)
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+#[cfg(any(windows, test))]
+fn is_transient_windows_raw_os_error(code: Option<i32>) -> bool {
+    matches!(
+        code,
+        Some(WINDOWS_ERROR_SHARING_VIOLATION | WINDOWS_ERROR_LOCK_VIOLATION)
+    )
+}
+
+fn is_transient_fs_io_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if is_transient_windows_raw_os_error(error.raw_os_error()) {
+        return true;
+    }
+    false
+}
+
+fn is_transient_fs_anyhow_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .is_some_and(is_transient_fs_io_error)
 }
 
 pub struct Fetcher {
@@ -74,38 +107,90 @@ impl Fetcher {
         dest: &Path,
         log: &mut Log,
     ) -> Result<bool> {
+        self.ensure_file_with(name, sha256, size, dest, log, file_matches, rename_path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_file_with(
+        &self,
+        name: &str,
+        sha256: &str,
+        size: u64,
+        dest: &Path,
+        log: &mut Log,
+        mut verify_file: impl FnMut(&Path, &str, u64) -> Result<bool>,
+        mut rename_file: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<bool> {
         if fs::symlink_metadata(dest).is_ok() {
-            if file_matches(dest, sha256, size)? {
-                return Ok(false);
+            match verify_file(dest, sha256, size) {
+                Ok(true) => return Ok(false),
+                Ok(false) => {
+                    log.warn(&format!(
+                        "cached {name} does not match its pinned digest; fetching it again"
+                    ));
+                    if let Err(error) = fs::remove_file(dest) {
+                        if is_transient_fs_io_error(&error) {
+                            return Err(exit::unavailable(format!(
+                                "cannot remove mismatching {}: {error}",
+                                dest.display()
+                            )));
+                        }
+                        return Err(anyhow::Error::new(error)
+                            .context(format!("cannot remove mismatching {}", dest.display())));
+                    }
+                }
+                Err(error) if is_transient_fs_anyhow_error(&error) => {
+                    return Err(exit::unavailable(format!(
+                        "cannot verify cached {}: {error:#}",
+                        dest.display()
+                    )));
+                }
+                Err(error) => return Err(error),
             }
-            log.warn(&format!(
-                "cached {name} does not match its pinned digest; fetching it again"
-            ));
-            fs::remove_file(dest)
-                .with_context(|| format!("cannot remove mismatching {}", dest.display()))?;
         }
         let partial = partial_path(dest)?;
         let mut last_error = anyhow!("no download attempt was made");
         for attempt in 1..=ATTEMPTS {
             match self.download_once(name, size, &partial) {
-                Ok(start) => {
-                    if file_matches(&partial, sha256, size)? {
-                        fs::rename(&partial, dest).with_context(|| {
-                            format!("cannot move {} into place", dest.display())
-                        })?;
-                        return Ok(true);
+                Ok(start) => match verify_file(&partial, sha256, size) {
+                    Ok(true) => match rename_file(&partial, dest) {
+                        Ok(()) => return Ok(true),
+                        Err(error) if is_transient_fs_io_error(&error) => {
+                            let error = anyhow::Error::new(error)
+                                .context(format!("cannot move {} into place", dest.display()));
+                            log.warn(&format!(
+                                "moving verified {name} into place failed transiently (attempt {attempt}/{ATTEMPTS}): {error:#}"
+                            ));
+                            last_error = error;
+                        }
+                        Err(error) => {
+                            return Err(anyhow::Error::new(error)
+                                .context(format!("cannot move {} into place", dest.display())));
+                        }
+                    },
+                    Ok(false) => {
+                        let _ = fs::remove_file(&partial);
+                        log.warn(&format!(
+                            "downloaded {name} does not match its pinned SHA-256 (attempt {attempt}/{ATTEMPTS}); discarded"
+                        ));
+                        if start == DownloadStart::Fresh {
+                            last_error = exit::refused(format!(
+                                "downloaded {name} does not match its pinned SHA-256"
+                            ));
+                            break;
+                        }
+                        last_error = anyhow!(
+                            "resumed or cached {name} does not match its pinned SHA-256; discarded"
+                        );
                     }
-                    let _ = fs::remove_file(&partial);
-                    last_error = exit::refused(format!(
-                        "downloaded {name} does not match its pinned SHA-256"
-                    ));
-                    log.warn(&format!(
-                        "downloaded {name} does not match its pinned SHA-256 (attempt {attempt}/{ATTEMPTS}); discarded"
-                    ));
-                    if start == DownloadStart::Fresh {
-                        break;
+                    Err(error) if is_transient_fs_anyhow_error(&error) => {
+                        log.warn(&format!(
+                            "verifying downloaded {name} failed transiently (attempt {attempt}/{ATTEMPTS}): {error:#}"
+                        ));
+                        last_error = error;
                     }
-                }
+                    Err(error) => return Err(error),
+                },
                 Err(error) => {
                     log.warn(&format!(
                         "download of {name} failed (attempt {attempt}/{ATTEMPTS}): {error:#}"
@@ -155,7 +240,7 @@ impl Fetcher {
         }
         let response = match request.call() {
             Ok(response) => response,
-            Err(ureq::Error::Status(416, _)) => {
+            Err(ureq::Error::Status(416, _)) if offset > 0 => {
                 let _ = fs::remove_file(partial);
                 bail!("the server rejected resuming {name}; the next attempt starts over");
             }
@@ -228,10 +313,27 @@ impl Fetcher {
     }
 }
 
+fn rename_path(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
 pub fn file_matches(path: &Path, sha256: &str, size: u64) -> Result<bool> {
-    let metadata = match fs::symlink_metadata(path) {
+    file_matches_with_metadata(path, sha256, size, fs::symlink_metadata(path))
+}
+
+fn file_matches_with_metadata(
+    path: &Path,
+    sha256: &str,
+    size: u64,
+    metadata: io::Result<fs::Metadata>,
+) -> Result<bool> {
+    let metadata = match metadata {
         Ok(metadata) => metadata,
-        Err(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("cannot inspect pinned file {}", path.display())));
+        }
     };
     if !metadata.is_file() || metadata.len() != size {
         return Ok(false);
@@ -525,5 +627,421 @@ mod tests {
             .unwrap_err();
         assert_eq!(exit::code_for(&err), exit::EX_UNAVAILABLE);
         assert_eq!(*hits.lock().unwrap(), ATTEMPTS);
+    }
+
+    #[test]
+    fn metadata_errors_remain_distinct_from_missing_or_corrupt_files() {
+        let temp = TempDir::new("fetch-metadata-errors");
+        let path = temp.path().join("asset");
+        let body = payload();
+        let digest = sha256_bytes(&body);
+        assert!(!file_matches(&path, &digest, body.len() as u64).unwrap());
+        fs::write(&path, &body).unwrap();
+        assert!(file_matches(&path, &digest, body.len() as u64).unwrap());
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+        ] {
+            let error = file_matches_with_metadata(
+                &path,
+                &digest,
+                body.len() as u64,
+                Err(io::Error::from(kind)),
+            )
+            .expect_err(
+                "metadata I/O errors must reach retry classification, not become a digest mismatch",
+            );
+            assert_eq!(
+                is_transient_fs_anyhow_error(&error),
+                matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock)
+            );
+            assert_eq!(fs::read(&path).unwrap(), body);
+        }
+    }
+
+    fn read_http_range_start(stream: &std::net::TcpStream) -> Option<usize> {
+        use std::io::{BufRead, BufReader};
+
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        let _ = reader.read_line(&mut request_line);
+        let mut range_start: Option<usize> = None;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                break;
+            }
+            let lower = header.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("range: bytes=") {
+                range_start = value.trim().trim_end_matches('-').parse().ok();
+            }
+        }
+        range_start
+    }
+
+    #[test]
+    fn final_attempt_resumed_corrupt_partial_returns_unavailable_and_next_call_recovers_fresh() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let body = payload();
+        let digest = sha256_bytes(&body);
+        let prefix_len = 123_457usize;
+        let temp = TempDir::new("fetch-final-resumed-corrupt");
+        let dest = temp.path().join("asset");
+        let partial = partial_path(&dest).unwrap();
+        let mut corrupt_prefix = body[..prefix_len].to_vec();
+        corrupt_prefix[0] ^= 0xFF;
+        fs::write(&partial, &corrupt_prefix).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let seen_ranges = Arc::clone(&ranges);
+        let server_body = body.clone();
+        let server_thread = std::thread::spawn(move || {
+            for (index, stream) in listener.incoming().take(4).enumerate() {
+                let mut stream = stream.unwrap();
+                let range_start = read_http_range_start(&stream);
+                seen_ranges.lock().unwrap().push(range_start);
+                match index {
+                    0 | 1 => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    2 => {
+                        let start = range_start.unwrap();
+                        let tail = &server_body[start..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n",
+                            tail.len(),
+                            server_body.len() - 1,
+                            server_body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(tail);
+                    }
+                    3 => {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            server_body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&server_body);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let fetcher = Fetcher::for_local_test_server(base);
+        let mut log = Log::stderr_only();
+        let err = fetcher
+            .ensure_file("asset", &digest, body.len() as u64, &dest, &mut log)
+            .unwrap_err();
+        assert_eq!(exit::code_for(&err), exit::EX_UNAVAILABLE);
+        assert!(!partial.exists());
+        assert!(!dest.exists());
+        assert_eq!(
+            ranges.lock().unwrap().clone(),
+            vec![Some(prefix_len), Some(prefix_len), Some(prefix_len)]
+        );
+
+        assert!(
+            fetcher
+                .ensure_file("asset", &digest, body.len() as u64, &dest, &mut log)
+                .unwrap()
+        );
+        server_thread.join().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        assert!(!partial.exists());
+        assert_eq!(
+            ranges.lock().unwrap().clone(),
+            vec![Some(prefix_len), Some(prefix_len), Some(prefix_len), None]
+        );
+    }
+
+    #[test]
+    fn transient_post_download_rename_and_verify_io_retry_preserving_verified_partial() {
+        assert!(is_transient_fs_io_error(&io::Error::from(
+            io::ErrorKind::Interrupted
+        )));
+        assert!(is_transient_fs_io_error(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+        assert!(!is_transient_fs_io_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_transient_fs_io_error(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(!is_transient_fs_io_error(&io::Error::other(
+            "permanent disk error"
+        )));
+        assert!(is_transient_windows_raw_os_error(Some(
+            WINDOWS_ERROR_SHARING_VIOLATION
+        )));
+        assert!(is_transient_windows_raw_os_error(Some(
+            WINDOWS_ERROR_LOCK_VIOLATION
+        )));
+        assert!(!is_transient_windows_raw_os_error(Some(5)));
+        assert!(!is_transient_windows_raw_os_error(None));
+        #[cfg(windows)]
+        {
+            assert!(is_transient_fs_io_error(&io::Error::from_raw_os_error(
+                WINDOWS_ERROR_SHARING_VIOLATION
+            )));
+            assert!(is_transient_fs_io_error(&io::Error::from_raw_os_error(
+                WINDOWS_ERROR_LOCK_VIOLATION
+            )));
+            assert!(!is_transient_fs_io_error(&io::Error::from_raw_os_error(5)));
+        }
+        #[cfg(unix)]
+        {
+            assert!(!is_transient_fs_io_error(&io::Error::from_raw_os_error(
+                WINDOWS_ERROR_SHARING_VIOLATION
+            )));
+            assert!(!is_transient_fs_io_error(&io::Error::from_raw_os_error(
+                WINDOWS_ERROR_LOCK_VIOLATION
+            )));
+        }
+
+        let body = payload();
+        let digest = sha256_bytes(&body);
+        let server = serve(files(&body), None);
+        let fetcher = Fetcher::for_local_test_server(server.base.clone());
+        let temp = TempDir::new("fetch-transient-rename");
+        let mut log = Log::stderr_only();
+
+        let dest_recovers = temp.path().join("rename-recovers");
+        let partial_recovers = partial_path(&dest_recovers).unwrap();
+        let mut rename_calls = 0u32;
+        assert!(
+            fetcher
+                .ensure_file_with(
+                    "asset",
+                    &digest,
+                    body.len() as u64,
+                    &dest_recovers,
+                    &mut log,
+                    file_matches,
+                    |from, to| {
+                        rename_calls += 1;
+                        assert_eq!(from, partial_recovers.as_path());
+                        assert!(from.exists());
+                        match rename_calls {
+                            1 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                            2 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                            _ => fs::rename(from, to),
+                        }
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(rename_calls, 3);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert_eq!(fs::read(&dest_recovers).unwrap(), body);
+        assert!(!partial_recovers.exists());
+
+        let dest_exhausted = temp.path().join("rename-exhausted");
+        let partial_exhausted = partial_path(&dest_exhausted).unwrap();
+        let requests_before_exhausted = server.requests.lock().unwrap().len();
+        let mut exhausted_renames = 0u32;
+        let exhausted_err = fetcher
+            .ensure_file_with(
+                "asset",
+                &digest,
+                body.len() as u64,
+                &dest_exhausted,
+                &mut log,
+                file_matches,
+                |from, _| {
+                    exhausted_renames += 1;
+                    assert_eq!(from, partial_exhausted.as_path());
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(exit::code_for(&exhausted_err), exit::EX_UNAVAILABLE);
+        assert_eq!(exhausted_renames, ATTEMPTS);
+        assert_eq!(
+            server.requests.lock().unwrap().len() - requests_before_exhausted,
+            1
+        );
+        assert!(partial_exhausted.exists());
+        assert!(!dest_exhausted.exists());
+
+        assert!(
+            fetcher
+                .ensure_file(
+                    "asset",
+                    &digest,
+                    body.len() as u64,
+                    &dest_exhausted,
+                    &mut log,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            server.requests.lock().unwrap().len() - requests_before_exhausted,
+            1
+        );
+        assert_eq!(fs::read(&dest_exhausted).unwrap(), body);
+        assert!(!partial_exhausted.exists());
+
+        let dest_verify = temp.path().join("verify-transient");
+        let requests_before_verify = server.requests.lock().unwrap().len();
+        let mut verify_calls = 0u32;
+        assert!(
+            fetcher
+                .ensure_file_with(
+                    "asset",
+                    &digest,
+                    body.len() as u64,
+                    &dest_verify,
+                    &mut log,
+                    |path, sha, size| {
+                        verify_calls += 1;
+                        if verify_calls == 1 {
+                            let io_err = io::Error::from(io::ErrorKind::Interrupted);
+                            return Err(anyhow::Error::new(io_err).context("transient hash read"));
+                        }
+                        file_matches(path, sha, size)
+                    },
+                    rename_path,
+                )
+                .unwrap()
+        );
+        assert_eq!(verify_calls, 2);
+        assert_eq!(
+            server.requests.lock().unwrap().len() - requests_before_verify,
+            1
+        );
+        assert_eq!(fs::read(&dest_verify).unwrap(), body);
+
+        let dest_perm_rename = temp.path().join("rename-perm-denied");
+        let mut perm_rename_calls = 0u32;
+        let perm_rename_err = fetcher
+            .ensure_file_with(
+                "asset",
+                &digest,
+                body.len() as u64,
+                &dest_perm_rename,
+                &mut log,
+                file_matches,
+                |_, _| {
+                    perm_rename_calls += 1;
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(exit::code_for(&perm_rename_err), exit::EX_SOFTWARE);
+        assert_eq!(perm_rename_calls, 1);
+
+        let dest_perm_verify = temp.path().join("verify-perm-denied");
+        let mut perm_verify_calls = 0u32;
+        let perm_verify_err = fetcher
+            .ensure_file_with(
+                "asset",
+                &digest,
+                body.len() as u64,
+                &dest_perm_verify,
+                &mut log,
+                |_, _, _| {
+                    perm_verify_calls += 1;
+                    let io_err = io::Error::from(io::ErrorKind::PermissionDenied);
+                    Err(anyhow::Error::new(io_err).context("cannot hash"))
+                },
+                rename_path,
+            )
+            .unwrap_err();
+        assert_eq!(exit::code_for(&perm_verify_err), exit::EX_SOFTWARE);
+        assert_eq!(perm_verify_calls, 1);
+    }
+
+    #[test]
+    fn http_416_resets_resumed_download_and_fails_closed_on_fresh_request() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        assert!(!is_transient_http_status(416));
+        assert!(is_transient_http_status(408));
+        assert!(is_transient_http_status(429));
+        assert!(is_transient_http_status(503));
+
+        let body = payload();
+        let digest = sha256_bytes(&body);
+        let temp = TempDir::new("fetch-416");
+        let mut log = Log::stderr_only();
+
+        let dest_resume = temp.path().join("resumed-416");
+        let partial_resume = partial_path(&dest_resume).unwrap();
+        fs::write(&partial_resume, &body[..1024]).unwrap();
+        let resume_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let resume_base = format!("http://{}", resume_listener.local_addr().unwrap());
+        let resume_ranges = Arc::new(Mutex::new(Vec::new()));
+        let seen_resume_ranges = Arc::clone(&resume_ranges);
+        let server_body = body.clone();
+        let resume_thread = std::thread::spawn(move || {
+            for (index, stream) in resume_listener.incoming().take(2).enumerate() {
+                let mut stream = stream.unwrap();
+                let range_start = read_http_range_start(&stream);
+                seen_resume_ranges.lock().unwrap().push(range_start);
+                if index == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&server_body);
+                }
+            }
+        });
+        let resume_fetcher = Fetcher::for_local_test_server(resume_base);
+        assert!(
+            resume_fetcher
+                .ensure_file("asset", &digest, body.len() as u64, &dest_resume, &mut log,)
+                .unwrap()
+        );
+        resume_thread.join().unwrap();
+        assert_eq!(fs::read(&dest_resume).unwrap(), body);
+        assert!(!partial_resume.exists());
+        assert_eq!(
+            resume_ranges.lock().unwrap().clone(),
+            vec![Some(1024), None]
+        );
+
+        let dest_fresh = temp.path().join("fresh-416");
+        let partial_fresh = partial_path(&dest_fresh).unwrap();
+        let fresh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fresh_base = format!("http://{}", fresh_listener.local_addr().unwrap());
+        let fresh_ranges = Arc::new(Mutex::new(Vec::new()));
+        let seen_fresh_ranges = Arc::clone(&fresh_ranges);
+        let fresh_thread = std::thread::spawn(move || {
+            for stream in fresh_listener.incoming().take(1) {
+                let mut stream = stream.unwrap();
+                let range_start = read_http_range_start(&stream);
+                seen_fresh_ranges.lock().unwrap().push(range_start);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let fresh_fetcher = Fetcher::for_local_test_server(fresh_base);
+        let fresh_err = fresh_fetcher
+            .ensure_file("asset", &digest, body.len() as u64, &dest_fresh, &mut log)
+            .unwrap_err();
+        fresh_thread.join().unwrap();
+        assert_eq!(exit::code_for(&fresh_err), exit::EX_CONFIG);
+        assert_eq!(fresh_ranges.lock().unwrap().clone(), vec![None]);
+        assert!(!dest_fresh.exists());
+        assert!(!partial_fresh.exists());
     }
 }
