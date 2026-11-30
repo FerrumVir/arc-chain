@@ -19,6 +19,7 @@ bridge_tag="v$bridge_version"
 node_version="$(jq -er '.node_release.version' "$pins")"
 node_sha256="$(jq -er --arg a "$asset" '.node_release.assets[$a].sha256' "$pins")"
 privacy_safe="$(jq -er '.node_release.worker_names_privacy_safe | if type == "boolean" then tostring else error("privacy flag must be boolean") end' "$pins")"
+has_shard_pin="$(jq -er 'if .shard_worker == null then "false" elif (.shard_worker | type) == "object" then "true" else error("shard_worker pin must be object or null") end' "$pins")"
 scenario="${ARC_BRIDGE_ACCEPTANCE_SCENARIO:-fresh}"
 case "$scenario" in
     fresh|previous-bridge) ;;
@@ -431,6 +432,23 @@ if [ "$scenario" = previous-bridge ]; then
     first_bridge_sha="$prior_bridge_sha256"
 fi
 
+fresh_auto_shard=false
+fresh_model_path=""
+fresh_model_record_sha256=""
+if [ "$scenario" = fresh ] && [ "$privacy_safe" = true ] && [ "$has_shard_pin" = true ]; then
+    fresh_auto_shard=true
+    total_kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+    available_kib="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+    if ! [[ "$total_kib" =~ ^[0-9]+$ ]] || [ "$total_kib" -lt 14260634 ] \
+        || ! [[ "$available_kib" =~ ^[0-9]+$ ]] || [ "$available_kib" -lt 6291456 ]; then
+        fail "fresh automatic shard activation needs a remote runner with 16 GiB nominal RAM and 6 GiB available memory"
+    fi
+    disk_kib="$(df -Pk "$arc_dir" | awk 'END {print $4}')"
+    if ! [[ "$disk_kib" =~ ^[0-9]+$ ]] || [ "$disk_kib" -lt 6291456 ]; then
+        fail "fresh automatic shard activation needs 6 GiB free disk for the pinned model"
+    fi
+fi
+
 log "Publish the bridge as Latest and run the real v0.7 updater"
 publish_latest "$bridge_tag"
 started=$(date +%s)
@@ -450,44 +468,100 @@ grep -q 'auto-update complete' "$arc_dir/auto-update.log"
 
 log "The running node is the pinned v0.8 binary, stake 0, fresh state"
 wait_health http://127.0.0.1:9944 60 || fail "the bridged node does not answer /health"
-pid="$(running_node_pid "$node_tag")" || fail "no running node matches $node_tag"
-exe="$(readlink "/proc/$pid/exe")"
-printf 'pid %s exe %s\n' "$pid" "$exe"
-[ "$exe" = "$arc_dir/legacy-bridge/releases/$node_tag/$asset" ] || fail "unexpected node executable $exe"
-[ "$(sha "$exe")" = "$node_sha256" ] || fail "the running node is not the pinned $node_tag binary"
-tr '\0' '\n' < "/proc/$pid/cmdline" > "$evidence/bridged-node.argv"
-argv_value() { grep -A1 -x -- "$1" "$evidence/bridged-node.argv" | tail -n 1; }
-if [ "$(argv_value --stake)" != 0 ] || [ "$(argv_value --min-stake)" != 0 ]; then
-    fail "the node is not stake 0"
-fi
-node_data="$(argv_value --data-dir)"
+mapfile -t bridge_states < <(find "$arc_dir/legacy-bridge/nodes" -maxdepth 2 -name bridge-state.json -type f)
+[ "${#bridge_states[@]}" = 1 ] || fail "the bridge must create exactly one context"
+state_json="${bridge_states[0]}"
+assert_regular_file "$state_json" "bridge state record"
+node_dir="$(dirname "$state_json")"
+node_data="$(jq -er .node_data_dir "$state_json")"
+address="$(jq -er .node_address "$state_json")"
+[[ "$address" =~ ^[0-9a-f]{64}$ ]] || fail "unexpected bridge node address: $address"
 case "$node_data" in
     "$arc_dir"/legacy-bridge/nodes/headless-*/data) ;;
     *) fail "the node data directory $node_data is not a fresh bridge directory" ;;
 esac
+[ "$node_data" = "$node_dir/data" ] || fail "bridge-state node_data_dir disagrees with context directory"
 [ "$node_data" != "$arc_dir/data" ]
+if [ "$fresh_auto_shard" = true ]; then
+    wait_promoted_shard_worker "$node_tag" "$node_version" "$node_sha256" "$address" \
+        "$evidence/node-info.json" "$evidence/bridged-node.argv" 600 \
+        || fail "the fresh default-enrolled node did not complete automatic partial-shard promotion"
+    pid="$(main_pid)"
+    if [ -z "$pid" ] || [ "$pid" = 0 ]; then
+        fail "promoted shard worker has no active MainPID"
+    fi
+    exe="$(readlink "/proc/$pid/exe")"
+    printf 'pid %s exe %s\n' "$pid" "$exe"
+    [ "$exe" = "$arc_dir/legacy-bridge/releases/$node_tag/$asset" ] || fail "unexpected node executable $exe"
+    [ "$(sha "$exe")" = "$node_sha256" ] || fail "the running node is not the pinned $node_tag binary"
+else
+    wait_node_info "$evidence/node-info.json" "$node_version" "$address" 60 \
+        || fail "the bridged observer node did not complete local startup"
+    pid="$(running_node_pid "$node_tag")" || fail "no running node matches $node_tag"
+    exe="$(readlink "/proc/$pid/exe")"
+    printf 'pid %s exe %s\n' "$pid" "$exe"
+    [ "$exe" = "$arc_dir/legacy-bridge/releases/$node_tag/$asset" ] || fail "unexpected node executable $exe"
+    [ "$(sha "$exe")" = "$node_sha256" ] || fail "the running node is not the pinned $node_tag binary"
+    tr '\0' '\n' < "/proc/$pid/cmdline" > "$evidence/bridged-node.argv"
+fi
+if [ "$(argv_value_in "$evidence/bridged-node.argv" --stake)" != 0 ] \
+    || [ "$(argv_value_in "$evidence/bridged-node.argv" --min-stake)" != 0 ]; then
+    fail "the node is not stake 0"
+fi
+[ "$(argv_value_in "$evidence/bridged-node.argv" --data-dir)" = "$node_data" ] \
+    || fail "the running node --data-dir disagrees with bridge-state.json"
+[ "$(argv_value_in "$evidence/bridged-node.argv" --rpc)" = 127.0.0.1:9944 ] \
+    || fail "the node RPC is not loopback-only"
 for forbidden in --validator-seed --insecure-dev-validator-seed --shard-range; do
     if grep -qx -- "$forbidden" "$evidence/bridged-node.argv"; then
         fail "the bridged node was started with $forbidden"
     fi
 done
-promoted_fresh_shard=false
-if [ "$scenario" = fresh ] && grep -qx -- --community-shard-worker "$evidence/bridged-node.argv"; then
-    promoted_fresh_shard=true
-fi
-if [ "$promoted_fresh_shard" = true ]; then
+if [ "$fresh_auto_shard" = true ]; then
     [ "$privacy_safe" = true ] || fail "a non-privacy-safe build must never activate compute"
-    [ "$(argv_value --threads)" = 1 ] || fail "promoted shard worker did not pin --threads 1"
-    grep -qx -- --model "$evidence/bridged-node.argv" || fail "promoted shard worker omitted --model"
+    grep -qx -- --community-shard-worker "$evidence/bridged-node.argv" \
+        || fail "fresh default-enrolled activation did not select partial shards"
+    [ "$(argv_value_in "$evidence/bridged-node.argv" --threads)" = 1 ] \
+        || fail "promoted shard worker did not pin --threads 1"
+    fresh_shard_budget="$(argv_value_in "$evidence/bridged-node.argv" --community-shard-max-working-set-bytes)"
+    [[ "$fresh_shard_budget" =~ ^[1-9][0-9]*$ ]] \
+        || fail "promoted shard worker has invalid --community-shard-max-working-set-bytes: $fresh_shard_budget"
+    for binding in coordinator-url:coordinator_url coordinator-id:coordinator_id transaction-domain:transaction_domain expected-model-id:expected_model_id; do
+        [ "$(argv_value_in "$evidence/bridged-node.argv" "--community-shard-${binding%%:*}")" = "$(jq -er --arg field "${binding#*:}" '.shard_worker[$field]' "$pins")" ] \
+            || fail "promoted shard worker has the wrong $binding pin"
+    done
     for forbidden in --full-integer-worker --community-mode --community-rpc-url --no-community; do
         if grep -qx -- "$forbidden" "$evidence/bridged-node.argv"; then
             fail "promoted shard worker passed forbidden flag $forbidden"
         fi
     done
+    assert_absent_path "$node_dir/compute-consent" "fresh automatic activation must not fabricate an explicit consent file"
+    assert_absent_path "$node_dir/compute-worker-mode" "fresh automatic activation must not fabricate a mode override"
+    assert_regular_file "$node_dir/compute-model.json" "verified model record written by fresh automatic activation"
+    fresh_model_path="$(jq -er '.path' "$node_dir/compute-model.json")"
+    case "$fresh_model_path" in
+        "$arc_dir"/legacy-bridge/models/*) ;;
+        *) fail "fresh automatic activation recorded unexpected model path $fresh_model_path" ;;
+    esac
+    assert_regular_file "$fresh_model_path" "fresh automatic activation model"
+    [ "$(argv_value_in "$evidence/bridged-node.argv" --model)" = "$fresh_model_path" ] \
+        || fail "promoted shard worker did not receive the verified model path"
+    fresh_model_record_sha256="$(sha "$node_dir/compute-model.json")"
+    local_curl 5 http://127.0.0.1:9944/inference/readiness > "$evidence/fresh-auto-shard-isolated-readiness.json"
+    jq -e --arg profile 'INT8 integer (per-row, cross-platform deterministic)' \
+        '.schema == "arc.inference.readiness.v1" and .safe_to_dispatch == false and .community_dispatch_ready == false and .local_model_ready == false and .sharded_pipeline_ready == false and .live_community_workers == 0 and .model_id == null and .required_community_execution_profile == $profile and .mutation_free_observation == true' \
+        "$evidence/fresh-auto-shard-isolated-readiness.json" >/dev/null \
+        || fail "a fresh isolated partial worker returned an invalid or falsely ready inference readiness snapshot"
+    jq -e '.stake == 0 and .legacy_kind == "headless" and (.compute | startswith("on (partial shard, "))' "$state_json" >/dev/null \
+        || fail "bridge-state did not record promoted partial shard compute"
+    grep -q 'gracefully draining observer before worker promotion' "$arc_dir/legacy-bridge/bridge.log" \
+        || fail "bridge log did not record graceful observer drain before worker promotion"
 else
-    if grep -qx -- --model "$evidence/bridged-node.argv"; then
-        fail "an observer node was started with --model"
-    fi
+    for forbidden in --model --community-shard-worker --full-integer-worker; do
+        if grep -qx -- "$forbidden" "$evidence/bridged-node.argv"; then
+            fail "an observer node was started with $forbidden"
+        fi
+    done
     if [ "$privacy_safe" = true ]; then
         grep -qx -- --community-mode "$evidence/bridged-node.argv" \
             || fail "a privacy-safe node build must register as a stake-0 community observer"
@@ -500,23 +574,17 @@ else
         grep -qx -- --no-community "$evidence/bridged-node.argv" \
             || fail "a node build that publishes hostnames must run without community registration"
     fi
+    jq -e '.stake == 0 and .legacy_kind == "headless" and (.compute | startswith("off:"))' "$state_json" >/dev/null \
+        || fail "bridge-state did not record observer compute state"
 fi
-[ "$(argv_value --rpc)" = 127.0.0.1:9944 ] || fail "the node RPC is not loopback-only"
-local_curl 5 http://127.0.0.1:9944/node/info > "$evidence/node-info.json"
 local_curl 5 http://127.0.0.1:9944/health > "$evidence/health.json"
 jq -e '.stake == 0' "$evidence/node-info.json" >/dev/null || fail "/node/info does not report stake 0"
 jq -e --arg v "$node_version" '.version == $v' "$evidence/node-info.json" >/dev/null || fail "/node/info version"
-jq -e '.chain_participation_enabled == false' "$evidence/health.json" >/dev/null \
-    || fail "the bridged node participates in consensus"
+jq -e '.chain_participation_enabled == false and .status != "loading" and (.startup_phase // null) == null' \
+    "$evidence/health.json" >/dev/null \
+    || fail "the bridged node participates in consensus or did not finish loading"
 [ -s "$node_data/genesis.network-hash" ] || fail "v0.8 did not initialize its own fresh data directory"
 [ ! -e "$arc_dir/data/genesis.network-hash" ] || fail "v0.8 touched the v0.7 data directory"
-node_dir="$(dirname "$node_data")"
-state_json="$node_dir/bridge-state.json"
-if [ "$promoted_fresh_shard" = true ]; then
-    jq -e '.stake == 0 and .legacy_kind == "headless" and (.compute | startswith("on (partial shard, "))' "$state_json" >/dev/null
-else
-    jq -e '.stake == 0 and .legacy_kind == "headless" and (.compute | startswith("off:"))' "$state_json" >/dev/null
-fi
 jq -e --argjson safe "$privacy_safe" '.community_registration == $safe' "$state_json" >/dev/null \
     || fail "bridge-state community_registration does not follow the pin"
 jq -e --slurpfile info "$evidence/node-info.json" '.node_address == ($info[0].validator | ltrimstr("0x"))' \
@@ -565,6 +633,22 @@ sudo systemctl start arc-updater.service
 tail -n 3 "$arc_dir/auto-update.log" | grep -qF "up to date ($bridge_version)" || fail "the second updater run was not a no-op"
 sudo systemctl restart arc-node
 wait_health http://127.0.0.1:9944 60 || fail "the node did not come back after a restart"
+if [ "$fresh_auto_shard" = true ]; then
+    wait_promoted_shard_worker "$node_tag" "$node_version" "$node_sha256" "$address" \
+        "$evidence/node-info.after-restart.json" "$evidence/after-restart.argv" 600 \
+        || fail "the restarted fresh shard worker did not complete local startup"
+    [ "$(argv_value_in "$evidence/after-restart.argv" --threads)" = 1 ] \
+        || fail "restarted shard worker did not pin --threads 1"
+    [ "$(argv_value_in "$evidence/after-restart.argv" --model)" = "$fresh_model_path" ] \
+        || fail "restarted shard worker changed the verified model path"
+    assert_absent_path "$node_dir/compute-consent" "restart must not fabricate compute consent"
+    assert_regular_file "$node_dir/compute-model.json" "verified model record after restart"
+    [ "$(sha "$node_dir/compute-model.json")" = "$fresh_model_record_sha256" ] \
+        || fail "restart modified the verified model record"
+else
+    wait_node_info "$evidence/node-info.after-restart.json" "$node_version" "$address" 60 \
+        || fail "the restarted observer node did not complete local startup"
+fi
 grep -q "reusing the verified $node_tag release cache" "$arc_dir/legacy-bridge/bridge.log"
 [ "$(jq -r .node_address "$state_json")" = "$address" ] || fail "a restart changed the node identity"
 python3 "$here/snapshot_tree.py" snapshot --root "$arc_dir/data" --out "$evidence/v07-data.after-restart.json"
@@ -606,6 +690,14 @@ sudo systemctl stop arc-node
 printf 'x' >> "$arc_dir/legacy-bridge/releases/$node_tag/$asset"
 sudo systemctl start arc-node
 wait_health http://127.0.0.1:9944 90 || fail "the node did not recover from a corrupted cache"
+if [ "$fresh_auto_shard" = true ]; then
+    wait_promoted_shard_worker "$node_tag" "$node_version" "$node_sha256" "$address" \
+        "$evidence/node-info.after-corrupt-cache.json" "$evidence/after-corrupt-cache.argv" 600 \
+        || fail "the recovered shard worker did not complete local startup after a corrupted cache"
+else
+    wait_node_info "$evidence/node-info.after-corrupt-cache.json" "$node_version" "$address" 60 \
+        || fail "the recovered observer node did not complete local startup after a corrupted cache"
+fi
 [ "$(sha "$(readlink "/proc/$(running_node_pid "$node_tag")/exe")")" = "$node_sha256" ]
 grep -q "cached $asset does not match its pinned digest" "$arc_dir/legacy-bridge/bridge.log"
 
@@ -622,7 +714,12 @@ set -e
 if [ "$scenario" = previous-bridge ]; then
     [ "$(cat "$node_dir/compute-consent")" = no ] || fail "an unverified model replaced the saved compute opt-out"
 else
-    [ ! -e "$node_dir/compute-consent" ] || fail "consent was recorded for an unverified model"
+    assert_absent_path "$node_dir/compute-consent" "consent was recorded for an unverified model"
+    if [ "$fresh_auto_shard" = true ]; then
+        assert_regular_file "$node_dir/compute-model.json" "verified model record after rejected model choice"
+        [ "$(sha "$node_dir/compute-model.json")" = "$fresh_model_record_sha256" ] \
+            || fail "an unverified model modified the existing verified model record"
+    fi
 fi
 [ "$validator_status" = 78 ] || fail "an explicit validator stake was not refused (exit $validator_status)"
 "$arc_dir/bin/arc-node" --legacy-bridge-compute off > "$evidence/compute-off.txt"
@@ -651,7 +748,22 @@ cp "$kept" "$arc_dir/bin/arc-node.new"
 mv "$arc_dir/bin/arc-node.new" "$arc_dir/bin/arc-node"
 sudo systemctl restart arc-node
 wait_health http://127.0.0.1:9944 60 || fail "the node did not come back after reinstall"
-[ "$(sha "$(readlink "/proc/$(main_pid)/exe")")" = "$node_sha256" ]
+wait_node_info "$evidence/node-info.after-reinstall.json" "$node_version" "$address" 60 \
+    || fail "the reinstalled observer node did not complete local startup"
+reinstall_pid="$(main_pid)"
+if [ -z "$reinstall_pid" ] || [ "$reinstall_pid" = 0 ]; then
+    fail "reinstalled node has no active MainPID"
+fi
+[ "$(sha "$(readlink "/proc/$reinstall_pid/exe")")" = "$node_sha256" ]
+tr '\0' '\n' < "/proc/$reinstall_pid/cmdline" > "$evidence/after-reinstall.argv"
+for forbidden in --model --community-shard-worker --full-integer-worker; do
+    if grep -qx -- "$forbidden" "$evidence/after-reinstall.argv"; then
+        fail "opted-out reinstall passed forbidden compute flag $forbidden"
+    fi
+done
+[ "$(cat "$node_dir/compute-consent")" = no ] || fail "reinstall discarded the saved compute opt-out"
+jq -e '.stake == 0 and .legacy_kind == "headless" and (.compute | startswith("off:"))' "$state_json" >/dev/null \
+    || fail "opted-out reinstall did not record observer compute state"
 [ "$(jq -r .node_address "$state_json")" = "$address" ] || fail "reinstall changed the node identity"
 expected_generation=1
 if [ "$v07_wrote" = true ]; then

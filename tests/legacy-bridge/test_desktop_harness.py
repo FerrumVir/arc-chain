@@ -788,6 +788,78 @@ class FixtureAndHeadlessContractTests(unittest.TestCase):
         ):
             self.assertIn(field, auto_block)
 
+    def test_headless_fresh_acceptance_waits_for_readiness_and_proves_default_activation(self):
+        headless = (HERE / "headless-v07-acceptance.sh").read_text(encoding="utf-8")
+
+        promoted_start = headless.index("wait_promoted_shard_worker() {")
+        promoted_end = headless.index("\n}\n", promoted_start)
+        promoted_body = headless[promoted_start:promoted_end]
+        self.assertIn("deadline=$(( $(date +%s) + seconds ))", promoted_body)
+        self.assertIn("local_curl 2", promoted_body)
+        self.assertNotIn("seq ", promoted_body)
+
+        self.assertIn('has_shard_pin="$(jq -er', headless)
+        self.assertIn('if [ "$scenario" = fresh ] && [ "$privacy_safe" = true ] && [ "$has_shard_pin" = true ]; then', headless)
+
+        fresh_start = headless.index('log "The running node is the pinned v0.8 binary, stake 0, fresh state"')
+        idempotent_start = headless.index('log "Idempotent: the updater sees nothing new; a restart reuses the verified cache"')
+        fresh_block = headless[fresh_start:idempotent_start]
+        self.assertNotRegex(fresh_block, r"local_curl[^\n]*/node/info")
+        self.assertIn(
+            'wait_promoted_shard_worker "$node_tag" "$node_version" "$node_sha256" "$address" \\\n'
+            '        "$evidence/node-info.json" "$evidence/bridged-node.argv" 600',
+            fresh_block,
+        )
+        self.assertIn(
+            'wait_node_info "$evidence/node-info.json" "$node_version" "$address" 60',
+            fresh_block,
+        )
+        health_fetch = fresh_block.index('local_curl 5 http://127.0.0.1:9944/health > "$evidence/health.json"')
+        self.assertLess(fresh_block.index("wait_promoted_shard_worker"), health_fetch)
+        self.assertLess(fresh_block.index("wait_node_info"), health_fetch)
+        self.assertIn(
+            "'.chain_participation_enabled == false and .status != \"loading\" and (.startup_phase // null) == null'",
+            fresh_block,
+        )
+        for required in (
+            'grep -qx -- --community-shard-worker "$evidence/bridged-node.argv"',
+            '[ "$(argv_value_in "$evidence/bridged-node.argv" --threads)" = 1 ]',
+            "--community-shard-max-working-set-bytes",
+            "^[1-9][0-9]*$",
+            "coordinator-url:coordinator_url",
+            "coordinator-id:coordinator_id",
+            "transaction-domain:transaction_domain",
+            "expected-model-id:expected_model_id",
+            'assert_absent_path "$node_dir/compute-consent"',
+            'assert_absent_path "$node_dir/compute-worker-mode"',
+            'assert_regular_file "$node_dir/compute-model.json"',
+            '[ "$(argv_value_in "$evidence/bridged-node.argv" --model)" = "$fresh_model_path" ]',
+            'local_curl 5 http://127.0.0.1:9944/inference/readiness > "$evidence/fresh-auto-shard-isolated-readiness.json"',
+            '(.compute | startswith("on (partial shard, "))',
+            "gracefully draining observer before worker promotion",
+        ):
+            self.assertIn(required, fresh_block)
+        for forbidden in ("--full-integer-worker", "--community-mode", "--community-rpc-url", "--no-community"):
+            self.assertIn(forbidden, fresh_block)
+
+        compute_upgrade_start = headless.index('log "An opted-in existing worker must pass')
+        downstream_block = headless[idempotent_start:compute_upgrade_start]
+        self.assertNotRegex(downstream_block, r"local_curl[^\n]*/node/info")
+        for required in (
+            '"$evidence/node-info.after-restart.json" "$evidence/after-restart.argv" 600',
+            'wait_node_info "$evidence/node-info.after-restart.json" "$node_version" "$address" 60',
+            'assert_absent_path "$node_dir/compute-consent" "restart must not fabricate compute consent"',
+            '[ "$(sha "$node_dir/compute-model.json")" = "$fresh_model_record_sha256" ]',
+            '"$evidence/node-info.after-corrupt-cache.json" "$evidence/after-corrupt-cache.argv" 600',
+            'wait_node_info "$evidence/node-info.after-corrupt-cache.json" "$node_version" "$address" 60',
+            'assert_absent_path "$node_dir/compute-consent" "consent was recorded for an unverified model"',
+            'wait_node_info "$evidence/node-info.after-reinstall.json" "$node_version" "$address" 60',
+            'for forbidden in --model --community-shard-worker --full-integer-worker; do',
+            '[ "$(cat "$node_dir/compute-consent")" = no ] || fail "reinstall discarded the saved compute opt-out"',
+            'opted-out reinstall did not record observer compute state',
+        ):
+            self.assertIn(required, downstream_block)
+
 
 class PublishedCanaryWorkflowContractTests(unittest.TestCase):
     def workflow_job(self, workflow: str, name: str) -> str:

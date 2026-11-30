@@ -681,6 +681,11 @@ desktop helpers use close-on-exec EOF supervision and validate the exact legacy
 path to node-directory binding. Unix promotion checks shutdown again after
 restoring signal handlers, and exhausted stop grace is not restarted. These
 changes still require native qualification and the v0.8.29 repin before release.
+Fresh headless acceptance waits for default-enrolled shard promotion and completed
+local startup before checking node identity, role, pins and state. Loading health
+alone cannot qualify it. Restart and corrupt-cache recovery repeat that readiness
+proof; rejected model choices preserve the verified model record, and reinstall
+preserves the subsequently saved compute opt-out.
 The pinned `v0.8.28` node release supports bounded `--check-header-only`
 qualification.
 Explicit `full` bypasses preflight, and explicit `shard` fails closed.
