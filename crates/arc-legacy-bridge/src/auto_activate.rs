@@ -71,7 +71,7 @@ pub enum PrepareOutcome {
 enum SupervisorOutcome {
     Exit(i32),
     Promote {
-        plan: LaunchPlan,
+        plan: Box<LaunchPlan>,
         role: WorkerLaunchRole,
     },
 }
@@ -2156,14 +2156,17 @@ fn supervise_loop_inner(
                                     == ComputeEnrollment::ExplicitOptOut
                                 {
                                     return Ok(SupervisorOutcome::Promote {
-                                        plan: observer_plan.clone(),
+                                        plan: Box::new(observer_plan.clone()),
                                         role: WorkerLaunchRole::Observer(
                                             "the operator turned compute contribution off"
                                                 .to_string(),
                                         ),
                                     });
                                 }
-                                return Ok(SupervisorOutcome::Promote { plan, role });
+                                return Ok(SupervisorOutcome::Promote {
+                                    plan: Box::new(plan),
+                                    role,
+                                });
                             }
                             ObserverDrainOutcome::StoppedWhileDraining(Some(status)) => {
                                 return Ok(SupervisorOutcome::Exit(exit_code_for_status(status)));
@@ -4849,13 +4852,11 @@ mod tests {
                 address: &address,
             };
             let ready_file = temp.path().join("stalled-ready");
-            let saw_term_file = temp.path().join("stalled-saw-term");
             let obs_script = temp.path().join("stalled-obs.sh");
             write_exec(
                 &obs_script,
                 &format!(
-                    "#!/bin/sh\ntrap 'printf term > \"{}\"' TERM\nprintf ready > \"{}\"\nwhile true; do sleep 1; done\n",
-                    saw_term_file.display(),
+                    "#!/bin/sh\ntrap '' TERM\nprintf ready > \"{}\"\nexec sleep 30\n",
                     ready_file.display()
                 ),
             );
@@ -4867,13 +4868,8 @@ mod tests {
             let obs_pid = observer.id() as libc::pid_t;
             wait_for_file(&ready_file, Duration::from_secs(2));
 
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let trigger_flag = Arc::clone(&stop_flag);
-            let term_watch = saw_term_file.clone();
-            std::thread::spawn(move || {
-                wait_for_file(&term_watch, Duration::from_secs(3));
-                trigger_flag.store(true, Ordering::SeqCst);
-            });
+            let promotion_ready = std::cell::Cell::new(false);
+            let stop_observed_during_drain = std::cell::Cell::new(false);
 
             let expected_pin = pins.shard_worker.clone().unwrap();
             let model_path = layout.model_destination(&pins.model.file_name);
@@ -4890,7 +4886,11 @@ mod tests {
                     stop_drain_timeout: Duration::from_secs(5),
                 },
                 &mut log,
-                || stop_flag.load(Ordering::SeqCst).then_some(libc::SIGTERM),
+                || {
+                    let stopped = promotion_ready.get();
+                    stop_observed_during_drain.set(stopped);
+                    stopped.then_some(libc::SIGTERM)
+                },
                 |_| {
                     let mut cmd = std::process::Command::new(&prep_script);
                     OwnedPrepChild::spawn_command(&mut cmd)
@@ -4903,11 +4903,13 @@ mod tests {
                         admitted_max_resident_layers: 6,
                     };
                     let plan = launch::plan_for_role(&layout, &invocation, &pins, &release, &role);
+                    promotion_ready.set(true);
                     Ok(PostPrepResolution::Ready { plan, role })
                 },
             )
             .unwrap();
             let elapsed = started.elapsed();
+            assert!(stop_observed_during_drain.get());
 
             assert!(matches!(outcome, SupervisorOutcome::Exit(_)), "{outcome:?}");
             assert!(
