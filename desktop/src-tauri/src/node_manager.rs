@@ -11017,13 +11017,16 @@ mod tests {
             crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
         )
         .expect_err("hanging --help with descendant holding stdout open must fail closed");
-        assert!(matches!(
-            hang_error,
-            BinaryHelpProbeError::Bounded {
-                error: crate::bounded_probe::BoundedProbeError::Timeout(_),
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                hang_error,
+                BinaryHelpProbeError::Bounded {
+                    error: crate::bounded_probe::BoundedProbeError::Timeout(_),
+                    ..
+                }
+            ),
+            "expected bounded timeout for hanging descendant probe, got: {hang_error:?} ({hang_error})"
+        );
         assert!(hang_started.elapsed() < Duration::from_secs(4));
         let pid_deadline = Instant::now() + Duration::from_secs(2);
         let descendant_pid: libc::pid_t = loop {
@@ -11054,16 +11057,19 @@ mod tests {
         );
         let oversized_err = probe_binary_help_tokens(&oversized)
             .expect_err("oversized --help stdout must fail closed");
-        assert!(matches!(
-            oversized_err,
-            BinaryHelpProbeError::Bounded {
-                error: crate::bounded_probe::BoundedProbeError::OutputLimitExceeded {
-                    stream: "stdout",
-                    limit: crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
-                },
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                oversized_err,
+                BinaryHelpProbeError::Bounded {
+                    error: crate::bounded_probe::BoundedProbeError::OutputLimitExceeded {
+                        stream: "stdout",
+                        limit: crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+                    },
+                    ..
+                }
+            ),
+            "expected output limit error for oversized help probe, got: {oversized_err:?} ({oversized_err})"
+        );
         assert!(!binary_supports_flag(
             &oversized,
             "--no-model-autodiscovery"
@@ -11102,17 +11108,22 @@ mod tests {
                 hang_once_marker.display()
             ),
         );
-        assert!(matches!(
-            probe_binary_help_tokens_with_limits(
-                &transient_hang,
-                Duration::from_millis(200),
-                crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        let transient_hang_err = probe_binary_help_tokens_with_limits(
+            &transient_hang,
+            Duration::from_millis(200),
+            crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        )
+        .expect_err("transient hanging --help must time out cleanly");
+        assert!(
+            matches!(
+                transient_hang_err,
+                BinaryHelpProbeError::Bounded {
+                    error: crate::bounded_probe::BoundedProbeError::Timeout(_),
+                    ..
+                }
             ),
-            Err(BinaryHelpProbeError::Bounded {
-                error: crate::bounded_probe::BoundedProbeError::Timeout(_),
-                ..
-            })
-        ));
+            "expected bounded timeout for transient hang probe, got: {transient_hang_err:?} ({transient_hang_err})"
+        );
         std::fs::remove_file(&hang_once_marker).unwrap();
         assert!(
             binary_supports_flag(&transient_hang, "--no-model-autodiscovery"),

@@ -783,7 +783,10 @@ before reaping and Windows suspended startup into a kill-on-close Job Object,
 single-threaded `PeekNamedPipe` polling and explicit teardown-failure reporting)
 with repeated owned-group termination until pipe closure. On macOS, a group-kill
 `EPERM` is accepted only while the leader remains unreaped and a bounded native
-process inspection proves every remaining group member is a zombie; live members,
+process inspection proves every remaining group member is a zombie. Transient
+Darwin exit transitions retry within the existing group/pipe cleanup deadline;
+a timeout retains the final diagnostic and the unreaped leader keeps process
+group ownership through the proof. Live members,
 unreadable membership and truncated inspection still fail teardown. Windows
 environment and closed-stdout descendant regressions use actual Rust fixture
 processes rather than shell redirection assumptions. Private Windows replacement
