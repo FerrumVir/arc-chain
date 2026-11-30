@@ -1,6 +1,114 @@
 # Legacy v0.7 bridge
 
-Roughly 130 ARC installs still run v0.7.x. They update only from GitHub's
+## Current candidate: v0.7.15
+
+The unpublished v0.7.15 bridge candidate pins the immutable, owner-signed
+v0.8.28 node release at `ed043e3a4ac71c32283a1fbc39b9c89005e4c1ff` and its
+matching desktop manifest. `crates/arc-legacy-bridge/pins/active.json` was
+regenerated from the published assets with
+`pin-release.py --tag v0.8.28 --write`. The authentic published `SHA256SUMS`
+and `SHA256SUMS.sig` unit-test fixtures and their Rust
+`include_bytes!`/assertion references bind that same release. The published
+global Latest is still v0.7.14, whose launcher pins v0.8.13. Candidate source is
+not evidence of publication or adoption. No historical installation estimate
+establishes how many independent operator machines are currently online.
+
+This update reaches a legacy headless installation when its existing daily
+updater next runs. It preserves an existing bridge's identity, data and saved
+compute choice. Absent consent, saved compute opt-outs and v0.7 desktop
+installations remain observer-only, and symlinked model paths are rejected
+before compute activation for every role. For already-consenting headless
+bridges with a verified regular model file, the launcher defaults to
+`--worker-mode auto`: when the compiled pins include `shard_worker` (derived
+from the pinned release's `install.sh` via `pin-release.py --write`) and the
+host passes fresh memory qualification (nominal 16 GB floor, 6 GiB available,
+4 GiB OS reserve, half-visible cap, clamped on Linux by effective cgroup v1/v2
+limits including ancestors and on Windows by physical, commit, virtual and hard
+working-set limits only when `IsProcessInJob` positively reports the process is
+not in a Job Object; any direct or nested Windows Job Object membership or
+failed query fails closed before spawning preflight because
+`QueryInformationJobObject(NULL, ...)` only inspects the immediate job rather
+than ancestor limits or aggregate job headroom) and a bounded 10-second
+unverified header-admission check (`community-shard-worker
+--check-header-only`, supervised in a Unix process group or suspended-spawn
+kill-on-close Windows Job Object, requiring exact outer fields with
+`mode="header-admission-only"`, `artifact_verified=false`, and at least 6
+admitted layers) plus a post-preflight memory recheck, it starts the node with
+`--community-shard-worker` (rewards disabled). Unresolved child-process,
+Windows Job Object, or pipe-reader teardown failures during memory probing or
+header-admission preflight propagate as typed fatal cleanup errors and refuse
+node launch in both `auto` and explicit `shard` modes rather than falling back,
+while verified-cleanup timeouts, output-cap overflows, probe unavailability,
+and admission failures preserve `auto` fallback. The launched `arc-node` still
+performs mandatory full-file BLAKE3 model verification after binding early
+`/health` and before worker registration or weight preparation, while
+`install.sh` keeps its full `--check-only` check unchanged. Unsupported
+platforms fail closed before probing or spawning; released v0.7 had no Windows
+headless installer, so Windows v0.7 desktop installations remain observer-only
+until updated to the v0.8 desktop app. The pinned `v0.8.28` node release
+supports bounded `community-shard-worker --check-header-only` qualification.
+Operators can persist an
+explicit override in `compute-worker-mode` (`--legacy-bridge-worker-mode
+auto|shard|full` or `--legacy-bridge-compute on --worker-mode ...`) without
+mutating `BridgeState`'s v0.7.14 schema or saved compute consent: `full`
+bypasses preflight, and `shard` fails closed on failed qualification. A v0.7
+desktop reaches a new app only through its existing local Settings update check
+against GitHub's global Latest `latest.json`. Because v0.8.28 remains
+non-Latest, v0.7 Settings checks will see v0.8.28 only after
+v0.7.15 is qualified (including its non-Latest published-asset
+canary), and qualified v0.7.15 carrying the v0.8.28 `latest.json` is promoted to
+global Latest. Once installed, the v0.8.28 desktop can then use its automatic
+update and recovery paths and select partial inference where its saved compute
+choice and capacity permit.
+
+Before publishing v0.7.15, require the legacy workflow's Linux
+and Windows unit and desktop acceptance jobs, the opt-in macOS desktop leg, both
+headless scenarios, and the signed-asset handoff with `desktop_tag=v0.8.28`
+(push runs derive `desktop_tag` from `pins/active.json`, while any explicit
+`desktop_tag` or `latest.json` version mismatch fails closed before
+fetch/build/signature checks and again at handoff assembly). The
+`previous-bridge` headless scenario first runs the immutable v0.7.14 launcher
+and its real v0.8.13 node, then uses the unmodified daily updater to consume the
+candidate and move to the pinned v0.8.28 node release. It verifies
+retention of the private-key bytes, public identity, context and data paths,
+saved compute opt-out, genesis binding and persisted WAL prefix. It then reopens
+the upgraded data with v0.8.13 and verifies that the real updater recovers again.
+Desktop acceptance also exercises that rollback after killing the child in
+the same way as the old app. The headless scenario additionally downloads the
+pinned model on an isolated remote runner and qualifies a saved compute opt-in
+against the unmodified updater's 30-second health deadline. Passing on the
+runner does not establish startup time on slower operator hardware. These isolated CI
+machines are not operators and cannot count toward deployed shard coverage.
+
+The candidate also prevents a second-generation bridge from being kept or
+restored as the original pre-bridge node. Rollback requires genuine earlier
+node version output; an already preserved original stays untouched.
+
+Publish v0.7.15 non-Latest first, verify its exact handoff digests, and qualify
+the canary before promoting that bridge to Latest. Never mark v0.8.28 Latest
+or treat its update attestation as authorization to migrate old chain state
+through `install.sh`. The bridge uses its existing separate preserved-data
+path; it does not supply missing cutover or validator-retirement evidence.
+
+The published-asset canary is a separate dispatch mode of
+`legacy-bridge.yml`: set `published_bridge_tag` to the non-Latest bridge tag
+and `expected_linux_sha256` to the qualified handoff digest, using that
+exact tag as the workflow ref. It verifies immutable release metadata, the
+checked-out tag and pins, every bridge checksum, the owner-signed node
+manifest and the launcher's exact bridge and embedded node versions. It
+then runs the existing `previous-bridge` headless acceptance against the
+downloaded Linux x86_64 launcher, with all six production IPs blocked and
+no source rebuild. The read-only job keeps its evidence separately and
+cannot promote Latest. This canary qualifies the published Linux launcher;
+source-build desktop acceptance remains required for the other platforms.
+
+The remaining sections document the published v0.7.14 rollout and its older
+pins. Their release commands are historical, not instructions to republish
+an immutable release or evidence that the new candidate has qualified.
+
+## Published v0.7.14 design and historical rollout
+
+Legacy ARC v0.7.x installs update only from GitHub's
 global "Latest" release, and v0.8 releases are deliberately never "Latest".
 Until the first bridge release, "Latest" was the desktop-only v0.7.11, so these
 installs were stranded: the headless ones failed their daily update with a 404,
@@ -261,8 +369,9 @@ Operator commands (all read the bridge's own files):
 
 ```bash
 ~/.arc/bin/arc-node --legacy-bridge-status
-~/.arc/bin/arc-node --legacy-bridge-compute on --download-model     # or --model /path/to/model.gguf
+~/.arc/bin/arc-node --legacy-bridge-compute on --download-model     # or --model /path/to/model.gguf [--worker-mode auto|shard|full]
 ~/.arc/bin/arc-node --legacy-bridge-compute off
+~/.arc/bin/arc-node --legacy-bridge-worker-mode auto|shard|full
 ~/.arc/bin/arc-node --legacy-bridge-verify-archive --hash
 ~/.arc/bin/arc-node --legacy-bridge-rollback
 ```
