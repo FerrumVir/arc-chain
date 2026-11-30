@@ -424,8 +424,11 @@ receivers through every await. Persistent activation changes check live shutdown
 cancellation and update fencing after acquiring both settings and data-directory
 locks. The coordinator owns admitted synchronous commits until their writes and
 lock releases finish, so cancellation drain cannot return ahead of a settings
-write. A cancelled background flight returns to monitoring without starting a
-fresh verification or persisting a stale model selection.
+write. Recovery retries apply keep-awake changes while holding the settings lock,
+so a later explicit preference save wins. Every supervised shutdown result
+disables sharing keep-awake, including a stop error or task panic. A cancelled
+background flight returns to monitoring without starting a fresh verification
+or persisting a stale model selection.
 The release pins
 Singapore's verified coordinator identity, recovered domain and canonical model.
 Eligible desktop workers use partial shards; explicit compute opt-outs and

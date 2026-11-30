@@ -302,9 +302,10 @@ where
     OnExit: FnOnce(i32),
     OnFailure: FnOnce(&str),
 {
-    match tokio::spawn(stop_managed_node).await {
+    let result = tokio::spawn(stop_managed_node).await;
+    disable_sharing_awake();
+    match result {
         Ok(Ok(outcome)) => {
-            disable_sharing_awake();
             match &outcome {
                 ManagedNodeStopOutcome::StoppedCleanly => {
                     tracing::info!(

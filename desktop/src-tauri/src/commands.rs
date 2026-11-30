@@ -1831,7 +1831,10 @@ async fn persist_promotion_if_still_consented_checked(
     if ctx.is_cancelled() {
         return Ok(PromotionPersistOutcome::Cancelled);
     }
-    require_settings_owner_with_closing(ctx.state, closing_block().is_some()).await?;
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    require_settings_owner_with_closing(ctx.state, false).await?;
     let (commit_guard, outcome) = {
         let mut store = ctx.state.store.lock().await;
         let data_dir = ctx.state.data_dir.lock().await;
@@ -2549,8 +2552,11 @@ async fn retry_startup_activation_if_blocked_with_awake(
     if ctx.is_cancelled() {
         return Ok(StartupActivationRetryOutcome::Cancelled);
     }
-    require_settings_owner_with_closing(ctx.state, closing_block().is_some()).await?;
-    let (commit_guard, awake_wanted, outcome) = {
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    require_settings_owner_with_closing(ctx.state, false).await?;
+    let (commit_guard, outcome) = {
         let mut store = ctx.state.store.lock().await;
         let data_dir = ctx.state.data_dir.lock().await;
         if let Some(reason) = closing_block() {
@@ -2562,12 +2568,8 @@ async fn retry_startup_activation_if_blocked_with_awake(
         let Some(commit_guard) = ctx.try_begin_sync_commit(closing_block)? else {
             return Ok(StartupActivationRetryOutcome::Cancelled);
         };
-        if !ctx.coordinator.is_startup_activation_persist_blocked() {
-            (
-                commit_guard,
-                None,
-                Ok(StartupActivationRetryOutcome::NotBlocked),
-            )
+        let outcome = if !ctx.coordinator.is_startup_activation_persist_blocked() {
+            Ok(StartupActivationRetryOutcome::NotBlocked)
         } else {
             let activation = crate::legacy_upgrade::activate_existing_install_at_startup(
                 &mut store,
@@ -2579,7 +2581,7 @@ async fn retry_startup_activation_if_blocked_with_awake(
             if let Some(error) = activation.persist_error {
                 ctx.coordinator
                     .block_for_startup_activation_persist_failure();
-                (commit_guard, None, Err(map_err(error)))
+                Err(map_err(error))
             } else {
                 if let Some(error) = activation.cleanup_error {
                     tracing::warn!(
@@ -2590,21 +2592,21 @@ async fn retry_startup_activation_if_blocked_with_awake(
                 let pending = activation.pending_model_verification;
                 ctx.coordinator
                     .clear_startup_activation_persist_block_and_arm(pending);
-                let awake_wanted = store.config.as_ref().map(|config| {
-                    config.keep_awake_while_sharing == Some(true)
-                        && compute_contribution_enabled(config)
-                });
-                (
-                    commit_guard,
-                    awake_wanted,
-                    Ok(StartupActivationRetryOutcome::Recovered),
-                )
+                if let Some(config) = store.config.as_ref() {
+                    set_sharing_awake(
+                        closing_block().is_none()
+                            && update_fence_admission_block(ctx.state).is_none()
+                            && config.keep_awake_while_sharing == Some(true)
+                            && compute_contribution_enabled(config),
+                    );
+                }
+                Ok(StartupActivationRetryOutcome::Recovered)
             }
-        }
+        };
+        drop(data_dir);
+        drop(store);
+        (commit_guard, outcome)
     };
-    if let Some(wanted) = awake_wanted {
-        set_sharing_awake(closing_block().is_none() && wanted);
-    }
     drop(commit_guard);
     outcome
 }
@@ -2812,7 +2814,10 @@ where
     if ctx.is_cancelled() {
         return Ok(PendingVerificationDecision::Cancelled);
     }
-    require_settings_owner_with_closing(ctx.state, closing_block().is_some()).await?;
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    require_settings_owner_with_closing(ctx.state, false).await?;
     let (commit_guard, decision) = {
         let mut store = ctx.state.store.lock().await;
         let data_dir = ctx.state.data_dir.lock().await;
@@ -13002,6 +13007,7 @@ mod startup_model_verification_tests {
             .find("async fn persist_promotion_if_still_consented(")
             .expect("persist_promotion_if_still_consented");
         let persist_body = &commands_rs[persist_start..persist_end];
+        assert!(!persist_body.contains("closing_block().is_some()"));
         let persist_data_dir = persist_body.find("data_dir.lock().await").unwrap();
         let persist_commit = persist_body.find("try_begin_sync_commit(").unwrap();
         let persist_replace = persist_body.find("store.config.replace(").unwrap();
@@ -13017,6 +13023,7 @@ mod startup_model_verification_tests {
             .find("async fn reconcile_startup_model_prep_with<")
             .expect("reconcile_startup_model_prep_with");
         let pending_body = &commands_rs[pending_start..pending_end];
+        assert!(!pending_body.contains("closing_block().is_some()"));
         let pending_data_dir = pending_body.find("data_dir.lock().await").unwrap();
         let pending_commit = pending_body.find("try_begin_sync_commit(").unwrap();
         let pending_replace = pending_body.find("store.config.replace(").unwrap();
@@ -13032,6 +13039,7 @@ mod startup_model_verification_tests {
             .find("fn effective_launch_config_for_pending_verification_with(")
             .expect("effective_launch_config_for_pending_verification_with");
         let retry_body = &commands_rs[retry_start..retry_end];
+        assert!(!retry_body.contains("closing_block().is_some()"));
         let retry_data_dir = retry_body.find("data_dir.lock().await").unwrap();
         let retry_commit = retry_body.find("try_begin_sync_commit(").unwrap();
         let retry_activate = retry_body
@@ -13042,6 +13050,7 @@ mod startup_model_verification_tests {
         assert!(retry_data_dir < retry_commit);
         assert!(retry_commit < retry_activate);
         assert!(retry_activate < retry_awake);
+        assert!(retry_awake < retry_body.find("drop(store);").unwrap());
         assert!(retry_awake < retry_drop);
         assert!(retry_body.contains("closing_block().is_none()"));
 
@@ -13069,7 +13078,10 @@ mod startup_model_verification_tests {
         let env_end = commands_rs
             .find("fn verify_model_for_download(")
             .expect("verify_model_for_download");
-        let env_body = &commands_rs[env_start..env_end];
+        let env_body: String = commands_rs[env_start..env_end]
+            .chars()
+            .filter(|character| !character.is_ascii_whitespace())
+            .collect();
         assert!(env_body.contains("cached_model_verified_for_tier_owned(ctx_ref,"));
         assert!(!env_body.contains("is_shutdown_active("));
     }
@@ -15129,6 +15141,82 @@ mod startup_model_verification_tests {
             assert_eq!(direct_probe, CachedModelProbe::Aborted);
             assert_eq!(direct_verifier_calls.load(Ordering::SeqCst), 0);
             assert_eq!(coordinator.active_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn activation_retry_serializes_awake_changes_with_queued_explicit_settings_saves() {
+        for onboarding_opt_out in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let initial_config = NodeConfig {
+                role: "observer".into(),
+                model_path: None,
+                compute_consent: None,
+                keep_awake_while_sharing: Some(true),
+                ..NodeConfig::default()
+            };
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(initial_config.clone()),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.block_for_startup_activation_persist_failure();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+            let mut explicit_save = Box::pin(async {
+                if onboarding_opt_out {
+                    save_webview_config_to_store_with(
+                        &state,
+                        &coordinator,
+                        &home,
+                        false,
+                        NodeConfig {
+                            compute_consent: Some(false),
+                            ..initial_config
+                        },
+                        ConfigSave::Onboarding,
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    update_stored_config_with_closing(&state, false, |config| {
+                        config.keep_awake_while_sharing = Some(false);
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            });
+            let mut awake_calls = 0;
+            let outcome =
+                retry_startup_activation_if_blocked_with_awake(&ctx, &home, &|| None, |enabled| {
+                    awake_calls += 1;
+                    assert!(enabled);
+                    assert!(state.store.try_lock().is_err());
+                    assert_eq!(coordinator.active_operation_count(), 1);
+                    let mut task_context = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(
+                        std::future::Future::poll(explicit_save.as_mut(), &mut task_context,)
+                            .is_pending()
+                    );
+                })
+                .await
+                .unwrap();
+            assert_eq!(outcome, StartupActivationRetryOutcome::Recovered);
+            assert_eq!(awake_calls, 1);
+            assert_eq!(coordinator.active_operation_count(), 0);
+            explicit_save.await.unwrap();
+            let store = state.store.lock().await;
+            let saved = store.config.as_ref().unwrap();
+            if onboarding_opt_out {
+                assert_eq!(saved.compute_consent, Some(false));
+            } else {
+                assert_eq!(saved.keep_awake_while_sharing, Some(false));
+            }
         }
     }
 

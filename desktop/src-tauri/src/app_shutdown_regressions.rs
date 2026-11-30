@@ -329,7 +329,7 @@ async fn stop_failure_surfaces_redacted_error_blocks_exit_and_allows_retry() {
     }
     assert!(exits.lock().unwrap().is_empty());
     assert_eq!(failures.lock().unwrap().len(), 1);
-    assert_eq!(awake_disabled.load(Ordering::SeqCst), 0);
+    assert_eq!(awake_disabled.load(Ordering::SeqCst), 1);
     assert!(shutdown.is_shutdown_active());
 
     let ticket2 = match shutdown.on_exit_requested(None, false) {
@@ -363,7 +363,7 @@ async fn stop_failure_surfaces_redacted_error_blocks_exit_and_allows_retry() {
     );
     assert_eq!(*exits.lock().unwrap(), vec![0]);
     assert_eq!(failures.lock().unwrap().len(), 1);
-    assert_eq!(awake_disabled.load(Ordering::SeqCst), 1);
+    assert_eq!(awake_disabled.load(Ordering::SeqCst), 2);
     assert_eq!(
         shutdown.on_exit_requested(Some(0), false),
         ExitRequestDecision::AllowReadyExit
@@ -385,6 +385,7 @@ async fn drain_task_panic_preserves_live_child_ownership_and_allows_retry() {
     let exits = Arc::new(StdMutex::new(Vec::<i32>::new()));
     let failures = Arc::new(StdMutex::new(Vec::<String>::new()));
 
+    let awake_disabled = AtomicBool::new(false);
     let panic_state = Arc::clone(&state);
     let alive_state = Arc::clone(&state);
     let exit_log = Arc::clone(&exits);
@@ -397,7 +398,7 @@ async fn drain_task_panic_preserves_live_child_ownership_and_allows_retry() {
             panic!("synthetic drain panic /Users/secret/private-path");
         },
         move || async move { alive_state.node.lock().await.is_running() },
-        || {},
+        || awake_disabled.store(true, Ordering::SeqCst),
         move |code| exit_log.lock().unwrap().push(code),
         move |msg| failure_log.lock().unwrap().push(msg.to_owned()),
     )
@@ -414,6 +415,7 @@ async fn drain_task_panic_preserves_live_child_ownership_and_allows_retry() {
         }
         other => panic!("expected Failed on panic, got {other:?}"),
     }
+    assert!(awake_disabled.load(Ordering::SeqCst));
     assert!(exits.lock().unwrap().is_empty());
     assert_eq!(failures.lock().unwrap().len(), 1);
     assert_eq!(state.node.lock().await.pid(), Some(live_pid));
