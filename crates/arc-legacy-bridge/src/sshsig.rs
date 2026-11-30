@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn real_v0813_release_manifest_signature_verifies() {
+    fn published_release_manifest_signature_verifies() {
         verify(SIGNATURE, MANIFEST, NAMESPACE, &release_key()).unwrap();
     }
 
