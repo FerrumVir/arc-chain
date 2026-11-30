@@ -629,8 +629,17 @@ test.describe("Keep-running lifecycle (auto-start + tray + auto-update)", () => 
       resetPeerState.indexOf("std::fs::remove_file(&peers_path)"),
     );
     expect(resetPeerState).toContain(
-      "node.start(&cfg, &validator_keyfile, &resources, lifecycle_lock)",
+      "with_current_launch_config_checked(",
     );
+    expect(resetPeerState).toContain("effective_launch_config_for_pending_verification(launch_cfg)");
+    expect(resetPeerState).toContain("global_model_verification().cancel_active_and_drain().await");
+    expect(resetPeerState.indexOf("cancel_active_and_drain")).toBeLessThan(
+      resetPeerState.indexOf("stop_for_local_mutation"),
+    );
+    expect(resetPeerState.indexOf("with_current_launch_config_checked")).toBeLessThan(
+      resetPeerState.indexOf(".start("),
+    );
+    expect(resetPeerState).not.toContain("node.start(&cfg,");
     expect(resetPeerState.indexOf("require_data_migration_ready")).toBeLessThan(
       resetPeerState.indexOf("remove_file"),
     );

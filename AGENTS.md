@@ -409,6 +409,16 @@ preparation is requeued after restart. A valid legacy model candidate remains
 on disk until the selected model path is durably saved, so cancellation does
 not lose the candidate. Failed activation persistence keeps worker launch and
 promotion blocked while bounded reconciliation retries the settings save.
+Model preparation owns the entire async operation, including cancellable lock
+acquisition, HTTP streaming, partial-file flush, verification and publication.
+Dropping a caller signals cancellation while lifecycle drain still waits for
+the operation to release its files and locks. Updater entrypoints synchronize a
+per-node admission gate before draining; a fresh subscriber cannot bypass an
+update fence merely because the node mutex is busy. Busy preparations preserve
+ongoing work, and only actual fence release reopens preparation admission.
+Shutdown and manual stop drain without requiring owned model operations to
+acquire the node, settings or data-directory mutex. Native regressions hold
+those mutexes while proving drain completion and resumable partial preservation.
 The release pins
 Singapore's verified coordinator identity, recovered domain and canonical model.
 Eligible desktop workers use partial shards; explicit compute opt-outs and

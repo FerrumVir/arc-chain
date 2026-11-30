@@ -677,7 +677,7 @@ inspect_path_kind() {
         kind="$(as_root sh -c 'if [ -L "$1" ]; then printf symlink; elif [ -f "$1" ]; then printf file; elif [ -d "$1" ]; then printf dir; elif [ -e "$1" ]; then printf other; else printf absent; fi' sh "$target_path" 2>/dev/null)" || return 1
     else
         if [ -L "$target_path" ]; then kind=symlink
-        elif [ -f "$target_path" ]; then kind=file
+        elif [ -f "$target_path" ]; then kind="file"
         elif [ -d "$target_path" ]; then kind=dir
         elif [ -e "$target_path" ]; then kind=other
         else kind=absent

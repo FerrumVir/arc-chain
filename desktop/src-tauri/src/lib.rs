@@ -933,7 +933,7 @@ pub fn run() {
                         startup_retry::AttemptOutcome::Completed(Ok(())) => {
                             drop(startup_guard);
                             tracing::info!("auto-started arc-node on launch");
-                            if startup_activation_persisted {
+                            if !commands::is_startup_activation_persist_blocked() {
                                 commands::promote_consented_install_on_startup(&handle, &state)
                                     .await;
                             }

@@ -56,7 +56,7 @@ spawn_reaped_sleep_pid() {
     local pid_file="$1" attempts=0
     rm -f "$pid_file"
     (
-        sleep 300 </dev/null >/dev/null 2>&1 &
+        sleep 300 >/dev/null 2>&1 &
         printf '%s\n' "$!" >"$pid_file"
         wait "$!" 2>/dev/null || true
     ) </dev/null >/dev/null 2>&1 &

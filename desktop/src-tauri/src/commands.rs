@@ -247,37 +247,67 @@ fn apply_webview_config_save(store: &mut Store, mut config: NodeConfig, save: Co
     store.config = Some(config);
 }
 
+async fn save_webview_config_to_store_with(
+    state: &AppState,
+    coordinator: &ModelVerificationCoordinator,
+    home: &Path,
+    closing: bool,
+    config: NodeConfig,
+    save: ConfigSave,
+) -> CmdResult<bool> {
+    require_settings_owner_with_closing(state, closing).await?;
+    let mut store = state.store.lock().await;
+    let previous = store.config.clone();
+    apply_webview_config_save(&mut store, config, save);
+    let saved_config = store.config.clone();
+    let auto_start = saved_config
+        .as_ref()
+        .is_some_and(|config| config.auto_start);
+    let dir = state.data_dir.lock().await.clone();
+    if let Err(error) = persist_webview_save(&store, &dir, save) {
+        store.config = previous;
+        return Err(map_err(error));
+    }
+    if save == ConfigSave::Onboarding {
+        if let Some(saved) = saved_config.as_ref() {
+            if !compute_contribution_enabled(saved) {
+                coordinator.clear_pending();
+            }
+            if !compute_contribution_enabled(saved) || saved.model_path.is_some() {
+                clear_legacy_question_best_effort(&dir);
+            }
+            recover_startup_activation_persist_block_after_explicit_save(coordinator, saved, home);
+            crate::sharing_awake::set_enabled(
+                !closing
+                    && saved.keep_awake_while_sharing == Some(true)
+                    && compute_contribution_enabled(saved),
+            );
+        }
+    }
+    Ok(auto_start)
+}
+
 async fn save_webview_config(
     app: &AppHandle,
     state: &AppState,
     config: NodeConfig,
     save: ConfigSave,
 ) -> CmdResult<()> {
-    require_settings_owner_with_closing(state, crate::app_shutdown::is_shutdown_active(app))
-        .await?;
-    let (auto_start, saved_config);
-    {
-        let mut store = state.store.lock().await;
-        apply_webview_config_save(&mut store, config, save);
-        saved_config = store.config.clone();
-        auto_start = saved_config
-            .as_ref()
-            .is_some_and(|config| config.auto_start);
-        let dir = state.data_dir.lock().await.clone();
-        persist_webview_save(&store, &dir, save).map_err(map_err)?;
-    }
+    let home = paths::home_dir();
+    let auto_start = save_webview_config_to_store_with(
+        state,
+        global_model_verification(),
+        &home,
+        crate::app_shutdown::is_shutdown_active(app),
+        config,
+        save,
+    )
+    .await?;
     if !auto_start {
         state.cancel_startup_retry();
     }
     if save == ConfigSave::Onboarding {
-        global_model_verification().cancel_current();
-        if let Some(saved) = saved_config.as_ref() {
-            recover_startup_activation_persist_block_after_explicit_save(
-                global_model_verification(),
-                saved,
-                &paths::home_dir(),
-            );
-        }
+        global_model_verification().cancel_active_and_drain().await;
     } else if !auto_start {
         global_model_verification().cancel_current();
     }
@@ -828,30 +858,44 @@ pub async fn stop_node(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 pub(crate) async fn stop_node_inner(state: &AppState) -> CmdResult<()> {
+    stop_node_inner_with_coordinator(state, global_model_verification()).await
+}
+
+async fn stop_node_inner_with_coordinator(
+    state: &AppState,
+    coordinator: &ModelVerificationCoordinator,
+) -> CmdResult<()> {
     if state.another_desktop_owns_node().await {
         return Err(crate::start_fence::ALREADY_OPEN.into());
     }
     state.cancel_startup_retry();
-    global_model_verification().cancel_active_and_drain().await;
+    coordinator.cancel_active_and_drain().await;
     let mut node = state.node.lock().await;
     state.cancel_startup_retry();
-    global_model_verification().cancel_active_and_drain().await;
+    coordinator.cancel_active_and_drain().await;
     node.stop().await.map_err(map_err)
 }
 
 pub(crate) async fn stop_node_for_app_shutdown(
     state: &AppState,
 ) -> Result<crate::app_shutdown::ManagedNodeStopOutcome, crate::app_shutdown::ShutdownStopError> {
+    stop_node_for_app_shutdown_with_coordinator(state, global_model_verification()).await
+}
+
+async fn stop_node_for_app_shutdown_with_coordinator(
+    state: &AppState,
+    coordinator: &ModelVerificationCoordinator,
+) -> Result<crate::app_shutdown::ManagedNodeStopOutcome, crate::app_shutdown::ShutdownStopError> {
     use crate::app_shutdown::{ManagedNodeStopOutcome, ShutdownStopError};
 
     state.cancel_startup_retry();
-    global_model_verification().cancel_active_and_drain().await;
+    coordinator.cancel_active_and_drain().await;
     if state.another_desktop_owns_node().await {
         return Ok(ManagedNodeStopOutcome::SkippedOtherDesktopOwner);
     }
     let mut node = state.node.lock().await;
     state.cancel_startup_retry();
-    global_model_verification().cancel_active_and_drain().await;
+    coordinator.cancel_active_and_drain().await;
     if state.another_desktop_owns_node().await {
         return Ok(ManagedNodeStopOutcome::SkippedOtherDesktopOwner);
     }
@@ -919,6 +963,99 @@ async fn current_autostart_allowed(state: &AppState) -> bool {
     crate::autostart_allowed(auto_start, has_identity, fenced)
 }
 
+#[derive(Clone)]
+pub(crate) struct UpdateFenceGate {
+    state: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    notify: std::sync::Arc<tokio::sync::watch::Sender<Option<String>>>,
+}
+
+impl UpdateFenceGate {
+    fn new() -> Self {
+        let (notify, _) = tokio::sync::watch::channel(None);
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            notify: std::sync::Arc::new(notify),
+        }
+    }
+
+    pub(crate) fn block_reason(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.notify.subscribe()
+    }
+
+    fn sync_reason(&self, reason: Option<String>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != reason {
+            *guard = reason.clone();
+            self.notify.send_replace(reason);
+        }
+    }
+
+    fn sync_from_node(&self, node: &crate::node_manager::NodeManager) {
+        self.sync_reason(node.refuse_start_during_update().err());
+    }
+}
+
+struct NodeUpdateFenceEntry {
+    owner: std::sync::Weak<tokio::sync::Mutex<crate::node_manager::NodeManager>>,
+    gate: UpdateFenceGate,
+}
+
+pub(crate) fn update_fence_gate_for(state: &AppState) -> UpdateFenceGate {
+    use std::collections::HashMap;
+    use std::sync::{Mutex as StdMutex, OnceLock};
+
+    static GATES: OnceLock<StdMutex<HashMap<usize, NodeUpdateFenceEntry>>> = OnceLock::new();
+    let key = std::sync::Arc::as_ptr(&state.node) as usize;
+    let gates = GATES.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = gates.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, entry| entry.owner.strong_count() > 0);
+    if let Some(entry) = map.get(&key) {
+        return entry.gate.clone();
+    }
+    let gate = UpdateFenceGate::new();
+    map.insert(
+        key,
+        NodeUpdateFenceEntry {
+            owner: std::sync::Arc::downgrade(&state.node),
+            gate: gate.clone(),
+        },
+    );
+    gate
+}
+
+pub(crate) fn update_fence_admission_block(state: &AppState) -> Option<String> {
+    if let Some(reason) = update_fence_gate_for(state).block_reason() {
+        return Some(reason);
+    }
+    state
+        .node
+        .try_lock()
+        .ok()
+        .and_then(|node| node.refuse_start_during_update().err())
+}
+
+async fn update_fence_block(state: &AppState) -> Option<String> {
+    let gate = update_fence_gate_for(state);
+    if let Some(reason) = gate.block_reason() {
+        return Some(reason);
+    }
+    let node = state.node.lock().await;
+    let reason = node.refuse_start_during_update().err();
+    gate.sync_reason(reason.clone());
+    reason
+}
+
+fn launch_or_update_block_for_app(app: &AppHandle, state: &AppState) -> Option<String> {
+    if let Some(reason) = crate::app_shutdown::launch_block_for_app(app) {
+        return Some(reason);
+    }
+    update_fence_admission_block(state)
+}
+
 #[tauri::command]
 pub async fn prepare_update_relaunch(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     refuse_update_from_wrong_location()?;
@@ -943,9 +1080,25 @@ pub(crate) async fn prepare_update_relaunch_with_shutdown(
     boundary: AppUpdateBoundary,
     closing_block: impl Fn() -> Option<String>,
 ) -> CmdResult<()> {
+    prepare_update_relaunch_with_shutdown_and_coordinator(
+        state,
+        boundary,
+        closing_block,
+        global_model_verification(),
+    )
+    .await
+}
+
+async fn prepare_update_relaunch_with_shutdown_and_coordinator(
+    state: &AppState,
+    boundary: AppUpdateBoundary,
+    closing_block: impl Fn() -> Option<String>,
+    coordinator: &ModelVerificationCoordinator,
+) -> CmdResult<()> {
     if let Some(reason) = closing_block() {
         return Err(reason);
     }
+    let update_gate = update_fence_gate_for(state);
     let (result, suspended_token, fence_held, node_idle) = {
         let mut node = state.node.lock().await;
         if let Some(reason) = closing_block() {
@@ -968,10 +1121,15 @@ pub(crate) async fn prepare_update_relaunch_with_shutdown(
         } else {
             node.prepare_update_relaunch().await
         };
-        let fence_held = node.refuse_start_during_update().is_err();
+        let fence_reason = node.refuse_start_during_update().err();
+        let fence_held = fence_reason.is_some();
+        update_gate.sync_reason(fence_reason);
         let node_idle = node.is_idle_for_startup_retry();
         (result, suspended_token, fence_held, node_idle)
     };
+    if result.is_ok() || fence_held {
+        coordinator.cancel_active_and_drain().await;
+    }
     if let Some(token) = suspended_token.filter(|_| result.is_err() && !fence_held) {
         let autostart_allowed = node_idle
             && closing_block().is_none()
@@ -1041,6 +1199,23 @@ pub(crate) async fn try_prepare_auto_update_relaunch_with_policy_and_shutdown(
     can_install: bool,
     closing_block: impl Fn() -> Option<String>,
 ) -> CmdResult<crate::auto_update::PrepareResult> {
+    try_prepare_auto_update_relaunch_with_policy_shutdown_and_coordinator(
+        state,
+        boundary,
+        can_install,
+        closing_block,
+        global_model_verification(),
+    )
+    .await
+}
+
+async fn try_prepare_auto_update_relaunch_with_policy_shutdown_and_coordinator(
+    state: &AppState,
+    boundary: AppUpdateBoundary,
+    can_install: bool,
+    closing_block: impl Fn() -> Option<String>,
+    coordinator: &ModelVerificationCoordinator,
+) -> CmdResult<crate::auto_update::PrepareResult> {
     use crate::auto_update::{PrepareResult, RequestFence};
     if let Some(reason) = closing_block() {
         return Ok(PrepareResult::busy(reason, 0));
@@ -1082,83 +1257,106 @@ pub(crate) async fn try_prepare_auto_update_relaunch_with_policy_and_shutdown(
             1,
         ));
     };
+    let update_gate = update_fence_gate_for(state);
     *held = Some(fence);
-    let Ok(mut node) = state.node.try_lock() else {
-        *held = None;
-        let reason = closing_block()
-            .unwrap_or_else(|| "A node lifecycle operation is in progress".to_owned());
-        return Ok(PrepareResult::busy(reason, 0));
-    };
-    if let Some(reason) = closing_block() {
-        *held = None;
-        return Ok(PrepareResult::busy(reason, 0));
-    }
-    if boundary == AppUpdateBoundary::Fenced || node.ordinary_update_boundary_is_fenced() {
-        let prepared = node.prepare_fenced_update_relaunch();
-        if prepared.is_ok() {
-            state.suspend_startup_retry_for_update();
-        }
-        return prepared.map(|()| PrepareResult::Prepared).map_err(|error| {
-            format!("automatic update preparation requires a safe abort: {error}")
-        });
-    }
-    let mut idle_startup_retry_generation = None;
-    if node.pid().is_none() {
-        let store = state.store.lock().await;
-        let Some(config) = store.config.as_ref() else {
+    let (outcome, should_drain) = {
+        let Ok(mut node) = state.node.try_lock() else {
             *held = None;
-            return Ok(PrepareResult::busy("Automatic installation is disabled", 0));
+            let reason = closing_block()
+                .unwrap_or_else(|| "A node lifecycle operation is in progress".to_owned());
+            return Ok(PrepareResult::busy(reason, 0));
         };
-        if !config.auto_update || !config.auto_install_updates {
+        if let Some(reason) = closing_block() {
             *held = None;
-            return Ok(PrepareResult::busy("Automatic installation is disabled", 0));
+            return Ok(PrepareResult::busy(reason, 0));
         }
-        if config.auto_start {
-            let Some(generation) = state.active_startup_retry_generation() else {
-                *held = None;
-                return Ok(PrepareResult::busy(
-                    "The node is stopped while launch-on-start is enabled; keeping your manual stop or recovery state instead of relaunching automatically",
-                    0,
-                ));
-            };
-            idle_startup_retry_generation = Some(generation);
-        }
-    }
-    if let Some(reason) = closing_block() {
-        *held = None;
-        return Ok(PrepareResult::busy(reason, 0));
-    }
-    let result = node.prepare_auto_update_relaunch().await;
-    match &result {
-        Ok(PrepareResult::Prepared) => match idle_startup_retry_generation {
-            Some(generation)
-                if state
-                    .suspend_startup_retry_for_update_if_active_generation(generation)
-                    .is_none() =>
-            {
-                let abort_result = node.abort_update_relaunch().await;
-                if abort_result.is_ok() {
-                    *held = None;
-                }
-                abort_result.map_err(|error| {
-                    format!("automatic update preparation requires a safe abort: {error}")
-                })?;
-                return Ok(PrepareResult::busy(
-                    "The node is stopped while launch-on-start is enabled; keeping your manual stop or recovery state instead of relaunching automatically",
-                    0,
-                ));
-            }
-            Some(_) => {}
-            None => {
+        if boundary == AppUpdateBoundary::Fenced || node.ordinary_update_boundary_is_fenced() {
+            let prepared = node.prepare_fenced_update_relaunch();
+            if prepared.is_ok() {
                 state.suspend_startup_retry_for_update();
             }
-        },
-        Ok(PrepareResult::Busy { .. }) => {
-            *held = None;
+            let fence_reason = node.refuse_start_during_update().err();
+            update_gate.sync_reason(fence_reason.clone());
+            let should_drain = prepared.is_ok() || fence_reason.is_some();
+            let mapped = prepared.map(|()| PrepareResult::Prepared).map_err(|error| {
+                format!("automatic update preparation requires a safe abort: {error}")
+            });
+            (mapped, should_drain)
+        } else {
+            let mut idle_startup_retry_generation = None;
+            if node.pid().is_none() {
+                let store = state.store.lock().await;
+                let Some(config) = store.config.as_ref() else {
+                    *held = None;
+                    return Ok(PrepareResult::busy("Automatic installation is disabled", 0));
+                };
+                if !config.auto_update || !config.auto_install_updates {
+                    *held = None;
+                    return Ok(PrepareResult::busy("Automatic installation is disabled", 0));
+                }
+                if config.auto_start {
+                    let Some(generation) = state.active_startup_retry_generation() else {
+                        *held = None;
+                        return Ok(PrepareResult::busy(
+                            "The node is stopped while launch-on-start is enabled; keeping your manual stop or recovery state instead of relaunching automatically",
+                            0,
+                        ));
+                    };
+                    idle_startup_retry_generation = Some(generation);
+                }
+            }
+            if let Some(reason) = closing_block() {
+                *held = None;
+                return Ok(PrepareResult::busy(reason, 0));
+            }
+            let result = node.prepare_auto_update_relaunch().await;
+            let mapped = match result {
+                Ok(PrepareResult::Prepared) => match idle_startup_retry_generation {
+                    Some(generation)
+                        if state
+                            .suspend_startup_retry_for_update_if_active_generation(generation)
+                            .is_none() =>
+                    {
+                        let abort_result = node.abort_update_relaunch().await;
+                        if abort_result.is_ok() {
+                            *held = None;
+                        }
+                        match abort_result {
+                            Ok(()) => Ok(PrepareResult::busy(
+                                "The node is stopped while launch-on-start is enabled; keeping your manual stop or recovery state instead of relaunching automatically",
+                                0,
+                            )),
+                            Err(error) => Err(format!(
+                                "automatic update preparation requires a safe abort: {error}"
+                            )),
+                        }
+                    }
+                    Some(_) => Ok(PrepareResult::Prepared),
+                    None => {
+                        state.suspend_startup_retry_for_update();
+                        Ok(PrepareResult::Prepared)
+                    }
+                },
+                Ok(busy @ PrepareResult::Busy { .. }) => {
+                    *held = None;
+                    Ok(busy)
+                }
+                Err(error) => Err(format!(
+                    "automatic update preparation requires a safe abort: {error}"
+                )),
+            };
+            let fence_reason = node.refuse_start_during_update().err();
+            update_gate.sync_reason(fence_reason.clone());
+            let should_drain =
+                matches!(mapped, Ok(PrepareResult::Prepared)) || fence_reason.is_some();
+            (mapped, should_drain)
         }
-        Err(_) => {}
+    };
+    drop(held);
+    if should_drain {
+        coordinator.cancel_active_and_drain().await;
     }
-    result.map_err(|error| format!("automatic update preparation requires a safe abort: {error}"))
+    outcome
 }
 
 #[tauri::command]
@@ -1177,20 +1375,38 @@ pub(crate) async fn begin_update_handoff_with_shutdown(
     state: &AppState,
     closing_block: impl Fn() -> Option<String>,
 ) -> CmdResult<()> {
+    begin_update_handoff_with_shutdown_and_coordinator(
+        state,
+        closing_block,
+        global_model_verification(),
+    )
+    .await
+}
+
+async fn begin_update_handoff_with_shutdown_and_coordinator(
+    state: &AppState,
+    closing_block: impl Fn() -> Option<String>,
+    coordinator: &ModelVerificationCoordinator,
+) -> CmdResult<()> {
     if let Some(reason) = closing_block() {
         return Err(reason);
     }
-    let _requests = state.auto_update_requests.lock().await;
-    if let Some(reason) = closing_block() {
-        return Err(reason);
+    let update_gate = update_fence_gate_for(state);
+    {
+        let _requests = state.auto_update_requests.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
+        let mut node = state.node.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
+        let handoff = node.begin_update_handoff();
+        update_gate.sync_from_node(&node);
+        handoff.map_err(|error| format!("could not commit the native updater handoff: {error}"))?;
+        state.commit_update_handoff_startup_retry();
     }
-    let mut node = state.node.lock().await;
-    if let Some(reason) = closing_block() {
-        return Err(reason);
-    }
-    node.begin_update_handoff()
-        .map_err(|error| format!("could not commit the native updater handoff: {error}"))?;
-    state.commit_update_handoff_startup_retry();
+    coordinator.cancel_active_and_drain().await;
     Ok(())
 }
 
@@ -1213,6 +1429,7 @@ pub(crate) async fn abort_update_relaunch_with_shutdown(
     if let Some(reason) = closing_block() {
         return Err(reason);
     }
+    let update_gate = update_fence_gate_for(state);
     let mut requests = state.auto_update_requests.lock().await;
     if let Some(reason) = closing_block() {
         return Err(reason);
@@ -1222,7 +1439,9 @@ pub(crate) async fn abort_update_relaunch_with_shutdown(
         if let Some(reason) = closing_block() {
             return Err(reason);
         }
-        node.abort_update_relaunch().await.map_err(|error| {
+        let abort_result = node.abort_update_relaunch().await;
+        update_gate.sync_from_node(&node);
+        abort_result.map_err(|error| {
             format!("could not safely abort the update and restore the prior node state: {error}")
         })?;
         node.is_idle_for_startup_retry()
@@ -1479,6 +1698,48 @@ async fn current_config(state: &AppState) -> NodeConfig {
     state.store.lock().await.config.clone().unwrap_or_default()
 }
 
+fn clear_legacy_question_best_effort(dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    if let Err(error) = crate::legacy_upgrade::clear(dir) {
+        tracing::warn!(
+            %error,
+            "could not clear obsolete legacy compute question record"
+        );
+    }
+}
+
+async fn update_stored_config_and_recover_activation_with(
+    state: &AppState,
+    coordinator: &ModelVerificationCoordinator,
+    home: &Path,
+    closing: bool,
+    clear_pending_and_legacy_question: bool,
+    update: impl FnOnce(&mut NodeConfig) + Send,
+) -> Result<NodeConfig, String> {
+    require_settings_owner_with_closing(state, closing).await?;
+    let mut store = state.store.lock().await;
+    let previous = store.config.clone();
+    let config = update_stored_config_in(&mut store, update);
+    let dir = state.data_dir.lock().await.clone();
+    if let Err(error) = store.save_to(&dir) {
+        store.config = previous;
+        return Err(map_err(error));
+    }
+    if clear_pending_and_legacy_question {
+        coordinator.clear_pending();
+        clear_legacy_question_best_effort(&dir);
+    }
+    recover_startup_activation_persist_block_after_explicit_save(coordinator, &config, home);
+    crate::sharing_awake::set_enabled(
+        !closing
+            && config.keep_awake_while_sharing == Some(true)
+            && compute_contribution_enabled(&config),
+    );
+    Ok(config)
+}
+
 async fn update_stored_config_with_closing(
     state: &AppState,
     closing: bool,
@@ -1555,7 +1816,13 @@ async fn persist_promotion_if_still_consented_checked(
     model_path: String,
 ) -> Result<Option<NodeConfig>, String> {
     require_settings_owner_with_closing(state, closing).await?;
+    if let Some(reason) = update_fence_admission_block(state) {
+        return Err(reason);
+    }
     let mut store = state.store.lock().await;
+    if let Some(reason) = update_fence_admission_block(state) {
+        return Err(reason);
+    }
     let Some(latest) = store.config.as_ref().cloned() else {
         return Ok(None);
     };
@@ -1580,6 +1847,7 @@ async fn persist_promotion_if_still_consented_checked(
         store.config = previous;
         return Err(map_err(error));
     }
+    clear_legacy_question_best_effort(&dir);
     Ok(Some(promoted))
 }
 
@@ -1606,35 +1874,32 @@ pub async fn set_compute_contribution(
 ) -> CmdResult<NodeConfig> {
     let closing = crate::app_shutdown::is_shutdown_active(&app);
     require_settings_owner_with_closing(&state, closing).await?;
+    let home = paths::home_dir();
     if !enabled {
         crate::sharing_awake::set_enabled(false);
         global_model_verification().cancel_active_and_drain().await;
-        let config = update_stored_config_with_closing(
+        let config = update_stored_config_and_recover_activation_with(
             &state,
+            global_model_verification(),
+            &home,
             crate::app_shutdown::is_shutdown_active(&app),
+            true,
             withdraw_compute_consent,
         )
         .await?;
-        global_model_verification().clear_pending();
-        recover_startup_activation_persist_block_after_explicit_save(
-            global_model_verification(),
-            &config,
-            &paths::home_dir(),
-        );
+        global_model_verification().cancel_active_and_drain().await;
         reconcile_running_compute(&app, &state, RestartTarget::Compute).await?;
         return Ok(config);
     }
-    let saved = update_stored_config_with_closing(
+    let _saved = update_stored_config_and_recover_activation_with(
         &state,
+        global_model_verification(),
+        &home,
         crate::app_shutdown::is_shutdown_active(&app),
+        false,
         record_explicit_compute_consent,
     )
     .await?;
-    recover_startup_activation_persist_block_after_explicit_save(
-        global_model_verification(),
-        &saved,
-        &paths::home_dir(),
-    );
     promote_consented_install_inner(&app, &state).await
 }
 
@@ -1655,11 +1920,19 @@ pub(crate) enum ModelVerifyOutcome {
     Cancelled,
 }
 
+struct ActiveOwnedOperation {
+    cancel: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
 struct ModelVerificationState {
     pending: Option<crate::legacy_upgrade::PendingModelVerification>,
     startup_activation_persist_blocked: bool,
     generation: u64,
+    external_cancel_epoch: u64,
     active: usize,
+    next_operation_id: u64,
+    active_operations: std::collections::HashMap<u64, ActiveOwnedOperation>,
 }
 
 struct VerificationSlotGuard {
@@ -1673,10 +1946,42 @@ impl Drop for VerificationSlotGuard {
     }
 }
 
+struct OwnedOperationGuard {
+    state: std::sync::Arc<std::sync::Mutex<ModelVerificationState>>,
+    id: u64,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for OwnedOperationGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_operations.remove(&self.id);
+        }
+        self.done.send_replace(true);
+    }
+}
+
+struct CallerOperationGuard {
+    op_cancel: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    completed: bool,
+}
+
+impl Drop for CallerOperationGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.op_cancel.send_replace(true);
+        }
+    }
+}
+
 pub(crate) struct VerificationCancelHandle {
     generation_atomic: std::sync::Arc<std::sync::atomic::AtomicU64>,
     expected_generation: u64,
     cancel_watch: tokio::sync::watch::Receiver<()>,
+    coord_cancel: tokio::sync::watch::Receiver<u64>,
+    op_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    update_fence: Option<UpdateFenceGate>,
 }
 
 impl VerificationCancelHandle {
@@ -1685,6 +1990,16 @@ impl VerificationCancelHandle {
             .load(std::sync::atomic::Ordering::Acquire)
             != self.expected_generation
             || self.cancel_watch.has_changed().unwrap_or(true)
+            || self.coord_cancel.has_changed().unwrap_or(true)
+            || self
+                .op_cancel
+                .as_ref()
+                .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+            || self
+                .update_fence
+                .as_ref()
+                .and_then(UpdateFenceGate::block_reason)
+                .is_some()
     }
 }
 
@@ -1697,24 +2012,35 @@ async fn drain_existing_handle(slot: &mut Option<VerificationJoinHandle>) {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ModelVerificationCoordinator {
     state: std::sync::Arc<std::sync::Mutex<ModelVerificationState>>,
     generation_atomic: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    active_task: tokio::sync::Mutex<Option<VerificationJoinHandle>>,
+    cancel_notify: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+    active_task: std::sync::Arc<tokio::sync::Mutex<Option<VerificationJoinHandle>>>,
 }
 
 impl ModelVerificationCoordinator {
     pub(crate) fn new() -> Self {
+        let (cancel_notify, _) = tokio::sync::watch::channel(0u64);
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(ModelVerificationState {
                 pending: None,
                 startup_activation_persist_blocked: false,
                 generation: 0,
+                external_cancel_epoch: 0,
                 active: 0,
+                next_operation_id: 0,
+                active_operations: std::collections::HashMap::new(),
             })),
             generation_atomic: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            active_task: tokio::sync::Mutex::new(None),
+            cancel_notify: std::sync::Arc::new(cancel_notify),
+            active_task: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn subscribe_cancel(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.cancel_notify.subscribe()
     }
 
     pub(crate) fn arm_pending(
@@ -1791,11 +2117,23 @@ impl ModelVerificationCoordinator {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn cancel_current(&self) {
+    fn cancel_current_and_collect_op_drains(&self) -> Vec<tokio::sync::watch::Receiver<bool>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
+        state.external_cancel_epoch = state.external_cancel_epoch.wrapping_add(1);
         self.generation_atomic
             .store(state.generation, std::sync::atomic::Ordering::Release);
+        self.cancel_notify.send_replace(state.external_cancel_epoch);
+        let mut drains = Vec::with_capacity(state.active_operations.len());
+        for active in state.active_operations.values() {
+            active.cancel.send_replace(true);
+            drains.push(active.done.clone());
+        }
+        drains
+    }
+
+    pub(crate) fn cancel_current(&self) {
+        let _ = self.cancel_current_and_collect_op_drains();
     }
 
     fn cancel_orphan_preserving_external_cancel(&self, expected_generation: u64) -> Option<u64> {
@@ -1808,9 +2146,86 @@ impl ModelVerificationCoordinator {
     }
 
     pub(crate) async fn cancel_active_and_drain(&self) {
-        self.cancel_current();
+        let mut pending_ops = self.cancel_current_and_collect_op_drains();
+        for done in &mut pending_ops {
+            let _ = done.wait_for(|finished| *finished).await;
+        }
         let mut slot = self.active_task.lock().await;
         drain_existing_handle(&mut slot).await;
+    }
+
+    async fn run_owned_operation<T, F, Fut>(
+        &self,
+        cancel_watch: &tokio::sync::watch::Receiver<()>,
+        coord_cancel: &tokio::sync::watch::Receiver<u64>,
+        closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        update_fence: Option<UpdateFenceGate>,
+        work: F,
+    ) -> Result<Option<T>, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(OwnedDownloadCancel) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Option<T>, String>> + Send + 'static,
+    {
+        let (op_id, op_cancel_tx, op_cancel_rx, done_tx) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reason) = (closing_block)() {
+                return Err(reason);
+            }
+            if let Some(reason) = update_fence
+                .as_ref()
+                .and_then(UpdateFenceGate::block_reason)
+            {
+                return Err(reason);
+            }
+            if cancel_watch.has_changed().unwrap_or(true)
+                || coord_cancel.has_changed().unwrap_or(true)
+            {
+                return Ok(None);
+            }
+            state.next_operation_id = state.next_operation_id.wrapping_add(1);
+            let id = state.next_operation_id;
+            let (op_cancel_tx, op_cancel_rx) = tokio::sync::watch::channel(false);
+            let op_cancel_tx = std::sync::Arc::new(op_cancel_tx);
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+            state.active_operations.insert(
+                id,
+                ActiveOwnedOperation {
+                    cancel: std::sync::Arc::clone(&op_cancel_tx),
+                    done: done_rx,
+                },
+            );
+            (id, op_cancel_tx, op_cancel_rx, done_tx)
+        };
+        let mut caller_guard = CallerOperationGuard {
+            op_cancel: op_cancel_tx,
+            completed: false,
+        };
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let owned_cancel = OwnedDownloadCancel {
+            coordinator: self.clone(),
+            cancel_watch: cancel_watch.clone(),
+            coord_cancel: coord_cancel.clone(),
+            op_cancel: op_cancel_rx,
+            closing_block,
+            update_fence,
+        };
+        let task_state = std::sync::Arc::clone(&self.state);
+        tokio::spawn(async move {
+            let done_guard = OwnedOperationGuard {
+                state: task_state,
+                id: op_id,
+                done: done_tx,
+            };
+            let result = work(owned_cancel).await;
+            drop(done_guard);
+            let _ = result_tx.send(result);
+        });
+        let result = result_rx
+            .await
+            .map_err(|_| "model preparation task exited unexpectedly".to_string())?;
+        caller_guard.completed = true;
+        result
     }
 
     #[cfg(test)]
@@ -1818,9 +2233,65 @@ impl ModelVerificationCoordinator {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).active
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_operation_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_operations
+            .len()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn run_blocking_verification<F>(
         &self,
         cancel_watch: &tokio::sync::watch::Receiver<()>,
+        closing_block: &(impl Fn() -> Option<String> + Sync),
+        work: F,
+    ) -> Result<ModelVerifyOutcome, String>
+    where
+        F: FnOnce(&VerificationCancelHandle) -> Result<ModelVerifyOutcome, String> + Send + 'static,
+    {
+        let coord_cancel = self.subscribe_cancel();
+        self.run_blocking_verification_inner(
+            cancel_watch,
+            &coord_cancel,
+            None,
+            None,
+            closing_block,
+            work,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_blocking_verification_with_cancel<F>(
+        &self,
+        cancel_watch: &tokio::sync::watch::Receiver<()>,
+        coord_cancel: &tokio::sync::watch::Receiver<u64>,
+        update_fence: Option<&UpdateFenceGate>,
+        closing_block: &(impl Fn() -> Option<String> + Sync),
+        work: F,
+    ) -> Result<ModelVerifyOutcome, String>
+    where
+        F: FnOnce(&VerificationCancelHandle) -> Result<ModelVerifyOutcome, String> + Send + 'static,
+    {
+        self.run_blocking_verification_inner(
+            cancel_watch,
+            coord_cancel,
+            None,
+            update_fence,
+            closing_block,
+            work,
+        )
+        .await
+    }
+
+    async fn run_blocking_verification_inner<F>(
+        &self,
+        cancel_watch: &tokio::sync::watch::Receiver<()>,
+        coord_cancel: &tokio::sync::watch::Receiver<u64>,
+        op_cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+        update_fence: Option<&UpdateFenceGate>,
         closing_block: &(impl Fn() -> Option<String> + Sync),
         work: F,
     ) -> Result<ModelVerifyOutcome, String>
@@ -1831,13 +2302,25 @@ impl ModelVerificationCoordinator {
         if let Some(reason) = closing_block() {
             return Err(reason);
         }
-        if cancel_watch.has_changed().unwrap_or(true) {
+        if let Some(reason) = update_fence.and_then(UpdateFenceGate::block_reason) {
+            return Err(reason);
+        }
+        if cancel_watch.has_changed().unwrap_or(true)
+            || coord_cancel.has_changed().unwrap_or(true)
+            || op_cancel.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+        {
             return Ok(ModelVerifyOutcome::Cancelled);
         }
         let mut slot = self.active_task.lock().await;
         if slot.is_some() {
             let next_expected = self.cancel_orphan_preserving_external_cancel(expected_generation);
             drain_existing_handle(&mut slot).await;
+            if let Some(reason) = closing_block() {
+                return Err(reason);
+            }
+            if let Some(reason) = update_fence.and_then(UpdateFenceGate::block_reason) {
+                return Err(reason);
+            }
             let Some(next) = next_expected else {
                 return Ok(ModelVerifyOutcome::Cancelled);
             };
@@ -1846,14 +2329,29 @@ impl ModelVerificationCoordinator {
         if let Some(reason) = closing_block() {
             return Err(reason);
         }
+        if let Some(reason) = update_fence.and_then(UpdateFenceGate::block_reason) {
+            return Err(reason);
+        }
         if cancel_watch.has_changed().unwrap_or(true)
+            || coord_cancel.has_changed().unwrap_or(true)
+            || op_cancel.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
             || self.current_generation() != expected_generation
         {
             return Ok(ModelVerifyOutcome::Cancelled);
         }
         let guard = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.generation != expected_generation {
+            if let Some(reason) = closing_block() {
+                return Err(reason);
+            }
+            if let Some(reason) = update_fence.and_then(UpdateFenceGate::block_reason) {
+                return Err(reason);
+            }
+            if state.generation != expected_generation
+                || cancel_watch.has_changed().unwrap_or(true)
+                || coord_cancel.has_changed().unwrap_or(true)
+                || op_cancel.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+            {
                 return Ok(ModelVerifyOutcome::Cancelled);
             }
             state.active += 1;
@@ -1865,6 +2363,9 @@ impl ModelVerificationCoordinator {
             generation_atomic: std::sync::Arc::clone(&self.generation_atomic),
             expected_generation,
             cancel_watch: cancel_watch.clone(),
+            coord_cancel: coord_cancel.clone(),
+            op_cancel: op_cancel.cloned(),
+            update_fence: update_fence.cloned(),
         };
         *slot = Some(tokio::task::spawn_blocking(move || {
             let _guard = guard;
@@ -1880,7 +2381,12 @@ impl ModelVerificationCoordinator {
         if let Some(reason) = closing_block() {
             return Err(reason);
         }
+        if let Some(reason) = update_fence.and_then(UpdateFenceGate::block_reason) {
+            return Err(reason);
+        }
         if cancel_watch.has_changed().unwrap_or(true)
+            || coord_cancel.has_changed().unwrap_or(true)
+            || op_cancel.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
             || self.current_generation() != expected_generation
         {
             return Ok(ModelVerifyOutcome::Cancelled);
@@ -1903,6 +2409,10 @@ pub(crate) fn arm_startup_model_verification(
 
 pub(crate) fn block_startup_activation_persist_failure() {
     global_model_verification().block_for_startup_activation_persist_failure();
+}
+
+pub(crate) fn is_startup_activation_persist_blocked() -> bool {
+    global_model_verification().is_startup_activation_persist_blocked()
 }
 
 fn recover_startup_activation_persist_block_after_explicit_save(
@@ -1937,9 +2447,18 @@ async fn retry_startup_activation_if_blocked_with(
     if !coordinator.is_startup_activation_persist_blocked() {
         return Ok(false);
     }
+    if let Some(reason) = update_fence_block(state).await {
+        return Err(reason);
+    }
     require_settings_owner_with_closing(state, closing).await?;
-    let dir = state.data_dir.lock().await.clone();
     let mut store = state.store.lock().await;
+    if let Some(reason) = update_fence_admission_block(state) {
+        return Err(reason);
+    }
+    let dir = state.data_dir.lock().await.clone();
+    if !coordinator.is_startup_activation_persist_blocked() {
+        return Ok(false);
+    }
     let activation = crate::legacy_upgrade::activate_existing_install_at_startup(
         &mut store,
         &dir,
@@ -1959,6 +2478,13 @@ async fn retry_startup_activation_if_blocked_with(
     }
     coordinator
         .clear_startup_activation_persist_block_and_arm(activation.pending_model_verification);
+    if let Some(config) = store.config.as_ref() {
+        crate::sharing_awake::set_enabled(
+            !closing
+                && config.keep_awake_while_sharing == Some(true)
+                && compute_contribution_enabled(config),
+        );
+    }
     Ok(true)
 }
 
@@ -1997,7 +2523,7 @@ const PROMOTION_INTERRUPTED: &str =
 #[derive(Clone, Debug)]
 enum PendingVerificationDecision {
     NoPending,
-    KeepVerifiedSelection,
+    KeepVerifiedSelection(NodeConfig),
     RestoredLegacyCandidate(NodeConfig),
     FallbackToPinnedDownload,
     SkippedBecauseStateChanged,
@@ -2013,8 +2539,8 @@ enum FallbackModelResult {
 
 #[derive(Clone, Debug)]
 enum StartupModelPrepOutcome {
-    NoWork,
-    VerifiedSavedSelection,
+    NoWork(NodeConfig),
+    VerifiedSavedSelection(NodeConfig),
     RestoredLegacyCandidate(NodeConfig),
     PromotedFromFallback(NodeConfig),
     Deferred(crate::background_promotion::SkipReason),
@@ -2048,6 +2574,18 @@ struct ModelPrepContext<'a> {
     ram_gb: u64,
     logical_cores: u32,
     cancel_watch: &'a tokio::sync::watch::Receiver<()>,
+    coord_cancel: tokio::sync::watch::Receiver<u64>,
+}
+
+impl ModelPrepContext<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_watch.has_changed().unwrap_or(true)
+            || self.coord_cancel.has_changed().unwrap_or(true)
+    }
+
+    fn update_fence_gate(&self) -> UpdateFenceGate {
+        update_fence_gate_for(self.state)
+    }
 }
 
 async fn reconcile_pending_model_verification_with<VerifyFn>(
@@ -2063,13 +2601,16 @@ where
     if ctx.coordinator.is_startup_activation_persist_blocked() {
         return Err(STARTUP_ACTIVATION_PERSIST_BLOCKED.to_string());
     }
-    let Some(pending) = ctx.coordinator.pending() else {
-        return Ok(PendingVerificationDecision::NoPending);
-    };
     if let Some(reason) = closing_block() {
         return Err(reason);
     }
-    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+    if let Some(reason) = update_fence_block(ctx.state).await {
+        return Err(reason);
+    }
+    let Some(pending) = ctx.coordinator.pending() else {
+        return Ok(PendingVerificationDecision::NoPending);
+    };
+    if ctx.is_cancelled() {
         return Ok(PendingVerificationDecision::Cancelled);
     }
     let Some(snapshot) = ctx.state.store.lock().await.config.clone() else {
@@ -2104,11 +2645,16 @@ where
         }
     };
 
+    let update_gate = ctx.update_fence_gate();
     let outcome = ctx
         .coordinator
-        .run_blocking_verification(ctx.cancel_watch, closing_block, move |cancel| {
-            verify_path(target_path, cancel)
-        })
+        .run_blocking_verification_with_cancel(
+            ctx.cancel_watch,
+            &ctx.coord_cancel,
+            Some(&update_gate),
+            closing_block,
+            move |cancel| verify_path(target_path, cancel),
+        )
         .await?;
     if outcome == ModelVerifyOutcome::Cancelled {
         return Ok(PendingVerificationDecision::Cancelled);
@@ -2116,7 +2662,10 @@ where
     if let Some(reason) = closing_block() {
         return Err(reason);
     }
-    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+    if let Some(reason) = update_fence_block(ctx.state).await {
+        return Err(reason);
+    }
+    if ctx.is_cancelled() {
         return Ok(PendingVerificationDecision::Cancelled);
     }
     require_settings_owner_with_closing(ctx.state, closing_block().is_some()).await?;
@@ -2124,7 +2673,10 @@ where
     if let Some(reason) = closing_block() {
         return Err(reason);
     }
-    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+    if let Some(reason) = update_fence_admission_block(ctx.state) {
+        return Err(reason);
+    }
+    if ctx.is_cancelled() {
         return Ok(PendingVerificationDecision::Cancelled);
     }
     let Some(latest) = store.config.as_ref().cloned() else {
@@ -2144,7 +2696,7 @@ where
             ModelVerifyOutcome::Verified,
         ) => {
             ctx.coordinator.clear_pending_if(&pending);
-            Ok(PendingVerificationDecision::KeepVerifiedSelection)
+            Ok(PendingVerificationDecision::KeepVerifiedSelection(latest))
         }
         (
             crate::legacy_upgrade::PendingModelVerification::SavedSelection { .. },
@@ -2186,6 +2738,7 @@ where
                 store.config = previous;
                 return Err(map_err(error));
             }
+            clear_legacy_question_best_effort(&dir);
             ctx.coordinator.clear_pending_if(&pending);
             Ok(PendingVerificationDecision::RestoredLegacyCandidate(
                 updated,
@@ -2195,6 +2748,8 @@ where
             crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate { .. },
             ModelVerifyOutcome::Invalid,
         ) => {
+            let dir = ctx.state.data_dir.lock().await.clone();
+            clear_legacy_question_best_effort(&dir);
             ctx.coordinator.clear_pending_if(&pending);
             Ok(PendingVerificationDecision::FallbackToPinnedDownload)
         }
@@ -2218,9 +2773,18 @@ where
     if ctx.coordinator.is_startup_activation_persist_blocked() {
         return Err(STARTUP_ACTIVATION_PERSIST_BLOCKED.to_string());
     }
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if let Some(reason) = update_fence_block(ctx.state).await {
+        return Err(reason);
+    }
+    if ctx.is_cancelled() {
+        return Ok(StartupModelPrepOutcome::Cancelled);
+    }
     match reconcile_pending_model_verification_with(ctx, closing_block, verify_path).await? {
-        PendingVerificationDecision::KeepVerifiedSelection => {
-            return Ok(StartupModelPrepOutcome::VerifiedSavedSelection);
+        PendingVerificationDecision::KeepVerifiedSelection(verified) => {
+            return Ok(StartupModelPrepOutcome::VerifiedSavedSelection(verified));
         }
         PendingVerificationDecision::RestoredLegacyCandidate(promoted) => {
             return Ok(StartupModelPrepOutcome::RestoredLegacyCandidate(promoted));
@@ -2238,7 +2802,10 @@ where
     if let Some(reason) = closing_block() {
         return Err(reason);
     }
-    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+    if let Some(reason) = update_fence_block(ctx.state).await {
+        return Err(reason);
+    }
+    if ctx.is_cancelled() {
         return Ok(StartupModelPrepOutcome::Cancelled);
     }
     let config_snapshot = current_config(ctx.state).await;
@@ -2249,7 +2816,7 @@ where
         PromotionNeed::Ready
             if crate::node_manager::configured_model_unavailable(&config_snapshot).is_none() =>
         {
-            return Ok(StartupModelPrepOutcome::NoWork);
+            return Ok(StartupModelPrepOutcome::NoWork(config_snapshot));
         }
         PromotionNeed::Ready if tier == "none" => return Err(COMPUTE_INELIGIBLE.to_string()),
         PromotionNeed::Ready | PromotionNeed::Promote => {}
@@ -2265,7 +2832,10 @@ where
     if let Some(reason) = closing_block() {
         return Err(reason);
     }
-    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+    if let Some(reason) = update_fence_block(ctx.state).await {
+        return Err(reason);
+    }
+    if ctx.is_cancelled() {
         return Ok(StartupModelPrepOutcome::Cancelled);
     }
     let Some(promoted) = persist_promotion_if_still_consented_checked(
@@ -2279,6 +2849,77 @@ where
         return Ok(StartupModelPrepOutcome::SkippedBecauseStateChanged);
     };
     Ok(StartupModelPrepOutcome::PromotedFromFallback(promoted))
+}
+
+async fn finalize_startup_model_prep_with<RestartFn, RestartFut>(
+    ctx: &ModelPrepContext<'_>,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
+    prep: StartupModelPrepOutcome,
+    restart_running: RestartFn,
+) -> Result<PromotionFlightResult, String>
+where
+    RestartFn: FnOnce(tokio::sync::watch::Receiver<()>, RestartTarget) -> RestartFut,
+    RestartFut: std::future::Future<Output = Result<(), String>>,
+{
+    let (expected_config, target) = match prep {
+        StartupModelPrepOutcome::NoWork(expected)
+        | StartupModelPrepOutcome::VerifiedSavedSelection(expected) => {
+            (expected, RestartTarget::RunningObserver)
+        }
+        StartupModelPrepOutcome::RestoredLegacyCandidate(promoted)
+        | StartupModelPrepOutcome::PromotedFromFallback(promoted) => {
+            (promoted, RestartTarget::RunningNode)
+        }
+        StartupModelPrepOutcome::Deferred(reason) => {
+            return Ok(PromotionFlightResult {
+                config: current_config(ctx.state).await,
+                outcome: crate::background_promotion::TickOutcome::Skipped(reason),
+            });
+        }
+        StartupModelPrepOutcome::SkippedBecauseStateChanged => {
+            return Ok(PromotionFlightResult {
+                config: current_config(ctx.state).await,
+                outcome: crate::background_promotion::TickOutcome::Monitoring,
+            });
+        }
+        StartupModelPrepOutcome::Cancelled => return Err(PROMOTION_INTERRUPTED.to_string()),
+    };
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if ctx.is_cancelled() {
+        return Err(PROMOTION_INTERRUPTED.to_string());
+    }
+    if ctx.coordinator.is_startup_activation_persist_blocked() {
+        return Err(STARTUP_ACTIVATION_PERSIST_BLOCKED.to_string());
+    }
+    if let Some(reason) = update_fence_block(ctx.state).await {
+        return Err(reason);
+    }
+    let latest = current_config(ctx.state).await;
+    if !compute_contribution_enabled(&latest)
+        || tier_for_ram_gb(ctx.ram_gb) == "none"
+        || !node_config_eq(&expected_config, &latest)
+        || ctx.coordinator.blocks_worker_launch_for(&latest)
+    {
+        return Ok(PromotionFlightResult {
+            config: latest,
+            outcome: crate::background_promotion::TickOutcome::Monitoring,
+        });
+    }
+    restart_running(ctx.cancel_watch.clone(), target).await?;
+    let final_config = current_config(ctx.state).await;
+    let outcome = if compute_contribution_enabled(&final_config)
+        && node_config_eq(&expected_config, &final_config)
+    {
+        crate::background_promotion::TickOutcome::Promoted
+    } else {
+        crate::background_promotion::TickOutcome::Monitoring
+    };
+    Ok(PromotionFlightResult {
+        config: final_config,
+        outcome,
+    })
 }
 
 pub(crate) async fn promote_consented_install_inner(
@@ -2319,6 +2960,9 @@ async fn promote_consented_install_once_with_gate(
     enforce_background_gate: bool,
 ) -> Result<PromotionFlightResult, String> {
     crate::app_shutdown::ensure_not_shutting_down(app)?;
+    if let Some(reason) = update_fence_block(state).await {
+        return Err(reason);
+    }
     let (ram_gb, logical_cores) = tokio::task::spawn_blocking(|| {
         let hw = cached_hardware();
         (hw.ram_gb, hw.cpu_cores)
@@ -2338,13 +2982,18 @@ async fn promote_consented_install_once_with_gate(
     }
     let tier = tier_for_ram_gb(ram_gb);
     let cancel_watch = state.startup_retry_cancel.subscribe();
-    let closing_block = || crate::app_shutdown::launch_block_for_app(app);
+    let coord_cancel = global_model_verification().subscribe_cancel();
+    let fallback_coord_cancel = coord_cancel.clone();
+    let update_gate = update_fence_gate_for(state);
+    let fallback_update_gate = update_gate.clone();
+    let closing_block = || launch_or_update_block_for_app(app, state);
     let ctx = ModelPrepContext {
         state,
         coordinator: global_model_verification(),
         ram_gb,
         logical_cores,
         cancel_watch: &cancel_watch,
+        coord_cancel,
     };
     let prep = reconcile_startup_model_prep_with(
         &ctx,
@@ -2353,18 +3002,22 @@ async fn promote_consented_install_once_with_gate(
         |cfg| {
             let app = app.clone();
             let cancel_watch = cancel_watch.clone();
+            let coord_cancel = fallback_coord_cancel;
+            let update_gate = fallback_update_gate;
             async move {
-                let closing_inner = || crate::app_shutdown::launch_block_for_app(&app);
-                match existing_model_for_tier_owned(
+                let closing_inner = || launch_or_update_block_for_app(&app, state);
+                match existing_model_for_tier_owned_with_cancel(
                     tier,
                     global_model_verification(),
                     &cancel_watch,
+                    &coord_cancel,
+                    Some(&update_gate),
                     &closing_inner,
                 )
                 .await?
                 {
                     ExistingModelLookup::Found(path) => {
-                        return Ok(FallbackModelResult::Ready(path))
+                        return Ok(FallbackModelResult::Ready(path));
                     }
                     ExistingModelLookup::Cancelled => return Ok(FallbackModelResult::Cancelled),
                     ExistingModelLookup::NotFound => {}
@@ -2384,42 +3037,44 @@ async fn promote_consented_install_once_with_gate(
                 if let Some(reason) = closing_inner() {
                     return Err(reason);
                 }
-                if cancel_watch.has_changed().unwrap_or(true) {
+                if let Some(reason) = update_fence_block(state).await {
+                    return Err(reason);
+                }
+                if cancel_watch.has_changed().unwrap_or(true)
+                    || coord_cancel.has_changed().unwrap_or(true)
+                {
                     return Ok(FallbackModelResult::Cancelled);
                 }
-                let downloaded = download_model(app.clone(), tier.to_string()).await?;
-                Ok(FallbackModelResult::Ready(downloaded))
+                let app_for_block = app.clone();
+                let shutdown_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> =
+                    std::sync::Arc::new(move || {
+                        crate::app_shutdown::launch_block_for_app(&app_for_block)
+                    });
+                match download_model_owned(
+                    &app,
+                    tier,
+                    global_model_verification(),
+                    &cancel_watch,
+                    &coord_cancel,
+                    shutdown_block,
+                    Some(update_gate),
+                )
+                .await?
+                {
+                    OwnedModelDownload::Ready(downloaded) => {
+                        Ok(FallbackModelResult::Ready(downloaded))
+                    }
+                    OwnedModelDownload::Cancelled => Ok(FallbackModelResult::Cancelled),
+                }
             }
         },
     )
     .await?;
 
-    match prep {
-        StartupModelPrepOutcome::NoWork | StartupModelPrepOutcome::VerifiedSavedSelection => {
-            reconcile_running_compute(app, state, RestartTarget::RunningObserver).await?;
-            Ok(PromotionFlightResult {
-                config: current_config(state).await,
-                outcome: crate::background_promotion::TickOutcome::Promoted,
-            })
-        }
-        StartupModelPrepOutcome::RestoredLegacyCandidate(promoted)
-        | StartupModelPrepOutcome::PromotedFromFallback(promoted) => {
-            reconcile_running_compute(app, state, RestartTarget::RunningNode).await?;
-            Ok(PromotionFlightResult {
-                config: promoted,
-                outcome: crate::background_promotion::TickOutcome::Promoted,
-            })
-        }
-        StartupModelPrepOutcome::Deferred(reason) => Ok(PromotionFlightResult {
-            config: current_config(state).await,
-            outcome: crate::background_promotion::TickOutcome::Skipped(reason),
-        }),
-        StartupModelPrepOutcome::SkippedBecauseStateChanged => Ok(PromotionFlightResult {
-            config: current_config(state).await,
-            outcome: crate::background_promotion::TickOutcome::Monitoring,
-        }),
-        StartupModelPrepOutcome::Cancelled => Err(PROMOTION_INTERRUPTED.to_string()),
-    }
+    finalize_startup_model_prep_with(&ctx, &closing_block, prep, |flight_cancel, target| {
+        restart_node_transaction(app, state, flight_cancel, target)
+    })
+    .await
 }
 
 async fn reconcile_running_compute(
@@ -2481,49 +3136,115 @@ pub(crate) fn startup_promotion_skip_reason(
         .map(|needed_bytes| crate::background_promotion::SkipReason::DiskFull { needed_bytes })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedModelProbe {
+    Available,
+    Absent,
+    Aborted,
+}
+
+fn path_matches_model_metadata(path: &Path, spec: &ModelTierSpec) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !is_symlink_or_reparse(&metadata)
+        && metadata.file_type().is_file()
+        && metadata.len() == spec.size_bytes
+}
+
+fn diagnostic_cached_model_metadata_probe(
+    tier: &str,
+    home: &Path,
+    pending: Option<&crate::legacy_upgrade::PendingModelVerification>,
+) -> CachedModelProbe {
+    let Some(spec) = tier_spec(tier) else {
+        return CachedModelProbe::Absent;
+    };
+    if let Some(crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
+        candidate_path,
+    }) = pending
+    {
+        if path_matches_model_metadata(candidate_path, spec) {
+            return CachedModelProbe::Available;
+        }
+    }
+    for candidate in existing_model_candidates_for_tier(tier, home) {
+        if path_matches_model_metadata(&candidate, spec) {
+            return CachedModelProbe::Available;
+        }
+    }
+    CachedModelProbe::Absent
+}
+
 async fn cached_model_verified_for_tier_owned(
     app: &AppHandle,
     state: &AppState,
     tier: &str,
-) -> bool {
+) -> CachedModelProbe {
     let cancel_watch = state.startup_retry_cancel.subscribe();
-    let closing_block = || crate::app_shutdown::launch_block_for_app(app);
+    let coord_cancel = global_model_verification().subscribe_cancel();
+    let update_gate = update_fence_gate_for(state);
+    let closing_block = || launch_or_update_block_for_app(app, state);
+    if closing_block().is_some() || update_fence_block(state).await.is_some() {
+        return CachedModelProbe::Aborted;
+    }
     if let Some(crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
         candidate_path,
     }) = global_model_verification().pending()
     {
-        if let Ok(ModelVerifyOutcome::Verified) = global_model_verification()
-            .run_blocking_verification(&cancel_watch, &closing_block, move |cancel| {
-                verify_pinned_standard_model_cancellable(candidate_path, cancel)
-            })
+        match global_model_verification()
+            .run_blocking_verification_with_cancel(
+                &cancel_watch,
+                &coord_cancel,
+                Some(&update_gate),
+                &closing_block,
+                move |cancel| verify_pinned_standard_model_cancellable(candidate_path, cancel),
+            )
             .await
         {
-            return true;
+            Ok(ModelVerifyOutcome::Verified) => return CachedModelProbe::Available,
+            Ok(ModelVerifyOutcome::Invalid) => {}
+            Ok(ModelVerifyOutcome::Cancelled) | Err(_) => return CachedModelProbe::Aborted,
         }
     }
-    matches!(
-        existing_model_for_tier_owned(
-            tier,
-            global_model_verification(),
-            &cancel_watch,
-            &closing_block,
-        )
-        .await,
-        Ok(ExistingModelLookup::Found(_))
+    match existing_model_for_tier_owned_with_cancel(
+        tier,
+        global_model_verification(),
+        &cancel_watch,
+        &coord_cancel,
+        Some(&update_gate),
+        &closing_block,
     )
+    .await
+    {
+        Ok(ExistingModelLookup::Found(_)) => CachedModelProbe::Available,
+        Ok(ExistingModelLookup::NotFound) => CachedModelProbe::Absent,
+        Ok(ExistingModelLookup::Cancelled) | Err(_) => CachedModelProbe::Aborted,
+    }
 }
 
 pub(crate) async fn promote_consented_install_on_startup(app: &AppHandle, state: &AppState) {
     if crate::app_shutdown::is_shutdown_active(app)
         || global_model_verification().is_startup_activation_persist_blocked()
+        || update_fence_admission_block(state).is_some()
     {
+        return;
+    }
+    let (running_as_observer, update_fenced) = {
+        let node = state.node.lock().await;
+        let fence_reason = node.refuse_start_during_update().err();
+        if fence_reason.is_some() {
+            update_fence_gate_for(state).sync_reason(fence_reason.clone());
+        }
+        (node.running_as_observer(), fence_reason.is_some())
+    };
+    if update_fenced {
         return;
     }
     let config = current_config(state).await;
     let ram_gb = tokio::task::spawn_blocking(|| cached_hardware().ram_gb)
         .await
         .unwrap_or(0);
-    let running_as_observer = state.node.lock().await.running_as_observer();
     let has_pending_verification = global_model_verification().pending().is_some();
     if !has_pending_verification {
         match compute_reconcile_action(&config, ram_gb, running_as_observer) {
@@ -2646,18 +3367,16 @@ pub async fn accept_compute_prompt(
     let logical_cores = tokio::task::spawn_blocking(|| cached_hardware().cpu_cores)
         .await
         .unwrap_or(0);
-    let saved = update_stored_config_with_closing(
+    let home = paths::home_dir();
+    update_stored_config_and_recover_activation_with(
         &state,
+        global_model_verification(),
+        &home,
         crate::app_shutdown::is_shutdown_active(&app),
+        false,
         |config| turn_on_compute(config, logical_cores),
     )
-    .await?;
-    recover_startup_activation_persist_block_after_explicit_save(
-        global_model_verification(),
-        &saved,
-        &paths::home_dir(),
-    );
-    Ok(saved)
+    .await
 }
 
 #[tauri::command]
@@ -2699,7 +3418,11 @@ pub async fn reset_peer_state(
     state: State<'_, AppState>,
 ) -> CmdResult<ResetPeerStateResult> {
     crate::app_shutdown::ensure_not_shutting_down(&app)?;
+    if let Some(reason) = update_fence_admission_block(&state) {
+        return Err(reason);
+    }
     state.cancel_startup_retry();
+    global_model_verification().cancel_active_and_drain().await;
     let cancel_watch = state.startup_retry_cancel.subscribe();
     require_data_migration_ready(&state).await?;
     let (cfg, mut recovery_phrase, persisted_address) = {
@@ -2752,14 +3475,32 @@ pub async fn reset_peer_state(
     .map_err(|failure| failure.to_string())?;
     ensure_binary_inner(&app).await?;
     let mut node = state.node.lock().await;
-    ensure_launch_permitted(
+    node.refuse_start_during_update()?;
+    let node_ref = &mut *node;
+    let validator_keyfile_ref = &validator_keyfile;
+    let resources_ref = &resources;
+    with_current_launch_config_checked(
+        &state.store,
         &cancel_watch,
-        crate::app_shutdown::launch_block_for_app(&app),
+        || crate::app_shutdown::launch_block_for_app(&app),
+        &cfg.data_dir,
+        &persisted_address,
+        |launch_cfg| async move {
+            let launch_cfg = effective_launch_config_for_pending_verification(launch_cfg);
+            node_ref
+                .start(
+                    &launch_cfg,
+                    validator_keyfile_ref,
+                    resources_ref,
+                    lifecycle_lock,
+                )
+                .await
+                .map_err(map_err)?;
+            Ok(())
+        },
     )
+    .await
     .map_err(|failure| failure.to_string())?;
-    node.start(&cfg, &validator_keyfile, &resources, lifecycle_lock)
-        .await
-        .map_err(map_err)?;
 
     Ok(ResetPeerStateResult {
         removed_path: peers_path.display().to_string(),
@@ -5179,34 +5920,69 @@ fn model_download_lock_path(target: &Path) -> PathBuf {
     target.with_extension("download.lock")
 }
 
+const MODEL_DOWNLOAD_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn open_exclusive_lock_file(
+    lock_path: &Path,
+    label: &'static str,
+) -> Result<std::fs::File, String> {
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            return Err(format!(
+                "refusing {label} lock that is not a regular file: {}",
+                lock_path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("inspect {}: {}", lock_path.display(), error)),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+        .open(lock_path)
+        .map_err(|error| format!("open {}: {}", lock_path.display(), error))
+}
+
+fn is_lock_contended(error: &std::io::Error) -> bool {
+    let contended = fs2::lock_contended_error();
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || (error.raw_os_error().is_some() && error.raw_os_error() == contended.raw_os_error())
+}
+
+enum TryLockFileOutcome {
+    Acquired(std::fs::File),
+    Busy,
+}
+
+fn try_open_and_lock_exclusive_file(
+    lock_path: &Path,
+    label: &'static str,
+) -> Result<TryLockFileOutcome, String> {
+    let file = open_exclusive_lock_file(lock_path, label)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(TryLockFileOutcome::Acquired(file)),
+        Err(error) if is_lock_contended(&error) => Ok(TryLockFileOutcome::Busy),
+        Err(error) => Err(format!("lock {}: {}", lock_path.display(), error)),
+    }
+}
+
+enum CancellableLockOutcome {
+    Acquired(std::fs::File),
+    Cancelled,
+}
+
 async fn acquire_exclusive_download_lock(
     lock_path: PathBuf,
     label: &'static str,
 ) -> Result<std::fs::File, String> {
     tokio::task::spawn_blocking(move || {
-        match std::fs::symlink_metadata(&lock_path) {
-            Ok(metadata)
-                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() =>
-            {
-                return Err(format!(
-                    "refusing {label} lock that is not a regular file: {}",
-                    lock_path.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("inspect {}: {}", lock_path.display(), error)),
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(&lock_path)
-            .map_err(|error| format!("open {}: {}", lock_path.display(), error))?;
+        let file = open_exclusive_lock_file(&lock_path, label)?;
         file.lock_exclusive()
             .map_err(|error| format!("lock {}: {}", lock_path.display(), error))?;
         Ok(file)
@@ -5219,8 +5995,49 @@ async fn acquire_binary_install_lock(target: &Path) -> Result<std::fs::File, Str
     acquire_exclusive_download_lock(binary_install_lock_path(target), "arc-node install").await
 }
 
-async fn acquire_model_download_lock(target: &Path) -> Result<std::fs::File, String> {
-    acquire_exclusive_download_lock(model_download_lock_path(target), "model download").await
+async fn acquire_model_download_lock_cancellable(
+    target: &Path,
+    cancel: &OwnedDownloadCancel,
+) -> Result<CancellableLockOutcome, String> {
+    let lock_path = model_download_lock_path(target);
+    loop {
+        if let Some(signal) = cancel.signal() {
+            return match signal {
+                DownloadControlSignal::Cancelled => Ok(CancellableLockOutcome::Cancelled),
+                DownloadControlSignal::Closed(reason) => Err(reason),
+            };
+        }
+        let path_for_task = lock_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            try_open_and_lock_exclusive_file(&path_for_task, "model download")
+        })
+        .await
+        .map_err(map_err)??
+        {
+            TryLockFileOutcome::Acquired(file) => {
+                if let Some(signal) = cancel.signal() {
+                    drop(file);
+                    return match signal {
+                        DownloadControlSignal::Cancelled => Ok(CancellableLockOutcome::Cancelled),
+                        DownloadControlSignal::Closed(reason) => Err(reason),
+                    };
+                }
+                return Ok(CancellableLockOutcome::Acquired(file));
+            }
+            TryLockFileOutcome::Busy => {
+                tokio::select! {
+                    biased;
+                    signal = cancel.wait_for_signal() => {
+                        return match signal {
+                            DownloadControlSignal::Cancelled => Ok(CancellableLockOutcome::Cancelled),
+                            DownloadControlSignal::Closed(reason) => Err(reason),
+                        };
+                    }
+                    _ = tokio::time::sleep(MODEL_DOWNLOAD_LOCK_POLL_INTERVAL) => {}
+                }
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -6146,6 +6963,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn verify_model_file(path: &Path, spec: &ModelTierSpec) -> Result<bool, String> {
     Ok(matches!(
         verify_model_file_cancellable(path, spec, || false)?,
@@ -6276,10 +7094,12 @@ enum ExistingModelLookup {
     Cancelled,
 }
 
-async fn existing_model_for_tier_owned(
+async fn existing_model_for_tier_owned_with_cancel(
     tier: &str,
     coordinator: &ModelVerificationCoordinator,
     cancel_watch: &tokio::sync::watch::Receiver<()>,
+    coord_cancel: &tokio::sync::watch::Receiver<u64>,
+    update_fence: Option<&UpdateFenceGate>,
     closing_block: &(impl Fn() -> Option<String> + Sync),
 ) -> Result<ExistingModelLookup, String> {
     let Some(spec) = tier_spec(tier) else {
@@ -6289,8 +7109,14 @@ async fn existing_model_for_tier_owned(
     for candidate in existing_model_candidates_for_tier(tier, &home) {
         let verify_path = candidate.clone();
         match coordinator
-            .run_blocking_verification(cancel_watch, closing_block, move |cancel| {
-                match verify_model_file_cancellable(&verify_path, spec, || cancel.is_cancelled()) {
+            .run_blocking_verification_with_cancel(
+                cancel_watch,
+                coord_cancel,
+                update_fence,
+                closing_block,
+                move |cancel| match verify_model_file_cancellable(&verify_path, spec, || {
+                    cancel.is_cancelled()
+                }) {
                     Ok(outcome) => Ok(outcome),
                     Err(error) => {
                         tracing::warn!(
@@ -6300,8 +7126,8 @@ async fn existing_model_for_tier_owned(
                         );
                         Ok(ModelVerifyOutcome::Invalid)
                     }
-                }
-            })
+                },
+            )
             .await?
         {
             ModelVerifyOutcome::Verified => {
@@ -6317,17 +7143,35 @@ async fn existing_model_for_tier_owned(
 }
 
 #[tauri::command]
-pub async fn existing_model_for_tier(tier: String) -> CmdResult<Option<String>> {
-    let Some(spec) = tier_spec(&tier) else {
-        return Ok(None);
-    };
-    let home = paths::home_dir();
-    for candidate in existing_model_candidates_for_tier(&tier, &home) {
-        if verify_model_file_blocking(&candidate, spec).await? {
-            return Ok(Some(candidate.to_string_lossy().into_owned()));
-        }
+pub async fn existing_model_for_tier(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tier: String,
+) -> CmdResult<Option<String>> {
+    let update_gate = update_fence_gate_for(&state);
+    let closing_block = || crate::app_shutdown::launch_block_for_app(&app);
+    if let Some(reason) = closing_block() {
+        return Err(reason);
     }
-    Ok(None)
+    if let Some(reason) = update_fence_admission_block(&state) {
+        return Err(reason);
+    }
+    let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+    let coord_cancel = global_model_verification().subscribe_cancel();
+    match existing_model_for_tier_owned_with_cancel(
+        &tier,
+        global_model_verification(),
+        &cancel_watch,
+        &coord_cancel,
+        Some(&update_gate),
+        &closing_block,
+    )
+    .await?
+    {
+        ExistingModelLookup::Found(path) => Ok(Some(path)),
+        ExistingModelLookup::NotFound => Ok(None),
+        ExistingModelLookup::Cancelled => Err(PROMOTION_INTERRUPTED.to_string()),
+    }
 }
 
 const MODEL_DOWNLOAD_MAX_STALLED_ATTEMPTS: u32 = 8;
@@ -6368,6 +7212,131 @@ enum ModelAttemptFailure {
     Transient(String),
     Restart(String),
     Fatal(String),
+    Cancelled,
+    Closed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DownloadControlSignal {
+    Cancelled,
+    Closed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OwnedModelDownload {
+    Ready(String),
+    Cancelled,
+}
+
+#[derive(Clone)]
+struct OwnedDownloadCancel {
+    coordinator: ModelVerificationCoordinator,
+    cancel_watch: tokio::sync::watch::Receiver<()>,
+    coord_cancel: tokio::sync::watch::Receiver<u64>,
+    op_cancel: tokio::sync::watch::Receiver<bool>,
+    closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    update_fence: Option<UpdateFenceGate>,
+}
+
+async fn wait_update_fence_changed(rx: Option<&mut tokio::sync::watch::Receiver<Option<String>>>) {
+    match rx {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+impl OwnedDownloadCancel {
+    fn signal(&self) -> Option<DownloadControlSignal> {
+        if let Some(reason) = (self.closing_block)() {
+            return Some(DownloadControlSignal::Closed(reason));
+        }
+        if let Some(reason) = self
+            .update_fence
+            .as_ref()
+            .and_then(UpdateFenceGate::block_reason)
+        {
+            return Some(DownloadControlSignal::Closed(reason));
+        }
+        if *self.op_cancel.borrow()
+            || self.op_cancel.has_changed().is_err()
+            || self.cancel_watch.has_changed().unwrap_or(true)
+            || self.coord_cancel.has_changed().unwrap_or(true)
+        {
+            return Some(DownloadControlSignal::Cancelled);
+        }
+        None
+    }
+
+    async fn wait_for_signal(&self) -> DownloadControlSignal {
+        let mut op_cancel = self.op_cancel.clone();
+        let mut cancel_watch = self.cancel_watch.clone();
+        let mut coord_cancel = self.coord_cancel.clone();
+        let mut update_fence_rx = self.update_fence.as_ref().map(UpdateFenceGate::subscribe);
+        loop {
+            if let Some(signal) = self.signal() {
+                return signal;
+            }
+            tokio::select! {
+                biased;
+                changed = op_cancel.changed() => {
+                    if changed.is_err() || *op_cancel.borrow() {
+                        return self.signal().unwrap_or(DownloadControlSignal::Cancelled);
+                    }
+                }
+                _ = cancel_watch.changed() => {
+                    return self.signal().unwrap_or(DownloadControlSignal::Cancelled);
+                }
+                _ = coord_cancel.changed() => {
+                    return self.signal().unwrap_or(DownloadControlSignal::Cancelled);
+                }
+                _ = wait_update_fence_changed(update_fence_rx.as_mut()) => {
+                    if let Some(signal) = self.signal() {
+                        return signal;
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
+    async fn run_verify<V>(
+        &self,
+        path: PathBuf,
+        spec: &'static ModelTierSpec,
+        verify: V,
+    ) -> Result<ModelVerifyOutcome, String>
+    where
+        V: FnOnce(
+                PathBuf,
+                &'static ModelTierSpec,
+                &VerificationCancelHandle,
+            ) -> Result<ModelVerifyOutcome, String>
+            + Send
+            + 'static,
+    {
+        let closing = || (self.closing_block)();
+        self.coordinator
+            .run_blocking_verification_inner(
+                &self.cancel_watch,
+                &self.coord_cancel,
+                Some(&self.op_cancel),
+                self.update_fence.as_ref(),
+                &closing,
+                move |cancel| verify(path, spec, cancel),
+            )
+            .await
+    }
+}
+
+fn map_download_signal(signal: DownloadControlSignal) -> ModelAttemptFailure {
+    match signal {
+        DownloadControlSignal::Cancelled => ModelAttemptFailure::Cancelled,
+        DownloadControlSignal::Closed(reason) => ModelAttemptFailure::Closed(reason),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6566,8 +7535,27 @@ fn model_progress(
     }
 }
 
+trait PartialFlusher: Clone + Send + Sync + 'static {
+    fn flush_partial<'a>(
+        &'a self,
+        file: &'a mut tokio::fs::File,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'a;
+}
+
+#[derive(Clone, Copy, Default)]
+struct DirectPartialFlusher;
+
+impl PartialFlusher for DirectPartialFlusher {
+    fn flush_partial<'a>(
+        &'a self,
+        file: &'a mut tokio::fs::File,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'a {
+        file.flush()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn model_download_attempt<F>(
+async fn model_download_attempt<F, Fl>(
     client: &reqwest::Client,
     url: &str,
     partial: &Path,
@@ -6576,32 +7564,45 @@ async fn model_download_attempt<F>(
     tier: &str,
     attempt: u32,
     idle_timeout: std::time::Duration,
+    cancel: &OwnedDownloadCancel,
+    flusher: &Fl,
     rewound_to: &mut Option<u64>,
     emit: &mut F,
 ) -> Result<(), ModelAttemptFailure>
 where
     F: FnMut(ModelDownloadProgress),
+    Fl: PartialFlusher,
 {
     use tokio::io::AsyncSeekExt as _;
 
+    if let Some(signal) = cancel.signal() {
+        return Err(map_download_signal(signal));
+    }
     let mut request = client.get(url);
     if offset > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
     }
-    let mut response = match tokio::time::timeout(idle_timeout, request.send()).await {
-        Err(_) => {
-            return Err(ModelAttemptFailure::Transient(format!(
-                "the model mirror did not answer within {} s",
-                idle_timeout.as_secs()
-            )))
+    let mut response = tokio::select! {
+        biased;
+        signal = cancel.wait_for_signal() => return Err(map_download_signal(signal)),
+        answered = tokio::time::timeout(idle_timeout, request.send()) => match answered {
+            Err(_) => {
+                return Err(ModelAttemptFailure::Transient(format!(
+                    "the model mirror did not answer within {} s",
+                    idle_timeout.as_secs()
+                )))
+            }
+            Ok(Err(error)) => {
+                return Err(ModelAttemptFailure::Transient(
+                    describe_model_transport_error(&error),
+                ))
+            }
+            Ok(Ok(response)) => response,
         }
-        Ok(Err(error)) => {
-            return Err(ModelAttemptFailure::Transient(
-                describe_model_transport_error(&error),
-            ))
-        }
-        Ok(Ok(response)) => response,
     };
+    if let Some(signal) = cancel.signal() {
+        return Err(map_download_signal(signal));
+    }
     let content_range = response
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
@@ -6617,6 +7618,9 @@ where
         ModelRangePlan::Complete => return Ok(()),
         ModelRangePlan::AppendFrom(start) => start,
     };
+    if let Some(signal) = cancel.signal() {
+        return Err(map_download_signal(signal));
+    }
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .truncate(false)
@@ -6632,6 +7636,9 @@ where
     file.seek(std::io::SeekFrom::Start(start))
         .await
         .map_err(|error| model_write_failure(partial, error))?;
+    if let Some(signal) = cancel.signal() {
+        return Err(map_download_signal(signal));
+    }
 
     let mut written = start;
     emit(ModelDownloadProgress {
@@ -6642,20 +7649,24 @@ where
     let mut last_emit = std::time::Instant::now();
     let streamed: Result<(), ModelAttemptFailure> = async {
         loop {
-            let chunk = match tokio::time::timeout(idle_timeout, response.chunk()).await {
-                Err(_) => {
-                    return Err(ModelAttemptFailure::Transient(format!(
-                        "no data from the model mirror for {} s",
-                        idle_timeout.as_secs()
-                    )))
+            let chunk = tokio::select! {
+                biased;
+                signal = cancel.wait_for_signal() => return Err(map_download_signal(signal)),
+                next_chunk = tokio::time::timeout(idle_timeout, response.chunk()) => match next_chunk {
+                    Err(_) => {
+                        return Err(ModelAttemptFailure::Transient(format!(
+                            "no data from the model mirror for {} s",
+                            idle_timeout.as_secs()
+                        )))
+                    }
+                    Ok(Err(error)) => {
+                        return Err(ModelAttemptFailure::Transient(
+                            describe_model_transport_error(&error),
+                        ))
+                    }
+                    Ok(Ok(None)) => return Ok(()),
+                    Ok(Ok(Some(chunk))) => chunk,
                 }
-                Ok(Err(error)) => {
-                    return Err(ModelAttemptFailure::Transient(
-                        describe_model_transport_error(&error),
-                    ))
-                }
-                Ok(Ok(None)) => return Ok(()),
-                Ok(Ok(Some(chunk))) => chunk,
             };
             let next = written.saturating_add(chunk.len() as u64);
             if next > total {
@@ -6678,7 +7689,8 @@ where
         }
     }
     .await;
-    let flushed = file.flush().await;
+    drop(response);
+    let flushed = flusher.flush_partial(&mut file).await;
     streamed?;
     flushed.map_err(|error| model_write_failure(partial, error))?;
     file.sync_all()
@@ -6699,28 +7711,43 @@ where
     Ok(())
 }
 
-async fn download_model_resumable<F>(
+async fn download_model_resumable_cancellable<F, Fl>(
     client: &reqwest::Client,
-    url: &str,
+    spec: &'static ModelTierSpec,
     partial: &Path,
-    total: u64,
-    tier: &str,
     policy: ModelDownloadPolicy,
+    cancel: &OwnedDownloadCancel,
+    flusher: &Fl,
     emit: &mut F,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: FnMut(ModelDownloadProgress),
+    Fl: PartialFlusher,
 {
+    let total = spec.size_bytes;
+    let tier = spec.id;
     let mut attempt: u32 = 0;
     let mut stalled: u32 = 0;
     let mut restarts: u32 = 0;
     let mut restart = false;
     loop {
+        if let Some(signal) = cancel.signal() {
+            return match signal {
+                DownloadControlSignal::Cancelled => Ok(false),
+                DownloadControlSignal::Closed(reason) => Err(reason),
+            };
+        }
         attempt = attempt.saturating_add(1);
         let offset = prepare_model_partial(partial, total, restart).await?;
         restart = false;
+        if let Some(signal) = cancel.signal() {
+            return match signal {
+                DownloadControlSignal::Cancelled => Ok(false),
+                DownloadControlSignal::Closed(reason) => Err(reason),
+            };
+        }
         if offset == total {
-            return Ok(());
+            return Ok(true);
         }
         emit(ModelDownloadProgress {
             resumed_from_bytes: offset,
@@ -6730,24 +7757,28 @@ where
         let mut rewound_to = None;
         let failure = match model_download_attempt(
             client,
-            url,
+            spec.url,
             partial,
             offset,
             total,
             tier,
             attempt,
             policy.idle_timeout,
+            cancel,
+            flusher,
             &mut rewound_to,
             emit,
         )
         .await
         {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(true),
             Err(failure) => failure,
         };
-        let saved = model_partial_len(partial).await;
         let reason = match failure {
+            ModelAttemptFailure::Cancelled => return Ok(false),
+            ModelAttemptFailure::Closed(reason) => return Err(reason),
             ModelAttemptFailure::Fatal(reason) => {
+                let saved = model_partial_len(partial).await;
                 return Err(format!(
                     "Model download stopped: {reason}. {} of {} is saved and the next download resumes from there.",
                     format_gb(saved),
@@ -6760,6 +7791,7 @@ where
             }
             ModelAttemptFailure::Transient(reason) => reason,
         };
+        let saved = model_partial_len(partial).await;
         let reason = match rewound_to {
             Some(start) => format!(
                 "the model mirror restarted from byte {start} instead of resuming at byte {offset} ({reason})"
@@ -6794,7 +7826,16 @@ where
             message: Some(reason),
             ..model_progress(tier, "retrying", saved, total)
         });
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            biased;
+            signal = cancel.wait_for_signal() => {
+                return match signal {
+                    DownloadControlSignal::Cancelled => Ok(false),
+                    DownloadControlSignal::Closed(reason) => Err(reason),
+                };
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
 }
 
@@ -6838,28 +7879,62 @@ async fn background_download_space_needed(tier: &str) -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BackgroundFactsState {
+    closing: bool,
+    update_fenced: bool,
+    running_as_observer: bool,
+    diagnostic_only: bool,
+}
+
+fn background_monitor_facts() -> crate::background_promotion::PromotionFacts {
+    crate::background_promotion::PromotionFacts {
+        need: PromotionNeed::Ready,
+        model_unavailable: false,
+        model_fits: true,
+        running_as_observer: false,
+        cached_model_ready: false,
+        disk_space_needed: None,
+    }
+}
+
 async fn background_promotion_facts_with<CachedFn, CachedFut, DiskFn, DiskFut>(
     ctx: &ModelPrepContext<'_>,
     home: &Path,
-    closing: bool,
-    running_as_observer: bool,
-    cached_model_ready_for: CachedFn,
+    facts_state: BackgroundFactsState,
+    cached_model_probe_for: CachedFn,
     disk_space_needed_for: DiskFn,
 ) -> crate::background_promotion::PromotionFacts
 where
-    CachedFn: FnOnce(&'static str) -> CachedFut,
-    CachedFut: std::future::Future<Output = bool>,
+    CachedFn: FnOnce(&'static str, Option<u64>) -> CachedFut,
+    CachedFut: std::future::Future<Output = CachedModelProbe>,
     DiskFn: FnOnce(&'static str) -> DiskFut,
     DiskFut: std::future::Future<Output = Option<u64>>,
 {
+    if facts_state.closing
+        || facts_state.update_fenced
+        || update_fence_admission_block(ctx.state).is_some()
+    {
+        return background_monitor_facts();
+    }
     if ctx.coordinator.is_startup_activation_persist_blocked() {
+        if facts_state.diagnostic_only {
+            return crate::background_promotion::PromotionFacts {
+                need: PromotionNeed::NoConsent,
+                model_unavailable: false,
+                model_fits: false,
+                running_as_observer: facts_state.running_as_observer,
+                cached_model_ready: false,
+                disk_space_needed: None,
+            };
+        }
         if let Err(error) = retry_startup_activation_if_blocked_with(
             ctx.state,
             ctx.coordinator,
             home,
             ctx.ram_gb,
             ctx.logical_cores,
-            closing,
+            facts_state.closing,
         )
         .await
         {
@@ -6871,11 +7946,14 @@ where
                 need: PromotionNeed::NoConsent,
                 model_unavailable: false,
                 model_fits: false,
-                running_as_observer,
+                running_as_observer: facts_state.running_as_observer,
                 cached_model_ready: false,
                 disk_space_needed: None,
             };
         }
+    }
+    if update_fence_admission_block(ctx.state).is_some() {
+        return background_monitor_facts();
     }
     let config = current_config(ctx.state).await;
     let need = promotion_need(&config, ctx.ram_gb);
@@ -6883,21 +7961,37 @@ where
     let model_unavailable = need == PromotionNeed::Ready
         && crate::node_manager::configured_model_unavailable(&config).is_some();
     let wants_download = need == PromotionNeed::Promote || model_unavailable;
-    let cached_model_ready = if wants_download {
-        cached_model_ready_for(tier).await
-    } else {
-        false
-    };
-    let disk_space_needed = if wants_download && !cached_model_ready {
+    let mut disk_space_needed = if wants_download {
+        if update_fence_admission_block(ctx.state).is_some() {
+            return background_monitor_facts();
+        }
         disk_space_needed_for(tier).await
     } else {
         None
     };
+    let cached_model_ready = if wants_download {
+        if update_fence_admission_block(ctx.state).is_some() {
+            return background_monitor_facts();
+        }
+        match cached_model_probe_for(tier, disk_space_needed).await {
+            CachedModelProbe::Available => {
+                disk_space_needed = None;
+                true
+            }
+            CachedModelProbe::Absent => false,
+            CachedModelProbe::Aborted => return background_monitor_facts(),
+        }
+    } else {
+        false
+    };
+    if update_fence_admission_block(ctx.state).is_some() {
+        return background_monitor_facts();
+    }
     crate::background_promotion::PromotionFacts {
         need,
         model_unavailable,
         model_fits: tier != "none",
-        running_as_observer,
+        running_as_observer: facts_state.running_as_observer,
         cached_model_ready,
         disk_space_needed,
     }
@@ -6908,15 +8002,33 @@ pub(crate) struct BackgroundPromotionEnv<'a> {
     pub state: &'a AppState,
 }
 
-impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
-    async fn facts(&self) -> crate::background_promotion::PromotionFacts {
+impl BackgroundPromotionEnv<'_> {
+    async fn snapshot_facts_inputs(&self) -> (u64, u32, bool, bool) {
         let (ram_gb, logical_cores) = tokio::task::spawn_blocking(|| {
             let hw = cached_hardware();
             (hw.ram_gb, hw.cpu_cores)
         })
         .await
         .unwrap_or((0, 0));
-        let running_as_observer = self.state.node.lock().await.running_as_observer();
+        if update_fence_gate_for(self.state).block_reason().is_some() {
+            return (ram_gb, logical_cores, false, true);
+        }
+        let (running_as_observer, update_fenced) = {
+            let node = self.state.node.lock().await;
+            let fence_reason = node.refuse_start_during_update().err();
+            if fence_reason.is_some() {
+                update_fence_gate_for(self.state).sync_reason(fence_reason.clone());
+            }
+            (node.running_as_observer(), fence_reason.is_some())
+        };
+        (ram_gb, logical_cores, running_as_observer, update_fenced)
+    }
+}
+
+impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
+    async fn facts(&self) -> crate::background_promotion::PromotionFacts {
+        let (ram_gb, logical_cores, running_as_observer, update_fenced) =
+            self.snapshot_facts_inputs().await;
         let cancel_watch = self.state.startup_retry_cancel.subscribe();
         let ctx = ModelPrepContext {
             state: self.state,
@@ -6924,15 +8036,67 @@ impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
             ram_gb,
             logical_cores,
             cancel_watch: &cancel_watch,
+            coord_cancel: global_model_verification().subscribe_cancel(),
         };
         let home = paths::home_dir();
         let closing = crate::app_shutdown::is_shutdown_active(self.app);
+        let facts_state = BackgroundFactsState {
+            closing,
+            update_fenced,
+            running_as_observer,
+            diagnostic_only: false,
+        };
         background_promotion_facts_with(
             &ctx,
             &home,
+            facts_state,
+            |tier, disk_space_needed| async move {
+                let download_gated = disk_space_needed.is_some()
+                    || crate::background_promotion::download_gate(
+                        crate::background_promotion::Trigger::Background,
+                        &crate::background_promotion::SystemConditions,
+                    )
+                    .is_err();
+                if download_gated {
+                    cached_model_verified_for_tier_owned(self.app, self.state, tier).await
+                } else {
+                    CachedModelProbe::Absent
+                }
+            },
+            background_download_space_needed,
+        )
+        .await
+    }
+
+    async fn diagnostic_facts(&self) -> crate::background_promotion::PromotionFacts {
+        let (ram_gb, logical_cores, running_as_observer, update_fenced) =
+            self.snapshot_facts_inputs().await;
+        let cancel_watch = self.state.startup_retry_cancel.subscribe();
+        let ctx = ModelPrepContext {
+            state: self.state,
+            coordinator: global_model_verification(),
+            ram_gb,
+            logical_cores,
+            cancel_watch: &cancel_watch,
+            coord_cancel: global_model_verification().subscribe_cancel(),
+        };
+        let home = paths::home_dir();
+        let home_for_probe = home.clone();
+        let closing = crate::app_shutdown::is_shutdown_active(self.app);
+        let facts_state = BackgroundFactsState {
             closing,
+            update_fenced,
             running_as_observer,
-            |tier| cached_model_verified_for_tier_owned(self.app, self.state, tier),
+            diagnostic_only: true,
+        };
+        background_promotion_facts_with(
+            &ctx,
+            &home,
+            facts_state,
+            |tier, _disk_space_needed| async move {
+                let pending = global_model_verification().pending();
+                diagnostic_cached_model_metadata_probe(tier, &home_for_probe, pending.as_ref())
+            },
             background_download_space_needed,
         )
         .await
@@ -6948,16 +8112,285 @@ impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
     }
 }
 
-async fn verify_model_file_blocking(
-    path: &Path,
+fn verify_model_for_download(
+    path: PathBuf,
     spec: &'static ModelTierSpec,
-) -> Result<bool, String> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || verify_model_file(&path, spec))
-        .await
-        .map_err(map_err)?
+    cancel: &VerificationCancelHandle,
+) -> Result<ModelVerifyOutcome, String> {
+    verify_model_file_cancellable(&path, spec, || cancel.is_cancelled())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_verified_model_download_inner<F, VerifyFn, Fl>(
+    client: reqwest::Client,
+    spec: &'static ModelTierSpec,
+    target: PathBuf,
+    policy: ModelDownloadPolicy,
+    cancel: OwnedDownloadCancel,
+    verify_file: VerifyFn,
+    flusher: Fl,
+    mut emit: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(ModelDownloadProgress) + Send + 'static,
+    VerifyFn: Fn(
+            PathBuf,
+            &'static ModelTierSpec,
+            &VerificationCancelHandle,
+        ) -> Result<ModelVerifyOutcome, String>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    Fl: PartialFlusher,
+{
+    if let Some(signal) = cancel.signal() {
+        return match signal {
+            DownloadControlSignal::Cancelled => Ok(None),
+            DownloadControlSignal::Closed(reason) => Err(reason),
+        };
+    }
+    if let Some(parent) = target.parent() {
+        let parent = parent.to_path_buf();
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&parent).map_err(map_err))
+            .await
+            .map_err(map_err)??;
+    }
+    let _download_guard = match acquire_model_download_lock_cancellable(&target, &cancel).await? {
+        CancellableLockOutcome::Acquired(guard) => guard,
+        CancellableLockOutcome::Cancelled => return Ok(None),
+    };
+    if let Some(signal) = cancel.signal() {
+        return match signal {
+            DownloadControlSignal::Cancelled => Ok(None),
+            DownloadControlSignal::Closed(reason) => Err(reason),
+        };
+    }
+    cleanup_model_download_sidecars(&target)?;
+
+    let tier = spec.id;
+    match cancel
+        .run_verify(target.clone(), spec, verify_file.clone())
+        .await?
+    {
+        ModelVerifyOutcome::Verified => {
+            emit(model_progress(
+                tier,
+                "done",
+                spec.size_bytes,
+                spec.size_bytes,
+            ));
+            return Ok(Some(target.to_string_lossy().into_owned()));
+        }
+        ModelVerifyOutcome::Cancelled => return Ok(None),
+        ModelVerifyOutcome::Invalid => {}
+    }
+
+    let partial = model_partial_path(&target, spec);
+    cleanup_model_partials(&target, Some(partial.as_path()))?;
+    if let Some(signal) = cancel.signal() {
+        return match signal {
+            DownloadControlSignal::Cancelled => Ok(None),
+            DownloadControlSignal::Closed(reason) => Err(reason),
+        };
+    }
+    if let Some(shortfall) = model_disk_shortfall(&target, spec).await {
+        return Err(format!(
+            "Not enough free disk space for the model: {} is needed and {} is free in {}. Free some space and try again; anything already downloaded is kept.",
+            format_gb(shortfall.needed),
+            format_gb(shortfall.available),
+            shortfall.dir.display()
+        ));
+    }
+
+    if !download_model_resumable_cancellable(
+        &client, spec, &partial, policy, &cancel, &flusher, &mut emit,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+
+    emit(model_progress(
+        tier,
+        "verifying",
+        spec.size_bytes,
+        spec.size_bytes,
+    ));
+    match cancel
+        .run_verify(partial.clone(), spec, verify_file)
+        .await?
+    {
+        ModelVerifyOutcome::Verified => {}
+        ModelVerifyOutcome::Cancelled => return Ok(None),
+        ModelVerifyOutcome::Invalid => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(format!(
+                "The downloaded model did not match its pinned SHA-256 ({}), so it was deleted. Try the download again; if this repeats, the mirror is serving different bytes.",
+                &spec.sha256[..spec.sha256.len().min(12)]
+            ));
+        }
+    }
+
+    if let Some(signal) = cancel.signal() {
+        return match signal {
+            DownloadControlSignal::Cancelled => Ok(None),
+            DownloadControlSignal::Closed(reason) => Err(reason),
+        };
+    }
+
+    let rename_partial = partial;
+    let rename_target = target.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::rename(&rename_partial, &rename_target)
+            .map_err(|e| format!("rename to {}: {}", rename_target.display(), e))?;
+        sync_parent_best_effort(&rename_target);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(map_err)??;
+
+    emit(model_progress(
+        tier,
+        "done",
+        spec.size_bytes,
+        spec.size_bytes,
+    ));
+    Ok(Some(target.to_string_lossy().into_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_verified_model_owned_with_verifier_and_flusher<F, VerifyFn, Fl>(
+    client: reqwest::Client,
+    spec: &'static ModelTierSpec,
+    target: PathBuf,
+    policy: ModelDownloadPolicy,
+    coordinator: &ModelVerificationCoordinator,
+    cancel_watch: &tokio::sync::watch::Receiver<()>,
+    coord_cancel: &tokio::sync::watch::Receiver<u64>,
+    closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    update_fence: Option<UpdateFenceGate>,
+    verify_file: VerifyFn,
+    flusher: Fl,
+    emit: F,
+) -> Result<OwnedModelDownload, String>
+where
+    F: FnMut(ModelDownloadProgress) + Send + 'static,
+    VerifyFn: Fn(
+            PathBuf,
+            &'static ModelTierSpec,
+            &VerificationCancelHandle,
+        ) -> Result<ModelVerifyOutcome, String>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    Fl: PartialFlusher,
+{
+    match coordinator
+        .run_owned_operation(
+            cancel_watch,
+            coord_cancel,
+            closing_block,
+            update_fence,
+            move |cancel| {
+                run_verified_model_download_inner(
+                    client,
+                    spec,
+                    target,
+                    policy,
+                    cancel,
+                    verify_file,
+                    flusher,
+                    emit,
+                )
+            },
+        )
+        .await?
+    {
+        Some(path) => Ok(OwnedModelDownload::Ready(path)),
+        None => Ok(OwnedModelDownload::Cancelled),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn download_verified_model_owned_with_verifier<F, VerifyFn>(
+    client: reqwest::Client,
+    spec: &'static ModelTierSpec,
+    target: PathBuf,
+    policy: ModelDownloadPolicy,
+    coordinator: &ModelVerificationCoordinator,
+    cancel_watch: &tokio::sync::watch::Receiver<()>,
+    coord_cancel: &tokio::sync::watch::Receiver<u64>,
+    closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    update_fence: Option<UpdateFenceGate>,
+    verify_file: VerifyFn,
+    emit: F,
+) -> Result<OwnedModelDownload, String>
+where
+    F: FnMut(ModelDownloadProgress) + Send + 'static,
+    VerifyFn: Fn(
+            PathBuf,
+            &'static ModelTierSpec,
+            &VerificationCancelHandle,
+        ) -> Result<ModelVerifyOutcome, String>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    download_verified_model_owned_with_verifier_and_flusher(
+        client,
+        spec,
+        target,
+        policy,
+        coordinator,
+        cancel_watch,
+        coord_cancel,
+        closing_block,
+        update_fence,
+        verify_file,
+        DirectPartialFlusher,
+        emit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_verified_model_owned<F>(
+    client: reqwest::Client,
+    spec: &'static ModelTierSpec,
+    target: PathBuf,
+    policy: ModelDownloadPolicy,
+    coordinator: &ModelVerificationCoordinator,
+    cancel_watch: &tokio::sync::watch::Receiver<()>,
+    coord_cancel: &tokio::sync::watch::Receiver<u64>,
+    closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    update_fence: Option<UpdateFenceGate>,
+    emit: F,
+) -> Result<OwnedModelDownload, String>
+where
+    F: FnMut(ModelDownloadProgress) + Send + 'static,
+{
+    download_verified_model_owned_with_verifier_and_flusher(
+        client,
+        spec,
+        target,
+        policy,
+        coordinator,
+        cancel_watch,
+        coord_cancel,
+        closing_block,
+        update_fence,
+        verify_model_for_download,
+        DirectPartialFlusher,
+        emit,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn download_verified_model<F>(
     client: &reqwest::Client,
     spec: &'static ModelTierSpec,
@@ -6968,87 +8401,80 @@ async fn download_verified_model<F>(
 where
     F: FnMut(ModelDownloadProgress),
 {
-    let tier = spec.id;
-    if verify_model_file_blocking(target, spec).await? {
-        emit(model_progress(
-            tier,
-            "done",
-            spec.size_bytes,
-            spec.size_bytes,
-        ));
-        return Ok(target.to_string_lossy().into_owned());
-    }
-
-    let partial = model_partial_path(target, spec);
-    cleanup_model_partials(target, Some(partial.as_path()))?;
-    if let Some(shortfall) = model_disk_shortfall(target, spec).await {
-        return Err(format!(
-            "Not enough free disk space for the model: {} is needed and {} is free in {}. Free some space and try again; anything already downloaded is kept.",
-            format_gb(shortfall.needed),
-            format_gb(shortfall.available),
-            shortfall.dir.display()
-        ));
-    }
-
-    download_model_resumable(
-        client,
-        spec.url,
-        &partial,
-        spec.size_bytes,
-        tier,
+    let coordinator = ModelVerificationCoordinator::new();
+    let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+    let coord_cancel = coordinator.subscribe_cancel();
+    let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let collected_sink = std::sync::Arc::clone(&collected);
+    let outcome = download_verified_model_owned(
+        client.clone(),
+        spec,
+        target.to_path_buf(),
         policy,
-        &mut emit,
+        &coordinator,
+        &cancel_watch,
+        &coord_cancel,
+        std::sync::Arc::new(|| None),
+        None,
+        move |progress| {
+            collected_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(progress);
+        },
     )
-    .await?;
-
-    emit(model_progress(
-        tier,
-        "verifying",
-        spec.size_bytes,
-        spec.size_bytes,
-    ));
-    if !verify_model_file_blocking(&partial, spec).await? {
-        let _ = std::fs::remove_file(&partial);
-        return Err(format!(
-            "The downloaded model did not match its pinned SHA-256 ({}), so it was deleted. Try the download again; if this repeats, the mirror is serving different bytes.",
-            &spec.sha256[..spec.sha256.len().min(12)]
-        ));
+    .await;
+    for progress in collected
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+    {
+        emit(progress);
     }
-
-    std::fs::rename(&partial, target)
-        .map_err(|e| format!("rename to {}: {}", target.display(), e))?;
-    sync_parent_best_effort(target);
-
-    emit(model_progress(
-        tier,
-        "done",
-        spec.size_bytes,
-        spec.size_bytes,
-    ));
-    Ok(target.to_string_lossy().into_owned())
+    match outcome? {
+        OwnedModelDownload::Ready(path) => Ok(path),
+        OwnedModelDownload::Cancelled => Err(PROMOTION_INTERRUPTED.to_string()),
+    }
 }
 
-#[tauri::command]
-pub async fn download_model(app: AppHandle, tier: String) -> CmdResult<String> {
-    let spec = tier_spec(&tier).ok_or_else(|| format!("unknown model tier: {}", tier))?;
-    let target = model_path_for(&tier);
-
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(map_err)?;
+async fn download_model_owned(
+    app: &AppHandle,
+    tier: &str,
+    coordinator: &ModelVerificationCoordinator,
+    cancel_watch: &tokio::sync::watch::Receiver<()>,
+    coord_cancel: &tokio::sync::watch::Receiver<u64>,
+    closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    update_fence: Option<UpdateFenceGate>,
+) -> CmdResult<OwnedModelDownload> {
+    let spec = tier_spec(tier).ok_or_else(|| format!("unknown model tier: {}", tier))?;
+    if let Some(reason) = (closing_block)() {
+        return Err(reason);
     }
-    let _download_guard = acquire_model_download_lock(&target).await?;
-    cleanup_model_download_sidecars(&target)?;
-
+    if let Some(reason) = update_fence
+        .as_ref()
+        .and_then(UpdateFenceGate::block_reason)
+    {
+        return Err(reason);
+    }
+    if cancel_watch.has_changed().unwrap_or(true) || coord_cancel.has_changed().unwrap_or(true) {
+        return Ok(OwnedModelDownload::Cancelled);
+    }
+    let target = model_path_for(tier);
     let client = reqwest::Client::builder()
         .connect_timeout(MODEL_DOWNLOAD_CONNECT_TIMEOUT)
         .build()
         .map_err(map_err)?;
     let emitter = app.clone();
-    download_verified_model(
-        &client,
+    download_verified_model_owned(
+        client,
         spec,
-        &target,
+        target,
         ModelDownloadPolicy::PRODUCTION,
+        coordinator,
+        cancel_watch,
+        coord_cancel,
+        closing_block,
+        update_fence,
         move |progress| {
             let _ = emitter.emit("model-download-progress", progress);
         },
@@ -7056,23 +8482,173 @@ pub async fn download_model(app: AppHandle, tier: String) -> CmdResult<String> {
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn download_model_for_state_with<F, Fl>(
+    state: &AppState,
+    coordinator: &ModelVerificationCoordinator,
+    closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    client: reqwest::Client,
+    spec: &'static ModelTierSpec,
+    target: PathBuf,
+    policy: ModelDownloadPolicy,
+    flusher: Fl,
+    emit: F,
+) -> CmdResult<String>
+where
+    F: FnMut(ModelDownloadProgress) + Send + 'static,
+    Fl: PartialFlusher,
+{
+    if let Some(reason) = (closing_block)() {
+        return Err(reason);
+    }
+    let update_gate = update_fence_gate_for(state);
+    if let Some(reason) = update_fence_admission_block(state) {
+        return Err(reason);
+    }
+    require_settings_owner_with_closing(state, (closing_block)().is_some()).await?;
+    let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+    let coord_cancel = coordinator.subscribe_cancel();
+    match download_verified_model_owned_with_verifier_and_flusher(
+        client,
+        spec,
+        target,
+        policy,
+        coordinator,
+        &cancel_watch,
+        &coord_cancel,
+        closing_block,
+        Some(update_gate),
+        verify_model_for_download,
+        flusher,
+        emit,
+    )
+    .await?
+    {
+        OwnedModelDownload::Ready(path) => Ok(path),
+        OwnedModelDownload::Cancelled => Err(PROMOTION_INTERRUPTED.to_string()),
+    }
+}
+
 #[tauri::command]
-pub async fn remove_model(tier: String) -> CmdResult<()> {
-    let p = model_path_for(&tier);
-    if p.parent().is_none_or(|parent| !parent.exists()) {
+pub async fn download_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tier: String,
+) -> CmdResult<String> {
+    let spec = tier_spec(&tier).ok_or_else(|| format!("unknown model tier: {}", tier))?;
+    let app_for_block = app.clone();
+    let closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> =
+        std::sync::Arc::new(move || crate::app_shutdown::launch_block_for_app(&app_for_block));
+    if let Some(reason) = (closing_block)() {
+        return Err(reason);
+    }
+    if let Some(reason) = update_fence_admission_block(&state) {
+        return Err(reason);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(MODEL_DOWNLOAD_CONNECT_TIMEOUT)
+        .build()
+        .map_err(map_err)?;
+    let emitter = app.clone();
+    download_model_for_state_with(
+        &state,
+        global_model_verification(),
+        closing_block,
+        client,
+        spec,
+        model_path_for(&tier),
+        ModelDownloadPolicy::PRODUCTION,
+        DirectPartialFlusher,
+        move |progress| {
+            let _ = emitter.emit("model-download-progress", progress);
+        },
+    )
+    .await
+}
+
+async fn remove_model_for_state_with(
+    state: &AppState,
+    coordinator: &ModelVerificationCoordinator,
+    closing_block: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    target: PathBuf,
+) -> CmdResult<()> {
+    if let Some(reason) = (closing_block)() {
+        return Err(reason);
+    }
+    let update_gate = update_fence_gate_for(state);
+    if let Some(reason) = update_fence_admission_block(state) {
+        return Err(reason);
+    }
+    require_settings_owner_with_closing(state, (closing_block)().is_some()).await?;
+    coordinator.cancel_active_and_drain().await;
+    if let Some(reason) = (closing_block)() {
+        return Err(reason);
+    }
+    if let Some(reason) = update_fence_admission_block(state) {
+        return Err(reason);
+    }
+    if target.parent().is_none_or(|parent| !parent.exists()) {
         return Ok(());
     }
-    let _download_guard = acquire_model_download_lock(&p).await?;
-    if p.exists() {
-        std::fs::remove_file(&p).map_err(map_err)?;
+    let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+    let coord_cancel = coordinator.subscribe_cancel();
+    match coordinator
+        .run_owned_operation(
+            &cancel_watch,
+            &coord_cancel,
+            closing_block,
+            Some(update_gate),
+            move |cancel| async move {
+                let _download_guard =
+                    match acquire_model_download_lock_cancellable(&target, &cancel).await? {
+                        CancellableLockOutcome::Acquired(guard) => guard,
+                        CancellableLockOutcome::Cancelled => return Ok(None),
+                    };
+                if let Some(signal) = cancel.signal() {
+                    return match signal {
+                        DownloadControlSignal::Cancelled => Ok(None),
+                        DownloadControlSignal::Closed(reason) => Err(reason),
+                    };
+                }
+                let remove_target = target.clone();
+                tokio::task::spawn_blocking(move || {
+                    if remove_target.exists() {
+                        std::fs::remove_file(&remove_target).map_err(map_err)?;
+                    }
+                    let tmp = remove_target.with_extension("download");
+                    if tmp.exists() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                    cleanup_model_download_sidecars(&remove_target)?;
+                    cleanup_model_partials(&remove_target, None)?;
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(map_err)??;
+                Ok(Some(()))
+            },
+        )
+        .await?
+    {
+        Some(()) => Ok(()),
+        None => Err(PROMOTION_INTERRUPTED.to_string()),
     }
-    let tmp = p.with_extension("download");
-    if tmp.exists() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    cleanup_model_download_sidecars(&p)?;
-    cleanup_model_partials(&p, None)?;
-    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tier: String,
+) -> CmdResult<()> {
+    let app_for_block = app.clone();
+    remove_model_for_state_with(
+        &state,
+        global_model_verification(),
+        std::sync::Arc::new(move || crate::app_shutdown::launch_block_for_app(&app_for_block)),
+        model_path_for(&tier),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -7138,20 +8714,43 @@ mod model_download_tests {
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const FAST_RETRY: ModelDownloadPolicy = ModelDownloadPolicy {
+    pub(super) const FAST_RETRY: ModelDownloadPolicy = ModelDownloadPolicy {
         max_stalled_attempts: 3,
         retry_base: std::time::Duration::from_millis(5),
         retry_max: std::time::Duration::from_millis(20),
         idle_timeout: std::time::Duration::from_secs(10),
     };
 
-    fn fixture_payload() -> Vec<u8> {
+    #[derive(Clone)]
+    pub(super) struct GatedPartialFlusher {
+        pub(super) entered: Arc<tokio::sync::Notify>,
+        pub(super) release: Arc<tokio::sync::Notify>,
+        pub(super) completed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PartialFlusher for GatedPartialFlusher {
+        fn flush_partial<'a>(
+            &'a self,
+            file: &'a mut tokio::fs::File,
+        ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'a {
+            async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                let result = file.flush().await;
+                self.completed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                result
+            }
+        }
+    }
+
+    pub(super) fn fixture_payload() -> Vec<u8> {
         (0..256 * 1024u32)
             .map(|index| (index.wrapping_mul(31).wrapping_add(7) % 251) as u8)
             .collect()
     }
 
-    fn leaked_spec(url: String, genuine: &[u8]) -> &'static ModelTierSpec {
+    pub(super) fn leaked_spec(url: String, genuine: &[u8]) -> &'static ModelTierSpec {
         Box::leak(Box::new(ModelTierSpec {
             id: "standard",
             display_name: "Fixture",
@@ -7162,7 +8761,7 @@ mod model_download_tests {
     }
 
     #[derive(Clone, Copy)]
-    enum Reply {
+    pub(super) enum Reply {
         FullThenDrop { send: usize },
         Full,
         Partial,
@@ -7183,6 +8782,56 @@ mod model_download_tests {
         String::from_utf8_lossy(&head).into_owned()
     }
 
+    pub(super) async fn spawn_blocked_first_chunk_server(
+        payload: Vec<u8>,
+        first_chunk: usize,
+    ) -> (
+        String,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/llama-2-7b-chat.Q4_K_M.gguf",
+            listener.local_addr().unwrap()
+        );
+        let chunk_sent = Arc::new(tokio::sync::Notify::new());
+        let release_server = Arc::new(tokio::sync::Notify::new());
+        let sent_notify = Arc::clone(&chunk_sent);
+        let release_wait = Arc::clone(&release_server);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let _head = read_head(&mut stream).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&payload[..first_chunk]).await.unwrap();
+            stream.flush().await.unwrap();
+            sent_notify.notify_one();
+            release_wait.notified().await;
+            let _ = stream.shutdown().await;
+        });
+        (url, chunk_sent, release_server, server)
+    }
+
+    pub(super) async fn wait_for_partial_len(partial: &Path, expected_len: u64) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tokio::fs::metadata(partial)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0)
+                < expected_len
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("partial download should write expected bytes before cancellation");
+    }
+
     fn range_start(head: &str) -> Option<u64> {
         head.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
@@ -7198,7 +8847,7 @@ mod model_download_tests {
         })
     }
 
-    async fn spawn_mirror(
+    pub(super) async fn spawn_mirror(
         payload: Vec<u8>,
         replies: Vec<Reply>,
     ) -> (
@@ -7575,6 +9224,597 @@ mod model_download_tests {
         );
         assert_eq!(kept, &payload[..kept.len()]);
         assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn owned_download_cancels_mid_stream_preserving_partial_bytes_for_resume() {
+        let payload = fixture_payload();
+        let first_chunk = 64 * 1024usize;
+        let (url, chunk_sent, release_server, server) =
+            spawn_blocked_first_chunk_server(payload.clone(), first_chunk).await;
+
+        let spec = leaked_spec(url, &payload);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("standard.gguf");
+        let partial = model_partial_path(&target, spec);
+        let coordinator = Arc::new(ModelVerificationCoordinator::new());
+
+        let task_coord = Arc::clone(&coordinator);
+        let task_target = target.clone();
+        let download = tokio::spawn(async move {
+            let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+            let coord_cancel = task_coord.subscribe_cancel();
+            download_verified_model_owned(
+                reqwest::Client::new(),
+                spec,
+                task_target,
+                FAST_RETRY,
+                &task_coord,
+                &cancel_watch,
+                &coord_cancel,
+                Arc::new(|| None),
+                None,
+                |_| {},
+            )
+            .await
+        });
+
+        chunk_sent.notified().await;
+        wait_for_partial_len(&partial, first_chunk as u64).await;
+
+        coordinator.cancel_current();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), download)
+            .await
+            .expect("owned download must cancel promptly without waiting for idle timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, OwnedModelDownload::Cancelled);
+        assert_eq!(coordinator.active_operation_count(), 0);
+        release_server.notify_one();
+        server.await.unwrap();
+
+        assert!(!target.exists());
+        let saved_bytes = std::fs::read(&partial).unwrap();
+        assert_eq!(saved_bytes.len(), first_chunk);
+        assert_eq!(saved_bytes, &payload[..first_chunk]);
+
+        let (resume_url, ranges, resume_server) =
+            spawn_mirror(payload.clone(), vec![Reply::Partial]).await;
+        let resume_spec = leaked_spec(resume_url, &payload);
+        let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+        let coord_cancel = coordinator.subscribe_cancel();
+        let resumed = download_verified_model_owned(
+            reqwest::Client::new(),
+            resume_spec,
+            target.clone(),
+            FAST_RETRY,
+            &coordinator,
+            &cancel_watch,
+            &coord_cancel,
+            Arc::new(|| None),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        resume_server.await.unwrap();
+
+        assert_eq!(
+            resumed,
+            OwnedModelDownload::Ready(target.to_string_lossy().into_owned())
+        );
+        assert_eq!(*ranges.lock().unwrap(), vec![Some(first_chunk as u64)]);
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+        assert!(!partial.exists());
+    }
+
+    #[tokio::test]
+    async fn owned_download_post_download_verification_is_owned_and_drained_preserving_partial() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let payload = fixture_payload();
+        let (url, _ranges, server) = spawn_mirror(payload.clone(), vec![Reply::Full]).await;
+        let spec = leaked_spec(url, &payload);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("standard.gguf");
+        let partial = model_partial_path(&target, spec);
+        let coordinator = Arc::new(ModelVerificationCoordinator::new());
+
+        let entered_verify = Arc::new(tokio::sync::Notify::new());
+        let cancelled_seen = Arc::new(tokio::sync::Notify::new());
+        let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel::<()>();
+        let allow_exit_rx = Arc::new(StdMutex::new(allow_exit_rx));
+        let thread_exited = Arc::new(AtomicBool::new(false));
+
+        let verifier = {
+            let partial_expected = partial.clone();
+            let entered = Arc::clone(&entered_verify);
+            let cancelled = Arc::clone(&cancelled_seen);
+            let allow_exit_rx = Arc::clone(&allow_exit_rx);
+            let exited = Arc::clone(&thread_exited);
+            move |path: PathBuf,
+                  _spec: &'static ModelTierSpec,
+                  cancel: &VerificationCancelHandle|
+                  -> Result<ModelVerifyOutcome, String> {
+                if path != partial_expected {
+                    return Ok(ModelVerifyOutcome::Invalid);
+                }
+                entered.notify_one();
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                cancelled.notify_one();
+                allow_exit_rx.lock().unwrap().recv().unwrap();
+                exited.store(true, Ordering::SeqCst);
+                Ok(ModelVerifyOutcome::Cancelled)
+            }
+        };
+
+        let task_coord = Arc::clone(&coordinator);
+        let task_target = target.clone();
+        let download = tokio::spawn(async move {
+            let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+            let coord_cancel = task_coord.subscribe_cancel();
+            download_verified_model_owned_with_verifier(
+                reqwest::Client::new(),
+                spec,
+                task_target,
+                FAST_RETRY,
+                &task_coord,
+                &cancel_watch,
+                &coord_cancel,
+                Arc::new(|| None),
+                None,
+                verifier,
+                |_| {},
+            )
+            .await
+        });
+
+        entered_verify.notified().await;
+        assert_eq!(coordinator.active_count(), 1);
+        assert_eq!(coordinator.active_operation_count(), 1);
+        assert!(!thread_exited.load(Ordering::SeqCst));
+
+        let drain_coord = Arc::clone(&coordinator);
+        let drain = tokio::spawn(async move {
+            drain_coord.cancel_active_and_drain().await;
+        });
+
+        cancelled_seen.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !drain.is_finished(),
+            "cancel_active_and_drain must stay pending until post-download verification exits"
+        );
+        assert!(!thread_exited.load(Ordering::SeqCst));
+
+        allow_exit_tx.send(()).unwrap();
+        drain.await.unwrap();
+        assert!(thread_exited.load(Ordering::SeqCst));
+        assert_eq!(coordinator.active_count(), 0);
+        assert_eq!(coordinator.active_operation_count(), 0);
+
+        let outcome = download.await.unwrap().unwrap();
+        server.await.unwrap();
+        assert_eq!(outcome, OwnedModelDownload::Cancelled);
+        assert!(!target.exists());
+        assert!(
+            partial.exists(),
+            "cancelled post-download verification must keep the partial file for resume"
+        );
+        assert_eq!(std::fs::read(&partial).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn cancel_active_and_drain_waits_for_blocked_stream_flush_and_lock_release_including_dropped_caller(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let payload = fixture_payload();
+        let first_chunk = 64 * 1024usize;
+
+        {
+            let (url, chunk_sent, release_server, server) =
+                spawn_blocked_first_chunk_server(payload.clone(), first_chunk).await;
+            let spec = leaked_spec(url, &payload);
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("standard.gguf");
+            let partial = model_partial_path(&target, spec);
+            let lock_path = model_download_lock_path(&target);
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+
+            let flush_entered = Arc::new(tokio::sync::Notify::new());
+            let flush_release = Arc::new(tokio::sync::Notify::new());
+            let flush_completed = Arc::new(AtomicBool::new(false));
+            let flusher = GatedPartialFlusher {
+                entered: Arc::clone(&flush_entered),
+                release: Arc::clone(&flush_release),
+                completed: Arc::clone(&flush_completed),
+            };
+
+            let task_coord = Arc::clone(&coordinator);
+            let task_target = target.clone();
+            let download = tokio::spawn(async move {
+                let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+                let coord_cancel = task_coord.subscribe_cancel();
+                download_verified_model_owned_with_verifier_and_flusher(
+                    reqwest::Client::new(),
+                    spec,
+                    task_target,
+                    FAST_RETRY,
+                    &task_coord,
+                    &cancel_watch,
+                    &coord_cancel,
+                    Arc::new(|| None),
+                    None,
+                    verify_model_for_download,
+                    flusher,
+                    |_| {},
+                )
+                .await
+            });
+
+            chunk_sent.notified().await;
+            wait_for_partial_len(&partial, first_chunk as u64).await;
+            assert_eq!(coordinator.active_operation_count(), 1);
+            assert!(matches!(
+                try_open_and_lock_exclusive_file(&lock_path, "model download"),
+                Ok(TryLockFileOutcome::Busy)
+            ));
+
+            let drain_coord = Arc::clone(&coordinator);
+            let drain = tokio::spawn(async move {
+                drain_coord.cancel_active_and_drain().await;
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), flush_entered.notified())
+                .await
+                .expect("cancelling blocked stream must enter partial flush promptly");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(
+                !drain.is_finished(),
+                "cancel_active_and_drain must stay pending until partial flush and lock release finish"
+            );
+            assert!(!flush_completed.load(Ordering::SeqCst));
+            assert_eq!(coordinator.active_operation_count(), 1);
+            assert!(matches!(
+                try_open_and_lock_exclusive_file(&lock_path, "model download"),
+                Ok(TryLockFileOutcome::Busy)
+            ));
+
+            flush_release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+                .await
+                .expect("drain must complete once partial flush finishes")
+                .unwrap();
+
+            assert!(flush_completed.load(Ordering::SeqCst));
+            assert_eq!(coordinator.active_operation_count(), 0);
+            assert_eq!(coordinator.active_count(), 0);
+            assert!(matches!(
+                try_open_and_lock_exclusive_file(&lock_path, "model download"),
+                Ok(TryLockFileOutcome::Acquired(_))
+            ));
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&partial).unwrap(), &payload[..first_chunk]);
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), download)
+                .await
+                .expect("cancelled download caller must resolve after drain")
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome, OwnedModelDownload::Cancelled);
+            release_server.notify_one();
+            server.await.unwrap();
+
+            let (resume_url, ranges, resume_server) =
+                spawn_mirror(payload.clone(), vec![Reply::Partial]).await;
+            let resume_spec = leaked_spec(resume_url, &payload);
+            let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+            let coord_cancel = coordinator.subscribe_cancel();
+            let resumed = download_verified_model_owned(
+                reqwest::Client::new(),
+                resume_spec,
+                target.clone(),
+                FAST_RETRY,
+                &coordinator,
+                &cancel_watch,
+                &coord_cancel,
+                Arc::new(|| None),
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            resume_server.await.unwrap();
+
+            assert_eq!(
+                resumed,
+                OwnedModelDownload::Ready(target.to_string_lossy().into_owned())
+            );
+            assert_eq!(*ranges.lock().unwrap(), vec![Some(first_chunk as u64)]);
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+            assert!(!partial.exists());
+            assert_eq!(coordinator.active_operation_count(), 0);
+        }
+
+        {
+            let (url, chunk_sent, release_server, server) =
+                spawn_blocked_first_chunk_server(payload.clone(), first_chunk).await;
+            let spec = leaked_spec(url, &payload);
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("standard.gguf");
+            let partial = model_partial_path(&target, spec);
+            let lock_path = model_download_lock_path(&target);
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+
+            let flush_entered = Arc::new(tokio::sync::Notify::new());
+            let flush_release = Arc::new(tokio::sync::Notify::new());
+            let flush_completed = Arc::new(AtomicBool::new(false));
+            let flusher = GatedPartialFlusher {
+                entered: Arc::clone(&flush_entered),
+                release: Arc::clone(&flush_release),
+                completed: Arc::clone(&flush_completed),
+            };
+
+            let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+            let coord_cancel = coordinator.subscribe_cancel();
+            {
+                let mut abandoned =
+                    Box::pin(download_verified_model_owned_with_verifier_and_flusher(
+                        reqwest::Client::new(),
+                        spec,
+                        target.clone(),
+                        FAST_RETRY,
+                        &coordinator,
+                        &cancel_watch,
+                        &coord_cancel,
+                        Arc::new(|| None),
+                        None,
+                        verify_model_for_download,
+                        flusher,
+                        |_| {},
+                    ));
+                let partial_for_wait = partial.clone();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::select! {
+                        outcome = &mut abandoned => {
+                            panic!("blocked stream must not finish before drop: {outcome:?}");
+                        }
+                        _ = async {
+                            chunk_sent.notified().await;
+                            wait_for_partial_len(&partial_for_wait, first_chunk as u64).await;
+                        } => {}
+                    }
+                })
+                .await
+                .expect("dropped-caller test must receive first chunk");
+            }
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), flush_entered.notified())
+                .await
+                .expect("dropping outer caller must cancel blocked stream and enter partial flush");
+            assert_eq!(coordinator.active_operation_count(), 1);
+            assert!(matches!(
+                try_open_and_lock_exclusive_file(&lock_path, "model download"),
+                Ok(TryLockFileOutcome::Busy)
+            ));
+
+            let drain_coord = Arc::clone(&coordinator);
+            let drain = tokio::spawn(async move {
+                drain_coord.cancel_active_and_drain().await;
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(
+                !drain.is_finished(),
+                "cancel_active_and_drain must wait for dropped caller's in-flight partial flush"
+            );
+            assert!(!flush_completed.load(Ordering::SeqCst));
+
+            flush_release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+                .await
+                .expect("drain must complete after dropped caller's partial flush finishes")
+                .unwrap();
+
+            assert!(flush_completed.load(Ordering::SeqCst));
+            assert_eq!(coordinator.active_operation_count(), 0);
+            assert_eq!(coordinator.active_count(), 0);
+            assert!(matches!(
+                try_open_and_lock_exclusive_file(&lock_path, "model download"),
+                Ok(TryLockFileOutcome::Acquired(_))
+            ));
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&partial).unwrap(), &payload[..first_chunk]);
+            release_server.notify_one();
+            server.await.unwrap();
+
+            let (resume_url, ranges, resume_server) =
+                spawn_mirror(payload.clone(), vec![Reply::Partial]).await;
+            let resume_spec = leaked_spec(resume_url, &payload);
+            let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+            let coord_cancel = coordinator.subscribe_cancel();
+            let resumed = download_verified_model_owned(
+                reqwest::Client::new(),
+                resume_spec,
+                target.clone(),
+                FAST_RETRY,
+                &coordinator,
+                &cancel_watch,
+                &coord_cancel,
+                Arc::new(|| None),
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            resume_server.await.unwrap();
+
+            assert_eq!(
+                resumed,
+                OwnedModelDownload::Ready(target.to_string_lossy().into_owned())
+            );
+            assert_eq!(*ranges.lock().unwrap(), vec![Some(first_chunk as u64)]);
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+            assert!(!partial.exists());
+            assert_eq!(coordinator.active_operation_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_dropped_caller_unblock_download_waiting_on_download_lock_and_drain_cleanly(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let payload = fixture_payload();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/llama-2-7b-chat.Q4_K_M.gguf",
+            listener.local_addr().unwrap()
+        );
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let hits_counter = Arc::clone(&http_hits);
+        let unused_server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits_counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let spec = leaked_spec(url, &payload);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("standard.gguf");
+        let lock_path = model_download_lock_path(&target);
+        let external_lock = open_exclusive_lock_file(&lock_path, "model download").unwrap();
+        fs2::FileExt::lock_exclusive(&external_lock).unwrap();
+
+        let coordinator = Arc::new(ModelVerificationCoordinator::new());
+
+        {
+            let task_coord = Arc::clone(&coordinator);
+            let task_target = target.clone();
+            let download = tokio::spawn(async move {
+                let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+                let coord_cancel = task_coord.subscribe_cancel();
+                download_verified_model_owned(
+                    reqwest::Client::new(),
+                    spec,
+                    task_target,
+                    FAST_RETRY,
+                    &task_coord,
+                    &cancel_watch,
+                    &coord_cancel,
+                    Arc::new(|| None),
+                    None,
+                    |_| {},
+                )
+                .await
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while coordinator.active_operation_count() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("download waiting on external lock must register as an owned operation");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(
+                !download.is_finished(),
+                "download must stay suspended while external download lock is held"
+            );
+
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                coordinator.cancel_active_and_drain(),
+            )
+            .await
+            .expect("cancel_active_and_drain must unblock download waiting on external lock");
+            assert_eq!(coordinator.active_operation_count(), 0);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), download)
+                .await
+                .expect("cancelled lock-waiting download must return promptly")
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome, OwnedModelDownload::Cancelled);
+            assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+            assert!(!target.exists());
+        }
+
+        {
+            let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+            let coord_cancel = coordinator.subscribe_cancel();
+            {
+                let mut abandoned = Box::pin(download_verified_model_owned(
+                    reqwest::Client::new(),
+                    spec,
+                    target.clone(),
+                    FAST_RETRY,
+                    &coordinator,
+                    &cancel_watch,
+                    &coord_cancel,
+                    Arc::new(|| None),
+                    None,
+                    |_| {},
+                ));
+                let coord_ref = Arc::clone(&coordinator);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::select! {
+                        outcome = &mut abandoned => {
+                            panic!("lock-waiting download must not finish while lock is held: {outcome:?}");
+                        }
+                        _ = async {
+                            while coord_ref.active_operation_count() == 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        } => {}
+                    }
+                })
+                .await
+                .expect("abandoned lock-waiting download must register before drop");
+            }
+
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                coordinator.cancel_active_and_drain(),
+            )
+            .await
+            .expect("drain must complete promptly for dropped caller waiting on external lock");
+            assert_eq!(coordinator.active_operation_count(), 0);
+            assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+            assert!(!target.exists());
+        }
+
+        unused_server.abort();
+        drop(external_lock);
+
+        let (resume_url, _ranges, server) = spawn_mirror(payload.clone(), vec![Reply::Full]).await;
+        let full_spec = leaked_spec(resume_url, &payload);
+        let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+        let coord_cancel = coordinator.subscribe_cancel();
+        let installed = download_verified_model_owned(
+            reqwest::Client::new(),
+            full_spec,
+            target.clone(),
+            FAST_RETRY,
+            &coordinator,
+            &cancel_watch,
+            &coord_cancel,
+            Arc::new(|| None),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            installed,
+            OwnedModelDownload::Ready(target.to_string_lossy().into_owned())
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+        assert_eq!(coordinator.active_operation_count(), 0);
     }
 }
 
@@ -9102,6 +11342,7 @@ mod startup_model_verification_tests {
             ram_gb: 32,
             logical_cores: 16,
             cancel_watch,
+            coord_cancel: coordinator.subscribe_cancel(),
         }
     }
 
@@ -9193,7 +11434,7 @@ mod startup_model_verification_tests {
         let outcome = prep.await.unwrap().unwrap();
         assert!(matches!(
             outcome,
-            StartupModelPrepOutcome::VerifiedSavedSelection
+            StartupModelPrepOutcome::VerifiedSavedSelection(_)
         ));
         assert_eq!(coordinator.active_count(), 0);
         assert!(coordinator.pending().is_none());
@@ -9946,7 +12187,7 @@ mod startup_model_verification_tests {
 
         assert!(matches!(
             outcome,
-            StartupModelPrepOutcome::VerifiedSavedSelection
+            StartupModelPrepOutcome::VerifiedSavedSelection(_)
         ));
         assert!(coordinator.pending().is_none());
         let persisted = Store::load_from(&app_data).config.unwrap();
@@ -10060,8 +12301,8 @@ mod startup_model_verification_tests {
 
             let activation =
                 activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
-            assert!(activation.cleared_legacy_question);
-            assert!(!app_data.join(QUESTION_FILE).exists());
+            assert!(!activation.cleared_legacy_question);
+            assert!(app_data.join(QUESTION_FILE).exists());
             assert!(matches!(
                 activation.pending_model_verification,
                 Some(PendingModelVerification::LegacyQuestionCandidate { .. })
@@ -10090,6 +12331,7 @@ mod startup_model_verification_tests {
             assert_eq!(persisted.role, "worker");
             assert_eq!(persisted.model_path.as_deref(), Some(downloaded_model));
             assert_eq!(persisted.compute_consent, Some(true));
+            assert!(!app_data.join(QUESTION_FILE).exists());
         }
 
         {
@@ -10205,9 +12447,15 @@ mod startup_model_verification_tests {
             let blocked_facts = background_promotion_facts_with(
                 &ctx,
                 &home,
-                false,
-                true,
-                |_tier| async { panic!("persist-blocked facts must not probe cached models") },
+                BackgroundFactsState {
+                    closing: false,
+                    update_fenced: false,
+                    running_as_observer: true,
+                    diagnostic_only: false,
+                },
+                |_tier, _disk| async {
+                    panic!("persist-blocked facts must not probe cached models")
+                },
                 |_tier| async { panic!("persist-blocked facts must not probe disk space") },
             )
             .await;
@@ -10227,9 +12475,13 @@ mod startup_model_verification_tests {
             let recovered_facts = background_promotion_facts_with(
                 &ctx,
                 &home,
-                false,
-                true,
-                |_tier| async { false },
+                BackgroundFactsState {
+                    closing: false,
+                    update_fenced: false,
+                    running_as_observer: true,
+                    diagnostic_only: false,
+                },
+                |_tier, _disk| async { CachedModelProbe::Absent },
                 |_tier| async { None },
             )
             .await;
@@ -10274,7 +12526,7 @@ mod startup_model_verification_tests {
             .unwrap();
             assert!(matches!(
                 verified,
-                StartupModelPrepOutcome::VerifiedSavedSelection
+                StartupModelPrepOutcome::VerifiedSavedSelection(_)
             ));
             let post_verify_launch = effective_launch_config_for_pending_verification_with(
                 Store::load_from(&app_data).config.unwrap(),
@@ -10352,9 +12604,13 @@ mod startup_model_verification_tests {
             let facts = background_promotion_facts_with(
                 &ctx,
                 &home,
-                false,
-                true,
-                |_tier| async { false },
+                BackgroundFactsState {
+                    closing: false,
+                    update_fenced: false,
+                    running_as_observer: true,
+                    diagnostic_only: false,
+                },
+                |_tier, _disk| async { CachedModelProbe::Absent },
                 |_tier| async { None },
             )
             .await;
@@ -10427,7 +12683,7 @@ mod startup_model_verification_tests {
         let lib_rs = include_str!("lib.rs");
         assert!(lib_rs.contains("startup_activation_persisted = false;"));
         assert!(lib_rs.contains("commands::block_startup_activation_persist_failure();"));
-        assert!(lib_rs.contains("if startup_activation_persisted {"));
+        assert!(lib_rs.contains("if !commands::is_startup_activation_persist_blocked() {"));
         let awake_start = lib_rs
             .find("sharing_awake::set_enabled(")
             .expect("sharing_awake::set_enabled");
@@ -10465,6 +12721,1655 @@ mod startup_model_verification_tests {
         assert!(commands_rs[..stop_start].contains(
             "let recovery_config = effective_launch_config_for_pending_verification(config.clone());"
         ));
+
+        let reset_start = commands_rs
+            .find("pub async fn reset_peer_state(")
+            .expect("reset_peer_state");
+        let node_status_start = commands_rs
+            .find("pub async fn node_status(")
+            .expect("node_status");
+        let reset_body = &commands_rs[reset_start..node_status_start];
+        assert!(reset_body.contains("cancel_active_and_drain().await"));
+        assert!(reset_body.contains("with_current_launch_config_checked("));
+        assert!(reset_body.contains("effective_launch_config_for_pending_verification("));
+
+        let promote_once_start = commands_rs
+            .find("async fn promote_consented_install_once_with_gate(")
+            .expect("promote_consented_install_once_with_gate");
+        let reconcile_start = commands_rs
+            .find("async fn reconcile_running_compute(")
+            .expect("reconcile_running_compute");
+        let promote_once_body = &commands_rs[promote_once_start..reconcile_start];
+        assert!(!promote_once_body.contains("reconcile_running_compute("));
+        assert!(promote_once_body.contains("finalize_startup_model_prep_with("));
+        assert!(promote_once_body.contains("download_model_owned("));
+    }
+
+    #[tokio::test]
+    async fn legacy_question_is_cleared_after_verified_restore_invalid_deferred_fallback_opt_out_and_onboarding(
+    ) {
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let models_dir = home.join(".arc").join("models");
+            std::fs::create_dir_all(&models_dir).unwrap();
+            let candidate = models_dir.join("llama-2-7b-chat.Q4_K_M.gguf");
+            std::fs::write(&candidate, b"valid-legacy-model").unwrap();
+
+            let mut store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            std::fs::write(
+                app_data.join(QUESTION_FILE),
+                br#"{"previousRole":"worker","previousModelPath":"~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf"}"#,
+            )
+            .unwrap();
+
+            let activation =
+                activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
+            assert!(!activation.cleared_legacy_question);
+            assert!(app_data.join(QUESTION_FILE).exists());
+
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.arm_pending(activation.pending_model_verification);
+            let state = state_with_store(&app_data, store);
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            let store_path = app_data.join("store.json");
+            std::fs::remove_file(&store_path).unwrap();
+            std::fs::create_dir_all(&store_path).unwrap();
+
+            let save_err = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                |_path, _cancel| Ok(ModelVerifyOutcome::Verified),
+                |_cfg| async { panic!("verified legacy candidate must not download") },
+            )
+            .await;
+            assert!(save_err.is_err());
+            assert!(
+                app_data.join(QUESTION_FILE).exists(),
+                "failed durable restore must retain QUESTION_FILE"
+            );
+            assert!(coordinator.pending().is_some());
+
+            std::fs::remove_dir(&store_path).unwrap();
+            let outcome = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                |_path, _cancel| Ok(ModelVerifyOutcome::Verified),
+                |_cfg| async { panic!("verified legacy candidate must not download") },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                outcome,
+                StartupModelPrepOutcome::RestoredLegacyCandidate(_)
+            ));
+            assert!(!app_data.join(QUESTION_FILE).exists());
+            assert!(coordinator.pending().is_none());
+            let persisted = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted.role, "worker");
+            assert_eq!(
+                persisted.model_path.as_deref(),
+                Some(candidate.to_string_lossy().as_ref())
+            );
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let models_dir = home.join(".arc").join("models");
+            std::fs::create_dir_all(&models_dir).unwrap();
+            let bad = models_dir.join("llama-2-7b-chat.Q4_K_M.gguf");
+            std::fs::write(&bad, b"bad-legacy-bytes").unwrap();
+
+            let mut store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            std::fs::write(
+                app_data.join(QUESTION_FILE),
+                br#"{"previousRole":"worker","previousModelPath":"~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf"}"#,
+            )
+            .unwrap();
+
+            let activation =
+                activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
+            assert!(app_data.join(QUESTION_FILE).exists());
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.arm_pending(activation.pending_model_verification);
+            let state = state_with_store(&app_data, store);
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            let outcome = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                |_path, _cancel| Ok(ModelVerifyOutcome::Invalid),
+                |_cfg| async { Ok(FallbackModelResult::Deferred(SkipReason::OnBattery)) },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                outcome,
+                StartupModelPrepOutcome::Deferred(SkipReason::OnBattery)
+            ));
+            assert!(
+                !app_data.join(QUESTION_FILE).exists(),
+                "invalid legacy candidate must clear QUESTION_FILE even when fallback is deferred"
+            );
+
+            let mut reopened = Store::load_from(&app_data);
+            let next_launch =
+                activate_existing_install_at_startup(&mut reopened, &app_data, &home, 32, 16);
+            assert!(next_launch.pending_model_verification.is_none());
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            std::fs::write(
+                app_data.join(QUESTION_FILE),
+                br#"{"previousRole":"worker","previousModelPath":"~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf"}"#,
+            )
+            .unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.arm_pending(Some(PendingModelVerification::LegacyQuestionCandidate {
+                candidate_path: home
+                    .join(".arc")
+                    .join("models")
+                    .join("llama-2-7b-chat.Q4_K_M.gguf"),
+            }));
+
+            let saved = update_stored_config_and_recover_activation_with(
+                &state,
+                &coordinator,
+                &home,
+                false,
+                true,
+                withdraw_compute_consent,
+            )
+            .await
+            .unwrap();
+            assert_eq!(saved.compute_consent, Some(false));
+            assert!(coordinator.pending().is_none());
+            assert!(!app_data.join(QUESTION_FILE).exists());
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            std::fs::write(
+                app_data.join(QUESTION_FILE),
+                br#"{"previousRole":"worker","previousModelPath":"~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf"}"#,
+            )
+            .unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.arm_pending(Some(PendingModelVerification::LegacyQuestionCandidate {
+                candidate_path: home
+                    .join(".arc")
+                    .join("models")
+                    .join("llama-2-7b-chat.Q4_K_M.gguf"),
+            }));
+
+            let opt_out_cfg = NodeConfig {
+                role: "observer".into(),
+                model_path: None,
+                compute_consent: Some(false),
+                ..NodeConfig::default()
+            };
+            save_webview_config_to_store_with(
+                &state,
+                &coordinator,
+                &home,
+                false,
+                opt_out_cfg,
+                ConfigSave::Onboarding,
+            )
+            .await
+            .unwrap();
+            assert!(coordinator.pending().is_none());
+            assert!(!app_data.join(QUESTION_FILE).exists());
+
+            std::fs::write(
+                app_data.join(QUESTION_FILE),
+                br#"{"previousRole":"worker","previousModelPath":"~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf"}"#,
+            )
+            .unwrap();
+            let selected_cfg = NodeConfig {
+                role: "worker".into(),
+                model_path: Some("/custom/standard.gguf".into()),
+                compute_consent: Some(true),
+                ..NodeConfig::default()
+            };
+            save_webview_config_to_store_with(
+                &state,
+                &coordinator,
+                &home,
+                false,
+                selected_cfg,
+                ConfigSave::Onboarding,
+            )
+            .await
+            .unwrap();
+            assert!(!app_data.join(QUESTION_FILE).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn current_launch_config_gate_enforces_pending_verification_persist_block_and_latest_opt_out(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let app_data = root.path().join("app-data");
+        let data_dir = root.path().join("node-data").to_string_lossy().into_owned();
+        let model_path = "/custom/unverified.gguf".to_string();
+        let identity = test_identity();
+        let address = identity.address.clone();
+
+        let store = Store {
+            identity: Some(identity),
+            config: Some(NodeConfig {
+                role: "worker".into(),
+                model_path: Some(model_path.clone()),
+                data_dir: data_dir.clone(),
+                compute_consent: Some(true),
+                ..NodeConfig::default()
+            }),
+            ..Store::default()
+        };
+        store.save_to(&app_data).unwrap();
+        let state = state_with_store(&app_data, store);
+        let coordinator = ModelVerificationCoordinator::new();
+        coordinator.arm_pending(Some(PendingModelVerification::SavedSelection {
+            configured_model_path: model_path.clone(),
+            resolved_path: PathBuf::from(&model_path),
+        }));
+
+        let cancel_watch = state.startup_retry_cancel.subscribe();
+        let coordinator_ref = &coordinator;
+        let pending_launch = with_current_launch_config_checked(
+            &state.store,
+            &cancel_watch,
+            || None,
+            &data_dir,
+            &address,
+            |cfg| async move {
+                Ok(effective_launch_config_for_pending_verification_with(
+                    cfg,
+                    coordinator_ref,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending_launch.role, "observer");
+        assert_eq!(pending_launch.model_path, None);
+
+        coordinator.block_for_startup_activation_persist_failure();
+        let blocked_launch = with_current_launch_config_checked(
+            &state.store,
+            &cancel_watch,
+            || None,
+            &data_dir,
+            &address,
+            |cfg| async move {
+                Ok(effective_launch_config_for_pending_verification_with(
+                    cfg,
+                    coordinator_ref,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_launch.role, "observer");
+        assert_eq!(blocked_launch.model_path, None);
+
+        coordinator.arm_pending(None);
+        update_stored_config(&state, withdraw_compute_consent)
+            .await
+            .unwrap();
+        let opted_out_launch = with_current_launch_config_checked(
+            &state.store,
+            &cancel_watch,
+            || None,
+            &data_dir,
+            &address,
+            |cfg| async move {
+                Ok(effective_launch_config_for_pending_verification_with(
+                    cfg,
+                    coordinator_ref,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(opted_out_launch.compute_consent, Some(false));
+        assert_eq!(opted_out_launch.role, "observer");
+        assert_eq!(opted_out_launch.model_path, None);
+
+        state.cancel_startup_retry();
+        let cancelled: Result<(), StartupFailure> = with_current_launch_config_checked(
+            &state.store,
+            &cancel_watch,
+            || None,
+            &data_dir,
+            &address,
+            |_cfg| async { panic!("superseded launch must not start") },
+        )
+        .await;
+        assert!(matches!(cancelled, Err(StartupFailure::Terminal(_))));
+    }
+
+    #[tokio::test]
+    async fn finalize_startup_model_prep_retains_flight_cancel_watch_rechecks_state_and_never_returns_stale_promoted_config(
+    ) {
+        let promoted = NodeConfig {
+            role: "worker".into(),
+            model_path: Some("/verified/standard.gguf".into()),
+            compute_consent: Some(true),
+            rpc_port: 9090,
+            ..NodeConfig::default()
+        };
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(promoted.clone()),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            state.cancel_startup_retry();
+            let err = finalize_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                StartupModelPrepOutcome::PromotedFromFallback(promoted.clone()),
+                |_watch, _target| async { panic!("cancelled flight must not restart") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, PROMOTION_INTERRUPTED);
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(promoted.clone()),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            coordinator.cancel_current();
+            let err = finalize_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                StartupModelPrepOutcome::VerifiedSavedSelection(promoted.clone()),
+                |_watch, _target| async { panic!("coordinator-cancelled flight must not restart") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, PROMOTION_INTERRUPTED);
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(promoted.clone()),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            update_stored_config(&state, withdraw_compute_consent)
+                .await
+                .unwrap();
+            let result = finalize_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                StartupModelPrepOutcome::PromotedFromFallback(promoted.clone()),
+                |_watch, _target| async { panic!("opt-out before finalize must not restart") },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.config.compute_consent, Some(false));
+            assert_eq!(result.config.role, "observer");
+            assert_eq!(result.config.model_path, None);
+            assert_eq!(
+                result.outcome,
+                crate::background_promotion::TickOutcome::Monitoring
+            );
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(promoted.clone()),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            let watch_saw_stop = Arc::new(AtomicBool::new(false));
+            let watch_saw_stop_ref = Arc::clone(&watch_saw_stop);
+            let result = finalize_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                StartupModelPrepOutcome::PromotedFromFallback(promoted.clone()),
+                |flight_watch, target| {
+                    let state = &state;
+                    async move {
+                        assert_eq!(target, RestartTarget::RunningNode);
+                        assert!(ensure_launch_permitted(&flight_watch, None).is_ok());
+                        state.cancel_startup_retry();
+                        assert!(ensure_launch_permitted(&flight_watch, None).is_err());
+                        watch_saw_stop_ref.store(true, Ordering::SeqCst);
+                        update_stored_config(state, withdraw_compute_consent)
+                            .await
+                            .unwrap();
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert!(watch_saw_stop.load(Ordering::SeqCst));
+            assert_eq!(result.config.compute_consent, Some(false));
+            assert_eq!(result.config.role, "observer");
+            assert_eq!(result.config.model_path, None);
+            assert_eq!(
+                result.outcome,
+                crate::background_promotion::TickOutcome::Monitoring
+            );
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(promoted.clone()),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            let shutdown = AppShutdown::new();
+            let _ = shutdown.begin_shutdown(0);
+            let shutdown_err = finalize_startup_model_prep_with(
+                &ctx,
+                &|| shutdown.status_error(),
+                StartupModelPrepOutcome::PromotedFromFallback(promoted.clone()),
+                |_watch, _target| async { panic!("closing app must not restart") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(shutdown_err, APP_CLOSING_ERROR);
+
+            coordinator.block_for_startup_activation_persist_failure();
+            let persist_err = finalize_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                StartupModelPrepOutcome::PromotedFromFallback(promoted.clone()),
+                |_watch, _target| async { panic!("persist-blocked app must not restart") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(persist_err, STARTUP_ACTIVATION_PERSIST_BLOCKED);
+
+            coordinator.arm_pending(None);
+            prepare_update_relaunch_with_shutdown_and_coordinator(
+                &state,
+                crate::start_fence::AppUpdateBoundary::Fenced,
+                || None,
+                &coordinator,
+            )
+            .await
+            .unwrap();
+            let expected_fence_err = state
+                .node
+                .lock()
+                .await
+                .refuse_start_during_update()
+                .unwrap_err();
+            let fresh_cancel = state.startup_retry_cancel.subscribe();
+            let fresh_ctx = prep_ctx(&state, &coordinator, &fresh_cancel);
+            let fence_err = finalize_startup_model_prep_with(
+                &fresh_ctx,
+                &|| None,
+                StartupModelPrepOutcome::PromotedFromFallback(promoted),
+                |_watch, _target| async { panic!("update-fenced app must not restart") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(fence_err, expected_fence_err);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_preparation_and_handoff_drain_active_verification_and_fence_new_promotion() {
+        use crate::auto_update::PrepareResult;
+        use crate::start_fence::AppUpdateBoundary;
+
+        let make_idle_update_state = || {
+            let root = tempfile::tempdir().unwrap();
+            let canonical_root = root.path().canonicalize().unwrap();
+            let app_data = canonical_root.join("app-data");
+            let data = canonical_root.join("data-v3");
+            arc_crypto::secret_file::secure_private_directory_tree(&app_data).unwrap();
+            arc_crypto::secret_file::secure_private_directory_tree(&data).unwrap();
+            let configured = data.to_string_lossy().into_owned();
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    data_dir: configured.clone(),
+                    auto_start: false,
+                    auto_update: true,
+                    auto_install_updates: true,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = Arc::new(state_with_store(&app_data, store));
+            state
+                .node
+                .try_lock()
+                .unwrap()
+                .configure_managed_data_dir(&configured)
+                .unwrap();
+            (root, canonical_root.join("home"), state)
+        };
+
+        {
+            let (_root, home, state) = make_idle_update_state();
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            let entered = Arc::new(Notify::new());
+            let cancelled_seen = Arc::new(Notify::new());
+            let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel::<()>();
+            let thread_exited = Arc::new(AtomicBool::new(false));
+            let (_tx, watch) = tokio::sync::watch::channel(());
+
+            let v_coord = Arc::clone(&coordinator);
+            let v_entered = Arc::clone(&entered);
+            let v_cancelled = Arc::clone(&cancelled_seen);
+            let v_exited = Arc::clone(&thread_exited);
+            let verify_task = tokio::spawn(async move {
+                v_coord
+                    .run_blocking_verification(&watch, &|| None, move |cancel| {
+                        v_entered.notify_one();
+                        while !cancel.is_cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        v_cancelled.notify_one();
+                        allow_exit_rx.recv().unwrap();
+                        v_exited.store(true, Ordering::SeqCst);
+                        Ok(ModelVerifyOutcome::Cancelled)
+                    })
+                    .await
+            });
+
+            entered.notified().await;
+            assert_eq!(coordinator.active_count(), 1);
+
+            let p_state = Arc::clone(&state);
+            let p_coord = Arc::clone(&coordinator);
+            let prepare = tokio::spawn(async move {
+                prepare_update_relaunch_with_shutdown_and_coordinator(
+                    &p_state,
+                    AppUpdateBoundary::Ordinary,
+                    || None,
+                    &p_coord,
+                )
+                .await
+            });
+
+            cancelled_seen.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(
+                !prepare.is_finished(),
+                "prepare_update_relaunch must wait until active verification thread exits"
+            );
+            assert!(!thread_exited.load(Ordering::SeqCst));
+
+            allow_exit_tx.send(()).unwrap();
+            prepare.await.unwrap().unwrap();
+            assert!(thread_exited.load(Ordering::SeqCst));
+            assert_eq!(coordinator.active_count(), 0);
+            assert_eq!(
+                verify_task.await.unwrap(),
+                Ok(ModelVerifyOutcome::Cancelled)
+            );
+
+            let expected_fence = state
+                .node
+                .lock()
+                .await
+                .refuse_start_during_update()
+                .unwrap_err();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+            let prep_err = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                |_path, _cancel| panic!("update-fenced install must not verify"),
+                |_cfg| async { panic!("update-fenced install must not download") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(prep_err, expected_fence);
+
+            coordinator.block_for_startup_activation_persist_failure();
+            let retry_err = retry_startup_activation_if_blocked_with(
+                &state,
+                &coordinator,
+                &home,
+                32,
+                16,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(retry_err, expected_fence);
+            assert!(coordinator.is_startup_activation_persist_blocked());
+
+            let fenced_facts = background_promotion_facts_with(
+                &ctx,
+                &home,
+                BackgroundFactsState {
+                    closing: false,
+                    update_fenced: true,
+                    running_as_observer: true,
+                    diagnostic_only: false,
+                },
+                |_tier, _disk| async { panic!("update-fenced facts must not probe cached models") },
+                |_tier| async { panic!("update-fenced facts must not probe disk space") },
+            )
+            .await;
+            assert_eq!(plan_tick(fenced_facts, &MainsUnmetered), TickPlan::Monitor);
+            abort_update_relaunch_inner(&state).await.unwrap();
+        }
+
+        {
+            let (_root, _home, state) = make_idle_update_state();
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            let entered = Arc::new(Notify::new());
+            let cancelled_seen = Arc::new(Notify::new());
+            let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel::<()>();
+            let thread_exited = Arc::new(AtomicBool::new(false));
+            let (_tx, watch) = tokio::sync::watch::channel(());
+
+            let v_coord = Arc::clone(&coordinator);
+            let v_entered = Arc::clone(&entered);
+            let v_cancelled = Arc::clone(&cancelled_seen);
+            let v_exited = Arc::clone(&thread_exited);
+            let verify_task = tokio::spawn(async move {
+                v_coord
+                    .run_blocking_verification(&watch, &|| None, move |cancel| {
+                        v_entered.notify_one();
+                        while !cancel.is_cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        v_cancelled.notify_one();
+                        allow_exit_rx.recv().unwrap();
+                        v_exited.store(true, Ordering::SeqCst);
+                        Ok(ModelVerifyOutcome::Cancelled)
+                    })
+                    .await
+            });
+
+            entered.notified().await;
+            let busy = try_prepare_auto_update_relaunch_with_policy_shutdown_and_coordinator(
+                &state,
+                AppUpdateBoundary::Ordinary,
+                false,
+                || None,
+                &coordinator,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(busy, PrepareResult::Busy { .. }));
+            assert_eq!(
+                coordinator.active_count(),
+                1,
+                "non-prepared Busy auto-update must not disrupt active verification"
+            );
+            assert!(!thread_exited.load(Ordering::SeqCst));
+
+            let p_state = Arc::clone(&state);
+            let p_coord = Arc::clone(&coordinator);
+            let prepare = tokio::spawn(async move {
+                try_prepare_auto_update_relaunch_with_policy_shutdown_and_coordinator(
+                    &p_state,
+                    AppUpdateBoundary::Ordinary,
+                    true,
+                    || None,
+                    &p_coord,
+                )
+                .await
+            });
+
+            cancelled_seen.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(!prepare.is_finished());
+            allow_exit_tx.send(()).unwrap();
+            assert_eq!(prepare.await.unwrap().unwrap(), PrepareResult::Prepared);
+            assert!(thread_exited.load(Ordering::SeqCst));
+            assert_eq!(coordinator.active_count(), 0);
+            assert_eq!(
+                verify_task.await.unwrap(),
+                Ok(ModelVerifyOutcome::Cancelled)
+            );
+            abort_update_relaunch_inner(&state).await.unwrap();
+        }
+
+        {
+            let (_root, _home, state) = make_idle_update_state();
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            prepare_update_relaunch_with_shutdown_and_coordinator(
+                &state,
+                AppUpdateBoundary::Ordinary,
+                || None,
+                &coordinator,
+            )
+            .await
+            .unwrap();
+
+            let entered = Arc::new(Notify::new());
+            let cancelled_seen = Arc::new(Notify::new());
+            let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel::<()>();
+            let thread_exited = Arc::new(AtomicBool::new(false));
+            let (_tx, watch) = tokio::sync::watch::channel(());
+
+            let v_coord = Arc::clone(&coordinator);
+            let v_entered = Arc::clone(&entered);
+            let v_cancelled = Arc::clone(&cancelled_seen);
+            let v_exited = Arc::clone(&thread_exited);
+            let verify_task = tokio::spawn(async move {
+                v_coord
+                    .run_blocking_verification(&watch, &|| None, move |cancel| {
+                        v_entered.notify_one();
+                        while !cancel.is_cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        v_cancelled.notify_one();
+                        allow_exit_rx.recv().unwrap();
+                        v_exited.store(true, Ordering::SeqCst);
+                        Ok(ModelVerifyOutcome::Cancelled)
+                    })
+                    .await
+            });
+
+            entered.notified().await;
+            let h_state = Arc::clone(&state);
+            let h_coord = Arc::clone(&coordinator);
+            let handoff = tokio::spawn(async move {
+                begin_update_handoff_with_shutdown_and_coordinator(&h_state, || None, &h_coord)
+                    .await
+            });
+
+            cancelled_seen.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(
+                !handoff.is_finished(),
+                "begin_update_handoff must wait until active verification thread exits"
+            );
+            allow_exit_tx.send(()).unwrap();
+            handoff.await.unwrap().unwrap();
+            assert!(thread_exited.load(Ordering::SeqCst));
+            assert_eq!(coordinator.active_count(), 0);
+            assert_eq!(
+                verify_task.await.unwrap(),
+                Ok(ModelVerifyOutcome::Cancelled)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_save_recovery_rolls_back_on_error_and_prevents_queued_retry_from_rearming_verified_worker(
+    ) {
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let initial = NodeConfig {
+                role: "worker".into(),
+                model_path: Some("/saved/model.gguf".into()),
+                rpc_port: 9090,
+                auto_start: true,
+                compute_consent: Some(true),
+                ..NodeConfig::default()
+            };
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(initial.clone()),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let store_path = app_data.join("store.json");
+            std::fs::remove_file(&store_path).unwrap();
+            std::fs::create_dir_all(&store_path).unwrap();
+
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.block_for_startup_activation_persist_failure();
+
+            let attempted = NodeConfig {
+                rpc_port: 19_191,
+                auto_start: false,
+                compute_consent: Some(false),
+                ..initial
+            };
+            let err = save_webview_config_to_store_with(
+                &state,
+                &coordinator,
+                &home,
+                false,
+                attempted,
+                ConfigSave::Onboarding,
+            )
+            .await;
+            assert!(err.is_err());
+            let in_memory = state.store.lock().await.config.clone().unwrap();
+            assert_eq!(in_memory.rpc_port, 9090);
+            assert!(in_memory.auto_start);
+            assert_eq!(in_memory.compute_consent, Some(true));
+            assert!(coordinator.is_startup_activation_persist_blocked());
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let custom_model = root.path().join("external").join("verified.gguf");
+            std::fs::create_dir_all(custom_model.parent().unwrap()).unwrap();
+            std::fs::write(&custom_model, b"already-verified").unwrap();
+            let custom_str = custom_model.to_string_lossy().into_owned();
+
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "worker".into(),
+                    model_path: Some(custom_str),
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+
+            let state = Arc::new(state_with_store(&app_data, store));
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            coordinator.block_for_startup_activation_persist_failure();
+
+            let mut store_guard = state.store.lock().await;
+            let retry_state = Arc::clone(&state);
+            let retry_coord = Arc::clone(&coordinator);
+            let retry_home = home.clone();
+            let queued_retry = tokio::spawn(async move {
+                retry_startup_activation_if_blocked_with(
+                    &retry_state,
+                    &retry_coord,
+                    &retry_home,
+                    32,
+                    16,
+                    false,
+                )
+                .await
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(
+                !queued_retry.is_finished(),
+                "queued persist retry must serialize behind state.store"
+            );
+
+            let saved = update_stored_config_in(&mut store_guard, record_explicit_compute_consent);
+            store_guard.save_to(&app_data).unwrap();
+            recover_startup_activation_persist_block_after_explicit_save(
+                &coordinator,
+                &saved,
+                &home,
+            );
+            assert!(matches!(
+                coordinator.pending(),
+                Some(PendingModelVerification::SavedSelection { .. })
+            ));
+            coordinator.clear_pending();
+            drop(store_guard);
+
+            let retried = queued_retry.await.unwrap().unwrap();
+            assert!(!retried);
+            assert!(!coordinator.is_startup_activation_persist_blocked());
+            assert!(
+                coordinator.pending().is_none(),
+                "queued persist retry must not re-arm SavedSelection after explicit save recovery"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_diagnostic_probe_uses_metadata_only_skips_persist_retry_and_aborted_probe_monitors(
+    ) {
+        struct BatteryUnmetered;
+
+        impl DownloadConditions for BatteryUnmetered {
+            fn power_source(&self) -> PowerSource {
+                PowerSource::Battery
+            }
+
+            fn network_metered(&self) -> Option<bool> {
+                Some(false)
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let app_data = root.path().join("app-data");
+
+        let fixture_path = root.path().join("meta-fixture.gguf");
+        std::fs::write(&fixture_path, b"1234567890abcdef").unwrap();
+        let tiny_spec = ModelTierSpec {
+            id: "test",
+            display_name: "test",
+            url: "https://example.invalid/model.gguf",
+            size_bytes: 16,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        };
+        assert!(path_matches_model_metadata(&fixture_path, &tiny_spec));
+        assert!(!path_matches_model_metadata(
+            &root.path().join("missing.gguf"),
+            &tiny_spec
+        ));
+        let wrong_size = root.path().join("short.gguf");
+        std::fs::write(&wrong_size, b"short").unwrap();
+        assert!(!path_matches_model_metadata(&wrong_size, &tiny_spec));
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link.gguf");
+            std::os::unix::fs::symlink(&fixture_path, &link).unwrap();
+            assert!(!path_matches_model_metadata(&link, &tiny_spec));
+        }
+
+        let coordinator = ModelVerificationCoordinator::new();
+        assert_eq!(
+            diagnostic_cached_model_metadata_probe("standard", &home, None),
+            CachedModelProbe::Absent
+        );
+        assert_eq!(coordinator.active_count(), 0);
+
+        let store = Store {
+            identity: Some(test_identity()),
+            config: Some(NodeConfig {
+                role: "observer".into(),
+                model_path: None,
+                compute_consent: None,
+                ..NodeConfig::default()
+            }),
+            ..Store::default()
+        };
+        store.save_to(&app_data).unwrap();
+        let state = state_with_store(&app_data, store);
+        coordinator.block_for_startup_activation_persist_failure();
+        let cancel_watch = state.startup_retry_cancel.subscribe();
+        let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+        let diagnostic_blocked = background_promotion_facts_with(
+            &ctx,
+            &home,
+            BackgroundFactsState {
+                closing: false,
+                update_fenced: false,
+                running_as_observer: true,
+                diagnostic_only: true,
+            },
+            |_tier, _disk| async {
+                panic!("diagnostic persist-blocked probe must not check cache")
+            },
+            |_tier| async { panic!("diagnostic persist-blocked probe must not check disk") },
+        )
+        .await;
+        assert_eq!(
+            plan_tick(diagnostic_blocked, &BatteryUnmetered),
+            TickPlan::Inactive(InactiveReason::NoConsent)
+        );
+        assert!(
+            coordinator.is_startup_activation_persist_blocked(),
+            "startup diagnostic probe must not mutate persist-blocked state"
+        );
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .await
+                .config
+                .as_ref()
+                .unwrap()
+                .compute_consent,
+            None
+        );
+
+        coordinator.arm_pending(None);
+        update_stored_config(&state, record_explicit_compute_consent)
+            .await
+            .unwrap();
+        let aborted_facts = background_promotion_facts_with(
+            &ctx,
+            &home,
+            BackgroundFactsState {
+                closing: false,
+                update_fenced: false,
+                running_as_observer: true,
+                diagnostic_only: false,
+            },
+            |_tier, _disk| async { CachedModelProbe::Aborted },
+            |_tier| async { Some(4_000_000_000) },
+        )
+        .await;
+        assert_eq!(
+            plan_tick(aborted_facts, &BatteryUnmetered),
+            TickPlan::Monitor
+        );
+    }
+
+    #[tokio::test]
+    async fn held_update_fence_blocks_fresh_post_drain_subscribers_even_when_node_lock_is_busy_and_reopens_only_on_real_release(
+    ) {
+        use super::model_download_tests::{
+            fixture_payload, leaked_spec, spawn_blocked_first_chunk_server, spawn_mirror,
+            wait_for_partial_len, GatedPartialFlusher, Reply, FAST_RETRY,
+        };
+        use crate::auto_update::PrepareResult;
+        use crate::node_manager::UPDATE_HOLDS_NODE;
+        use crate::start_fence::AppUpdateBoundary;
+
+        let make_idle_update_state = || {
+            let root = tempfile::tempdir().unwrap();
+            let canonical_root = root.path().canonicalize().unwrap();
+            let app_data = canonical_root.join("app-data");
+            let data = canonical_root.join("data-v3");
+            arc_crypto::secret_file::secure_private_directory_tree(&app_data).unwrap();
+            arc_crypto::secret_file::secure_private_directory_tree(&data).unwrap();
+            let configured = data.to_string_lossy().into_owned();
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    data_dir: configured.clone(),
+                    auto_start: false,
+                    auto_update: true,
+                    auto_install_updates: true,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = Arc::new(state_with_store(&app_data, store));
+            state
+                .node
+                .try_lock()
+                .unwrap()
+                .configure_managed_data_dir(&configured)
+                .unwrap();
+            (root, canonical_root.join("home"), state)
+        };
+
+        let payload = fixture_payload();
+        let first_chunk = 64 * 1024usize;
+
+        {
+            let (root, home, state) = make_idle_update_state();
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            let target = root.path().join("models").join("standard.gguf");
+            let lock_path = model_download_lock_path(&target);
+
+            let (url, chunk_sent, release_server, server) =
+                spawn_blocked_first_chunk_server(payload.clone(), first_chunk).await;
+            let spec = leaked_spec(url, &payload);
+            let partial = model_partial_path(&target, spec);
+
+            let flush_entered = Arc::new(Notify::new());
+            let flush_release = Arc::new(Notify::new());
+            let flush_completed = Arc::new(AtomicBool::new(false));
+            let flusher = GatedPartialFlusher {
+                entered: Arc::clone(&flush_entered),
+                release: Arc::clone(&flush_release),
+                completed: Arc::clone(&flush_completed),
+            };
+
+            let node_guard = state.node.lock().await;
+            assert!(update_fence_admission_block(&state).is_none());
+
+            let d_state = Arc::clone(&state);
+            let d_coord = Arc::clone(&coordinator);
+            let d_target = target.clone();
+            let download = tokio::spawn(async move {
+                download_model_for_state_with(
+                    &d_state,
+                    &d_coord,
+                    Arc::new(|| None),
+                    reqwest::Client::new(),
+                    spec,
+                    d_target,
+                    FAST_RETRY,
+                    flusher,
+                    |_| {},
+                )
+                .await
+            });
+
+            chunk_sent.notified().await;
+            wait_for_partial_len(&partial, first_chunk as u64).await;
+            assert_eq!(coordinator.active_operation_count(), 1);
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .await
+                    .config
+                    .as_ref()
+                    .unwrap()
+                    .compute_consent,
+                Some(true)
+            );
+
+            let busy_locked =
+                try_prepare_auto_update_relaunch_with_policy_shutdown_and_coordinator(
+                    &state,
+                    AppUpdateBoundary::Ordinary,
+                    true,
+                    || None,
+                    &coordinator,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(busy_locked, PrepareResult::Busy { .. }));
+            assert_eq!(coordinator.active_operation_count(), 1);
+            assert!(update_fence_admission_block(&state).is_none());
+            assert!(!flush_completed.load(Ordering::SeqCst));
+            assert!(!download.is_finished());
+
+            drop(node_guard);
+
+            let busy_policy =
+                try_prepare_auto_update_relaunch_with_policy_shutdown_and_coordinator(
+                    &state,
+                    AppUpdateBoundary::Ordinary,
+                    false,
+                    || None,
+                    &coordinator,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(busy_policy, PrepareResult::Busy { .. }));
+            assert_eq!(coordinator.active_operation_count(), 1);
+            assert!(update_fence_admission_block(&state).is_none());
+            assert!(!download.is_finished());
+
+            let p_state = Arc::clone(&state);
+            let p_coord = Arc::clone(&coordinator);
+            let prepare = tokio::spawn(async move {
+                prepare_update_relaunch_with_shutdown_and_coordinator(
+                    &p_state,
+                    AppUpdateBoundary::Ordinary,
+                    || None,
+                    &p_coord,
+                )
+                .await
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), flush_entered.notified())
+                .await
+                .expect("prepare_update_relaunch must cancel active stream into partial flush");
+            assert_eq!(
+                update_fence_admission_block(&state).as_deref(),
+                Some(UPDATE_HOLDS_NODE)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(
+                !prepare.is_finished(),
+                "prepare_update_relaunch must wait until active download flush and lock release finish"
+            );
+            assert!(!flush_completed.load(Ordering::SeqCst));
+
+            flush_release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), prepare)
+                .await
+                .expect("prepare_update_relaunch must finish after flush drains")
+                .unwrap()
+                .unwrap();
+
+            assert!(flush_completed.load(Ordering::SeqCst));
+            assert_eq!(coordinator.active_operation_count(), 0);
+            assert_eq!(coordinator.active_count(), 0);
+            assert!(matches!(
+                try_open_and_lock_exclusive_file(&lock_path, "model download"),
+                Ok(TryLockFileOutcome::Acquired(_))
+            ));
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&partial).unwrap(), &payload[..first_chunk]);
+
+            let download_err = tokio::time::timeout(std::time::Duration::from_secs(5), download)
+                .await
+                .expect("drained download must complete promptly")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(download_err, UPDATE_HOLDS_NODE);
+            release_server.notify_one();
+            server.await.unwrap();
+
+            let blocked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let blocked_url = format!(
+                "http://{}/llama-2-7b-chat.Q4_K_M.gguf",
+                blocked_listener.local_addr().unwrap()
+            );
+            let blocked_hits = Arc::new(AtomicUsize::new(0));
+            let hits_ref = Arc::clone(&blocked_hits);
+            let blocked_server = tokio::spawn(async move {
+                while let Ok((_stream, _)) = blocked_listener.accept().await {
+                    hits_ref.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let blocked_spec = leaked_spec(blocked_url, &payload);
+
+            let busy_node_guard = state.node.lock().await;
+            assert_eq!(
+                update_fence_admission_block(&state).as_deref(),
+                Some(UPDATE_HOLDS_NODE)
+            );
+
+            let fresh_download_err = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                download_model_for_state_with(
+                    &state,
+                    &coordinator,
+                    Arc::new(|| None),
+                    reqwest::Client::new(),
+                    blocked_spec,
+                    target.clone(),
+                    FAST_RETRY,
+                    DirectPartialFlusher,
+                    |_| {},
+                ),
+            )
+            .await
+            .expect(
+                "fresh post-drain download must refuse immediately without waiting on busy node",
+            )
+            .unwrap_err();
+            assert_eq!(fresh_download_err, UPDATE_HOLDS_NODE);
+            assert_eq!(blocked_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(coordinator.active_operation_count(), 0);
+
+            let fresh_remove_err = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                remove_model_for_state_with(
+                    &state,
+                    &coordinator,
+                    Arc::new(|| None),
+                    target.clone(),
+                ),
+            )
+            .await
+            .expect("fresh post-drain remove_model must refuse immediately while node is busy")
+            .unwrap_err();
+            assert_eq!(fresh_remove_err, UPDATE_HOLDS_NODE);
+            assert_eq!(std::fs::read(&partial).unwrap(), &payload[..first_chunk]);
+
+            let fresh_cancel = state.startup_retry_cancel.subscribe();
+            let fresh_ctx = prep_ctx(&state, &coordinator, &fresh_cancel);
+            let fresh_prep_err = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reconcile_startup_model_prep_with(
+                    &fresh_ctx,
+                    &|| None,
+                    |_path, _cancel| panic!("update-fenced install must not verify"),
+                    |_cfg| async { panic!("update-fenced install must not download") },
+                ),
+            )
+            .await
+            .expect("fresh startup prep must refuse immediately while node is busy")
+            .unwrap_err();
+            assert_eq!(fresh_prep_err, UPDATE_HOLDS_NODE);
+
+            let stale_snapshot_facts = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                background_promotion_facts_with(
+                    &fresh_ctx,
+                    &home,
+                    BackgroundFactsState {
+                        closing: false,
+                        update_fenced: false,
+                        running_as_observer: true,
+                        diagnostic_only: false,
+                    },
+                    |_tier, _disk| async {
+                        panic!("live update fence must suppress cached model probe even on stale snapshot")
+                    },
+                    |_tier| async {
+                        panic!("live update fence must suppress disk probe even on stale snapshot")
+                    },
+                ),
+            )
+            .await
+            .expect("stale-snapshot background facts must refuse immediately while node is busy");
+            assert_eq!(
+                plan_tick(stale_snapshot_facts, &MainsUnmetered),
+                TickPlan::Monitor
+            );
+
+            let persist_err = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                persist_promotion_if_still_consented_checked(
+                    &state,
+                    false,
+                    None,
+                    "/blocked/standard.gguf".into(),
+                ),
+            )
+            .await
+            .expect("promotion persistence must refuse immediately while update fence is held")
+            .unwrap_err();
+            assert_eq!(persist_err, UPDATE_HOLDS_NODE);
+            assert_eq!(
+                state.store.lock().await.config.as_ref().unwrap().role,
+                "observer"
+            );
+
+            drop(busy_node_guard);
+            blocked_server.abort();
+
+            begin_update_handoff_with_shutdown_and_coordinator(&state, || None, &coordinator)
+                .await
+                .unwrap();
+            assert!(abort_update_relaunch_inner(&state).await.is_err());
+
+            let busy_after_failed_abort = state.node.lock().await;
+            assert_eq!(
+                update_fence_admission_block(&state).as_deref(),
+                Some(UPDATE_HOLDS_NODE)
+            );
+            let post_failed_abort_err = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                download_model_for_state_with(
+                    &state,
+                    &coordinator,
+                    Arc::new(|| None),
+                    reqwest::Client::new(),
+                    blocked_spec,
+                    target,
+                    FAST_RETRY,
+                    DirectPartialFlusher,
+                    |_| {},
+                ),
+            )
+            .await
+            .expect("failed abort must keep admission gate closed while node is busy")
+            .unwrap_err();
+            assert_eq!(post_failed_abort_err, UPDATE_HOLDS_NODE);
+            drop(busy_after_failed_abort);
+        }
+
+        {
+            let (root, _home, state) = make_idle_update_state();
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            prepare_update_relaunch_with_shutdown_and_coordinator(
+                &state,
+                AppUpdateBoundary::Ordinary,
+                || None,
+                &coordinator,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                update_fence_admission_block(&state).as_deref(),
+                Some(UPDATE_HOLDS_NODE)
+            );
+
+            abort_update_relaunch_inner(&state).await.unwrap();
+            let busy_after_reopen = state.node.lock().await;
+            assert!(update_fence_admission_block(&state).is_none());
+
+            let target = root.path().join("models").join("standard.gguf");
+            let (url, _ranges, server) = spawn_mirror(payload.clone(), vec![Reply::Full]).await;
+            let spec = leaked_spec(url, &payload);
+            let installed = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                download_model_for_state_with(
+                    &state,
+                    &coordinator,
+                    Arc::new(|| None),
+                    reqwest::Client::new(),
+                    spec,
+                    target.clone(),
+                    FAST_RETRY,
+                    DirectPartialFlusher,
+                    |_| {},
+                ),
+            )
+            .await
+            .expect("released update fence must admit downloads even when node lock is busy")
+            .unwrap();
+            server.await.unwrap();
+            drop(busy_after_reopen);
+
+            assert_eq!(installed, target.to_string_lossy().into_owned());
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+            assert_eq!(coordinator.active_operation_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_node_and_app_shutdown_drain_active_download_while_holding_node_mutex_without_deadlock(
+    ) {
+        use super::model_download_tests::{
+            fixture_payload, leaked_spec, spawn_blocked_first_chunk_server, wait_for_partial_len,
+            GatedPartialFlusher, FAST_RETRY,
+        };
+        use crate::app_shutdown::ManagedNodeStopOutcome;
+
+        let payload = fixture_payload();
+        let first_chunk = 64 * 1024usize;
+
+        for shutdown_stop in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = Arc::new(state_with_store(&app_data, store));
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+
+            let target = root.path().join("models").join("standard.gguf");
+            let lock_path = model_download_lock_path(&target);
+            let (url, chunk_sent, release_server, server) =
+                spawn_blocked_first_chunk_server(payload.clone(), first_chunk).await;
+            let spec = leaked_spec(url, &payload);
+            let partial = model_partial_path(&target, spec);
+
+            let flush_entered = Arc::new(Notify::new());
+            let flush_release = Arc::new(Notify::new());
+            let flush_completed = Arc::new(AtomicBool::new(false));
+            let flusher = GatedPartialFlusher {
+                entered: Arc::clone(&flush_entered),
+                release: Arc::clone(&flush_release),
+                completed: Arc::clone(&flush_completed),
+            };
+
+            let node_guard = state.node.lock().await;
+            let _store_guard = state.store.lock().await;
+            let _data_dir_guard = state.data_dir.lock().await;
+
+            let s_state = Arc::clone(&state);
+            let s_coord = Arc::clone(&coordinator);
+            let stop_task = tokio::spawn(async move {
+                if shutdown_stop {
+                    let outcome = stop_node_for_app_shutdown_with_coordinator(&s_state, &s_coord)
+                        .await
+                        .expect("shutdown stop must drain cleanly");
+                    assert_eq!(outcome, ManagedNodeStopOutcome::StoppedCleanly);
+                } else {
+                    stop_node_inner_with_coordinator(&s_state, &s_coord)
+                        .await
+                        .expect("manual stop must drain cleanly");
+                }
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(
+                !stop_task.is_finished(),
+                "stop must block waiting for state.node before its second drain"
+            );
+
+            let d_state = Arc::clone(&state);
+            let d_coord = Arc::clone(&coordinator);
+            let d_target = target.clone();
+            let download = tokio::spawn(async move {
+                download_model_for_state_with(
+                    &d_state,
+                    &d_coord,
+                    Arc::new(|| None),
+                    reqwest::Client::new(),
+                    spec,
+                    d_target,
+                    FAST_RETRY,
+                    flusher,
+                    |_| {},
+                )
+                .await
+            });
+
+            chunk_sent.notified().await;
+            wait_for_partial_len(&partial, first_chunk as u64).await;
+            assert_eq!(coordinator.active_operation_count(), 1);
+            assert!(matches!(
+                try_open_and_lock_exclusive_file(&lock_path, "model download"),
+                Ok(TryLockFileOutcome::Busy)
+            ));
+
+            drop(node_guard);
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), flush_entered.notified())
+                .await
+                .expect("second drain under state.node must cancel active download into flush");
+            assert!(
+                state.node.try_lock().is_err(),
+                "stop must hold state.node during the second cancel_active_and_drain"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(
+                !stop_task.is_finished(),
+                "stop holding state.node must stay pending until flush and lock release finish"
+            );
+            assert!(!flush_completed.load(Ordering::SeqCst));
+
+            flush_release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), stop_task)
+                .await
+                .expect("second drain while holding node, store, and data_dir must not deadlock")
+                .unwrap();
+
+            assert!(flush_completed.load(Ordering::SeqCst));
+            assert_eq!(coordinator.active_operation_count(), 0);
+            assert_eq!(coordinator.active_count(), 0);
+            assert!(matches!(
+                try_open_and_lock_exclusive_file(&lock_path, "model download"),
+                Ok(TryLockFileOutcome::Acquired(_))
+            ));
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&partial).unwrap(), &payload[..first_chunk]);
+
+            let download_err = tokio::time::timeout(std::time::Duration::from_secs(5), download)
+                .await
+                .expect("drained download must resolve promptly after stop")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(download_err, PROMOTION_INTERRUPTED);
+            release_server.notify_one();
+            server.await.unwrap();
+        }
     }
 }
 

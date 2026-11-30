@@ -473,6 +473,9 @@ impl RetrySchedule {
 
 pub(crate) trait TickEnv {
     fn facts(&self) -> impl Future<Output = PromotionFacts> + Send;
+    fn diagnostic_facts(&self) -> impl Future<Output = PromotionFacts> + Send {
+        self.facts()
+    }
     fn promote_unless_busy(&self) -> impl Future<Output = Option<Result<(), String>>> + Send;
 }
 
@@ -529,9 +532,25 @@ pub(crate) fn record_outcome(outcome: &TickOutcome) {
     *DOWNLOAD_WAIT.lock().unwrap_or_else(|e| e.into_inner()) = wait_for_outcome(outcome);
 }
 
+pub(crate) async fn record_initial_diagnostic_wait<E: TickEnv>(
+    env: &E,
+    conditions: &impl DownloadConditions,
+) -> Option<SkipReason> {
+    match plan_tick(env.diagnostic_facts().await, conditions) {
+        TickPlan::Skip(reason) => {
+            record_outcome(&TickOutcome::Skipped(reason));
+            Some(reason)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) async fn run_retry_loop(app: tauri::AppHandle) {
     use tauri::Manager as _;
 
+    if crate::app_shutdown::is_shutdown_active(&app) {
+        return;
+    }
     let mut wakes = crate::wake::subscribe();
     let mut wakes_open = true;
     let mut schedule = RetrySchedule::new(Instant::now());
@@ -544,9 +563,7 @@ pub(crate) async fn run_retry_loop(app: tauri::AppHandle) {
             app: &app,
             state: state.inner(),
         };
-        if let TickPlan::Skip(reason) = plan_tick(env.facts().await, &SystemConditions) {
-            record_outcome(&TickOutcome::Skipped(reason));
-        }
+        let _ = record_initial_diagnostic_wait(&env, &SystemConditions).await;
     }
     loop {
         tokio::select! {
@@ -1238,5 +1255,73 @@ mod tests {
             0,
             "nothing downloads on battery"
         );
+    }
+
+    #[tokio::test]
+    async fn initial_diagnostic_wait_uses_diagnostic_facts_instead_of_full_facts() {
+        struct DiagnosticOnlyEnv {
+            facts_calls: AtomicUsize,
+            diagnostic_calls: AtomicUsize,
+            promotions: AtomicUsize,
+            diagnostic: PromotionFacts,
+        }
+
+        impl TickEnv for DiagnosticOnlyEnv {
+            async fn facts(&self) -> PromotionFacts {
+                self.facts_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("initial diagnostic wait must not invoke full verification facts")
+            }
+
+            async fn diagnostic_facts(&self) -> PromotionFacts {
+                self.diagnostic_calls.fetch_add(1, Ordering::SeqCst);
+                self.diagnostic
+            }
+
+            async fn promote_unless_busy(&self) -> Option<Result<(), String>> {
+                self.promotions.fetch_add(1, Ordering::SeqCst);
+                Some(Ok(()))
+            }
+        }
+
+        let env = DiagnosticOnlyEnv {
+            facts_calls: AtomicUsize::new(0),
+            diagnostic_calls: AtomicUsize::new(0),
+            promotions: AtomicUsize::new(0),
+            diagnostic: facts(PromotionNeed::Promote),
+        };
+        let reason = record_initial_diagnostic_wait(
+            &env,
+            &Conditions {
+                power: PowerSource::Battery,
+                metered: Some(false),
+            },
+        )
+        .await;
+        assert_eq!(reason, Some(SkipReason::OnBattery));
+        assert_eq!(env.diagnostic_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(env.facts_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(env.promotions.load(Ordering::SeqCst), 0);
+
+        let cached_env = DiagnosticOnlyEnv {
+            facts_calls: AtomicUsize::new(0),
+            diagnostic_calls: AtomicUsize::new(0),
+            promotions: AtomicUsize::new(0),
+            diagnostic: PromotionFacts {
+                cached_model_ready: true,
+                ..facts(PromotionNeed::Promote)
+            },
+        };
+        let cached_reason = record_initial_diagnostic_wait(
+            &cached_env,
+            &Conditions {
+                power: PowerSource::Battery,
+                metered: Some(true),
+            },
+        )
+        .await;
+        assert_eq!(cached_reason, None);
+        assert_eq!(cached_env.diagnostic_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cached_env.facts_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cached_env.promotions.load(Ordering::SeqCst), 0);
     }
 }
