@@ -2,14 +2,13 @@
 
 ## Current candidate: v0.7.15
 
-The unpublished v0.7.15 bridge candidate intends the owner-signed v0.8.28 node
-release and matching v0.8.28 desktop manifest once v0.8.28 is published;
-`crates/arc-legacy-bridge/pins/active.json` currently remains pinned to v0.8.27.
-After v0.8.28 publishes, repinning requires two separate updates: authenticated
-repinning of `pins/active.json` via `pin-release.py --tag v0.8.28 --write`
-(which writes only `pins/active.json`), and separately checking in the authentic
-published v0.8.28 `SHA256SUMS` and `SHA256SUMS.sig` unit-test fixtures along
-with updating their Rust `include_bytes!`/assertion references. The published
+The unpublished v0.7.15 bridge candidate pins the immutable, owner-signed
+v0.8.28 node release at `ed043e3a4ac71c32283a1fbc39b9c89005e4c1ff` and its
+matching desktop manifest. `crates/arc-legacy-bridge/pins/active.json` was
+regenerated from the published assets with
+`pin-release.py --tag v0.8.28 --write`. The authentic published `SHA256SUMS`
+and `SHA256SUMS.sig` unit-test fixtures and their Rust
+`include_bytes!`/assertion references bind that same release. The published
 global Latest is still v0.7.14, whose launcher pins v0.8.13. Candidate source is
 not evidence of publication or adoption. No historical installation estimate
 establishes how many independent operator machines are currently online.
@@ -46,28 +45,23 @@ performs mandatory full-file BLAKE3 model verification after binding early
 `install.sh` keeps its full `--check-only` check unchanged. Unsupported
 platforms fail closed before probing or spawning; released v0.7 had no Windows
 headless installer, so Windows v0.7 desktop installations remain observer-only
-until updated to the v0.8 desktop app. The intended `v0.8.28` node release
-supports bounded `community-shard-worker --check-header-only` qualification,
-while `pins/active.json` still awaits authenticated repinning after `v0.8.28`
-is published (an unrepinned `v0.8.27` pin lacks `--check-header-only` and
-falls back to `--full-integer-worker` in `auto`). Operators can persist an
+until updated to the v0.8 desktop app. The pinned `v0.8.28` node release
+supports bounded `community-shard-worker --check-header-only` qualification.
+Operators can persist an
 explicit override in `compute-worker-mode` (`--legacy-bridge-worker-mode
 auto|shard|full` or `--legacy-bridge-compute on --worker-mode ...`) without
 mutating `BridgeState`'s v0.7.14 schema or saved compute consent: `full`
 bypasses preflight, and `shard` fails closed on failed qualification. A v0.7
 desktop reaches a new app only through its existing local Settings update check
 against GitHub's global Latest `latest.json`. Because v0.8.28 remains
-non-Latest, v0.7 Settings checks will see v0.8.28 only after v0.8.28 publishes,
-v0.7.15 is repinned and qualified (including its non-Latest published-asset
+non-Latest, v0.7 Settings checks will see v0.8.28 only after
+v0.7.15 is qualified (including its non-Latest published-asset
 canary), and qualified v0.7.15 carrying the v0.8.28 `latest.json` is promoted to
 global Latest. Once installed, the v0.8.28 desktop can then use its automatic
 update and recovery paths and select partial inference where its saved compute
 choice and capacity permit.
 
-Before publishing, complete the post-publication `v0.8.28` updates
-(`pins/active.json` via `pin-release.py --tag v0.8.28 --write`, plus the
-authentic published `SHA256SUMS`/`SHA256SUMS.sig` fixtures and their Rust
-`include_bytes!`/assertion references) and require the legacy workflow's Linux
+Before publishing v0.7.15, require the legacy workflow's Linux
 and Windows unit and desktop acceptance jobs, the opt-in macOS desktop leg, both
 headless scenarios, and the signed-asset handoff with `desktop_tag=v0.8.28`
 (push runs derive `desktop_tag` from `pins/active.json`, while any explicit
@@ -75,8 +69,7 @@ headless scenarios, and the signed-asset handoff with `desktop_tag=v0.8.28`
 fetch/build/signature checks and again at handoff assembly). The
 `previous-bridge` headless scenario first runs the immutable v0.7.14 launcher
 and its real v0.8.13 node, then uses the unmodified daily updater to consume the
-candidate and move to the pinned node release (currently v0.8.27; v0.8.28 after
-repin). It verifies
+candidate and move to the pinned v0.8.28 node release. It verifies
 retention of the private-key bytes, public identity, context and data paths,
 saved compute opt-out, genesis binding and persisted WAL prefix. It then reopens
 the upgraded data with v0.8.13 and verifies that the real updater recovers again.

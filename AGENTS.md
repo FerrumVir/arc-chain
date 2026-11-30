@@ -614,13 +614,13 @@ request-success evidence.
 
 ## Releases and versions
 
-The separate legacy bridge candidate is unpublished v0.7.15; it intends the
-signed v0.8.28 node release once v0.8.28 publishes, while `pins/active.json`
-currently remains pinned to v0.8.27. Post-publication repinning requires
-regenerating `pins/active.json` via `pin-release.py --tag v0.8.28 --write`
-(which writes only `pins/active.json`) and separately checking in the authentic
-published v0.8.28 `SHA256SUMS` and `SHA256SUMS.sig` fixtures plus updating
-their Rust `include_bytes!`/assertion references. Automatic handoff runs derive
+The separate legacy bridge candidate is unpublished v0.7.15 and pins the
+immutable, owner-signed v0.8.28 node release at
+`ed043e3a4ac71c32283a1fbc39b9c89005e4c1ff`. `pins/active.json` was regenerated
+from the published release with `pin-release.py --tag v0.8.28 --write`.
+The authentic published `SHA256SUMS` and `SHA256SUMS.sig` fixtures and their
+Rust `include_bytes!`/assertion references bind the same release.
+Automatic handoff runs derive
 `desktop_tag` from `pins/active.json`, and any explicit `desktop_tag` or
 `latest.json` mismatch against `pins/active.json` fails closed before
 fetch/build/signature checks and again at handoff assembly. GitHub's published
@@ -630,8 +630,8 @@ handoff, and non-Latest published-asset canary qualify. Modern v0.8 releases
 see v0.8.28 only after qualified v0.7.15 carrying the v0.8.28 `latest.json` is
 promoted to global Latest. The headless acceptance runs both a fresh v0.7
 install and an existing immutable v0.7.14 bridge; the latter checks that the
-update from v0.8.13 to the pinned node release (currently v0.8.27; v0.8.28 after
-repin) preserves the bridge identity, data directory, WAL prefix, genesis
+update from v0.8.13 to the pinned v0.8.28 node release preserves the bridge
+identity, data directory, WAL prefix, genesis
 binding and saved compute opt-out. It also
 reopens upgraded data with the previous node, recovers through the real updater,
 and qualifies an explicitly opted-in worker against the old 30-second health
@@ -670,10 +670,8 @@ launched `arc-node` still performs full-file BLAKE3 model verification after
 early `/health` bind before registration or weights (`install.sh` retains full
 `--check-only`); unsupported platforms fail closed before probing or spawning,
 and v0.7 Windows desktops remain observer-only until the v0.8 desktop update.
-The intended `v0.8.28` node release supports bounded `--check-header-only`
-qualification, while `pins/active.json` awaits authenticated repinning once
-`v0.8.28` publishes (before repinning, the `v0.8.27` pin lacks
-`--check-header-only` and falls back to `--full-integer-worker` in `auto`).
+The pinned `v0.8.28` node release supports bounded `--check-header-only`
+qualification.
 Explicit `full` bypasses preflight, and explicit `shard` fails closed.
 The legacy workflow also accepts a published bridge tag and its expected Linux
 x86_64 SHA-256 from the qualified handoff. This separate read-only canary
@@ -687,8 +685,8 @@ Rollback and original-binary preservation classify exact version output and
 reject every bridge executable, including an older bridge version. An existing
 preserved original is never replaced by a later updater's previous binary.
 
-The checked-in candidate is 0.8.28; the published release remains
-0.8.27. v0.8.27 ships under `desktop-update-existing-validators-v1`, while
+The checked-in and published node release is 0.8.28. It ships under
+`desktop-update-existing-validators-v1`, while
 validators remain on v0.8.26. The headless installer defaults `--worker-mode`
 to `auto`. With a model it qualifies the pinned community partial-shard mode
 through the node's offline `community-shard-worker --check-only` command. The
