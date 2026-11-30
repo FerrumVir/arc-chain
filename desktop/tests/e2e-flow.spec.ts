@@ -320,15 +320,20 @@ test.describe("Spawn CLI contract (Rust source)", () => {
     ]) {
       expect(activeStart).toContain(flag);
     }
-    expect(activeStart).toContain("ensure_binary_supports_compute_mode(&binary, &launch_mode)?;");
-    expect(activeStart).toContain("append_compute_launch_args_for_mode(&mut cmd, config, &launch_mode);");
-    const modeBegin = production.indexOf("fn append_compute_launch_args_for_mode(");
+    expect(activeStart).toContain("probe_binary_help_tokens(&probe_binary)");
+    expect(activeStart).toContain("let resolved_launch = resolve_binary_launch_capabilities_with(");
+    expect(activeStart).toContain("|flag| help_tokens.contains(flag)");
+    expect(activeStart).toContain("append_compute_launch_args_for_launch(&mut cmd, config, &resolved_launch);");
+    expect(activeStart.indexOf("let resolved_launch = resolve_binary_launch_capabilities_with(")).toBeLessThan(
+      activeStart.indexOf("append_compute_launch_args_for_launch("),
+    );
+    const modeBegin = production.indexOf("fn append_compute_launch_args_for_launch(");
     expect(modeBegin).toBeGreaterThanOrEqual(0);
     const modeEnd = production.indexOf("\n}\n", modeBegin);
     expect(modeEnd).toBeGreaterThan(modeBegin);
     const modeArgs = production.slice(modeBegin, modeEnd);
-    expect(modeArgs).toContain("ManagedComputeLaunchMode::Observer => {}");
-    expect(modeArgs).toContain("ManagedComputeLaunchMode::FullIntegerWorker => append_compute_launch_args(cmd, config)");
+    expect(modeArgs).toContain("ResolvedComputeLaunch::Observer(isolation) => isolation.append_args(cmd)");
+    expect(modeArgs).toContain("ResolvedComputeLaunch::FullIntegerWorker => append_compute_launch_args(cmd, config)");
     for (const flag of [
       '"--community-shard-worker"',
       '"--community-shard-coordinator-url"',
@@ -456,6 +461,10 @@ test.describe("Keep-running lifecycle (auto-start + tray + auto-update)", () => 
   );
   const tray = fs.readFileSync(
     path.resolve(REPO_DESKTOP, "src-tauri", "src", "tray.rs"),
+    "utf8",
+  );
+  const appShutdown = fs.readFileSync(
+    path.resolve(REPO_DESKTOP, "src-tauri", "src", "app_shutdown.rs"),
     "utf8",
   );
   const cargo = fs.readFileSync(
@@ -658,18 +667,21 @@ test.describe("Keep-running lifecycle (auto-start + tray + auto-update)", () => 
 
   test("Quit menu stops arc-node cleanly before app.exit", () => {
     expect(tray).toMatch(/"quit"\s*=>/);
-    const stop = tray.indexOf("crate::commands::stop_node_inner(&state).await");
-    const exit = tray.indexOf("handle.exit(0)");
-    expect(stop, "Quit must await the shared Stop fence before exiting").toBeGreaterThanOrEqual(0);
-    expect(exit).toBeGreaterThan(stop);
-    const stopInnerBegin = commands.indexOf("pub(crate) async fn stop_node_inner(");
-    expect(stopInnerBegin).toBeGreaterThanOrEqual(0);
-    const stopInnerEnd = commands.indexOf("\n}", stopInnerBegin);
-    expect(stopInnerEnd).toBeGreaterThan(stopInnerBegin);
-    const stopInner = commands.slice(stopInnerBegin, stopInnerEnd);
-    expect(stopInner).toMatch(
-      /state\.cancel_startup_retry\(\);\s*let mut node = state\.node\.lock\(\)\.await;\s*state\.cancel_startup_retry\(\);\s*node\.stop\(\)\.await/,
-    );
+    expect(tray).toContain("crate::app_shutdown::request_shutdown(app, 0)");
+    expect(tray).not.toContain(".exit(");
+    expect(appShutdown).toContain("crate::commands::stop_node_for_app_shutdown(&state).await");
+    expect(appShutdown).toContain("run_supervised_drain(");
+    expect(appShutdown).toContain("move |code| exit_handle.exit(code)");
+    const supervisedBegin = appShutdown.indexOf("pub(crate) async fn run_supervised_drain<");
+    const supervisedEnd = appShutdown.indexOf("\n}", supervisedBegin);
+    expect(supervisedBegin).toBeGreaterThanOrEqual(0);
+    expect(supervisedEnd).toBeGreaterThan(supervisedBegin);
+    const supervised = appShutdown.slice(supervisedBegin, supervisedEnd);
+    expect(supervised).toContain("match tokio::spawn(stop_managed_node).await");
+    expect(supervised).toMatch(/if shutdown\.complete_drain_success\(ticket\)\s*\{\s*exit_app\(ticket\.exit_code\);/);
+    const failure = supervised.slice(supervised.indexOf("Ok(Err(stop_error)) =>"));
+    expect(failure).toContain("shutdown.complete_drain_failure");
+    expect(failure).not.toContain("exit_app(");
   });
 });
 

@@ -16115,8 +16115,10 @@ mod model_autodiscovery_policy_tests {
             ),
         ];
         for (argv, expected_flag) in conflicting_invocations {
-            let error = Cli::try_parse_from(*argv)
-                .expect_err("contradictory model-discovery flag must fail at parse time");
+            let error = match Cli::try_parse_from(*argv) {
+                Err(error) => error,
+                Ok(_) => panic!("contradictory model-discovery flag must fail at parse time"),
+            };
             assert_eq!(
                 error.kind(),
                 clap::error::ErrorKind::ArgumentConflict,

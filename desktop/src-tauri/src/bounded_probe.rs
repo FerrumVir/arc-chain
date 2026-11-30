@@ -305,6 +305,66 @@ mod unix_probe {
         reaped: bool,
     }
 
+    #[cfg(target_os = "macos")]
+    fn macos_group_has_only_exited_members(pgid: libc::pid_t) -> io::Result<bool> {
+        const PROCESS_GROUP_FILTER: u32 = 2;
+        let mut pids = [0 as libc::pid_t; 1024];
+        let buffer_bytes = std::mem::size_of_val(&pids) as libc::c_int;
+        let bytes = unsafe {
+            libc::proc_listpids(
+                PROCESS_GROUP_FILTER,
+                pgid as u32,
+                pids.as_mut_ptr().cast(),
+                buffer_bytes,
+            )
+        };
+        if bytes <= 0 {
+            return Err(io::Error::other(format!(
+                "could not inspect retained probe process group {pgid}"
+            )));
+        }
+        if bytes >= buffer_bytes || bytes as usize % std::mem::size_of::<libc::pid_t>() != 0 {
+            return Err(io::Error::other(
+                "probe process-group membership exceeds inspection bound",
+            ));
+        }
+        let members = &pids[..bytes as usize / std::mem::size_of::<libc::pid_t>()];
+        if !members.contains(&pgid) {
+            return Ok(false);
+        }
+        for &pid in members {
+            if pid <= 0 {
+                return Ok(false);
+            }
+            let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+            let expected = std::mem::size_of_val(&info) as libc::c_int;
+            let received = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDT_SHORTBSDINFO,
+                    1,
+                    (&mut info as *mut libc::proc_bsdshortinfo).cast(),
+                    expected,
+                )
+            };
+            if received <= 0 {
+                let error = io::Error::last_os_error();
+                if pid != pgid && error.raw_os_error() == Some(libc::ESRCH) {
+                    continue;
+                }
+                return Err(error);
+            }
+            if received != expected
+                || info.pbsi_pid != pid as u32
+                || info.pbsi_pgid != pgid as u32
+                || info.pbsi_status != libc::SZOMB
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     impl SupervisedUnixChild {
         fn spawn(
             program: &Path,
@@ -393,6 +453,13 @@ mod unix_probe {
             let rc = unsafe { libc::kill(neg_pgid, libc::SIGKILL) };
             if rc < 0 {
                 let error = io::Error::last_os_error();
+                #[cfg(target_os = "macos")]
+                if error.raw_os_error() == Some(libc::EPERM)
+                    && self.has_exited_without_reap()?
+                    && macos_group_has_only_exited_members(self.pgid)?
+                {
+                    return Ok(());
+                }
                 if error.raw_os_error() != Some(libc::ESRCH) {
                     return Err(error);
                 }
@@ -444,6 +511,7 @@ mod unix_probe {
                 Some(sentinel_read),
                 &mut sentinel_eof,
                 wait_timeout,
+                || self.kill_process_group(),
             );
             if !self.reaped {
                 if let Err(error) = self.reap_bounded(wait_timeout) {
@@ -563,6 +631,7 @@ mod unix_probe {
         sentinel: Option<&OwnedFd>,
         sentinel_eof: &mut bool,
         timeout: Duration,
+        mut terminate_remaining: impl FnMut() -> io::Result<()>,
     ) -> Result<(), TeardownFailure> {
         let stdout_fd = stdout.map(|pipe| pipe.as_raw_fd());
         let sentinel_fd = sentinel.map(AsRawFd::as_raw_fd);
@@ -606,6 +675,12 @@ mod unix_probe {
             if *stdout_eof && *sentinel_eof {
                 return Ok(());
             }
+
+            terminate_remaining().map_err(|cleanup| TeardownFailure {
+                operation: "terminate remaining probe group members",
+                cleanup,
+                original_cause: None,
+            })?;
 
             let now = Instant::now();
             if now >= deadline {
@@ -700,6 +775,7 @@ mod unix_probe {
             Some(&pipes.sentinel_read),
             &mut pipes.sentinel_eof,
             timeouts.reader,
+            || supervised.kill_process_group(),
         );
         if let Err(error) = supervised.reap_bounded(timeouts.wait) {
             if process_errors.is_empty() {
@@ -809,6 +885,7 @@ mod unix_probe {
                     Some(&pipes.sentinel_read),
                     &mut pipes.sentinel_eof,
                     timeouts.wait,
+                    || supervised.kill_process_group(),
                 ) {
                     cleanup_errors.push(failure.cleanup);
                 }
@@ -869,6 +946,31 @@ mod unix_probe {
             } else {
                 thread::sleep(wait);
             }
+        }
+    }
+    #[cfg(all(test, target_os = "macos"))]
+    mod macos_tests {
+        use super::*;
+
+        #[test]
+        fn retained_zombie_group_is_distinguished_from_a_live_member_before_reaping() {
+            let (mut child, _stdout, _sentinel) = SupervisedUnixChild::spawn(
+                Path::new("/bin/sleep"),
+                &["10"],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert!(!macos_group_has_only_exited_members(child.pgid).unwrap());
+            child.kill_process_group().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !child.has_exited_without_reap().unwrap() {
+                assert!(Instant::now() < deadline, "owned probe did not exit");
+                thread::sleep(POLL_INTERVAL);
+            }
+            assert!(macos_group_has_only_exited_members(child.pgid).unwrap());
+            child.kill_process_group().unwrap();
+            assert!(!child.reaped);
+            child.reap_bounded(Duration::from_secs(2)).unwrap();
         }
     }
 }
@@ -1830,6 +1932,7 @@ mod tests {
             Some(&read_fd),
             &mut sentinel_eof,
             Duration::from_millis(80),
+            || Ok(()),
         )
         .expect_err("open write end must return bounded TeardownFailure");
         assert_eq!(failure.operation, "verify probe pipe holders exited");
@@ -1844,9 +1947,57 @@ mod tests {
             Some(&read_fd),
             &mut sentinel_eof,
             Duration::from_secs(1),
+            || Ok(()),
         )
         .expect("dropped write end must reach EOF immediately");
         assert!(sentinel_eof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_retries_termination_while_an_owned_pipe_holder_remains() {
+        let (read_fd, write_fd) = unix_probe::create_cloexec_nonblocking_pipe().unwrap();
+        let mut writer = Some(write_fd);
+        let mut attempts = 0;
+        let mut stdout_eof = true;
+        let mut sentinel_eof = false;
+        unix_probe::wait_for_unix_pipes_closed(
+            None,
+            &mut stdout_eof,
+            Some(&read_fd),
+            &mut sentinel_eof,
+            Duration::from_secs(1),
+            || {
+                attempts += 1;
+                if attempts == 2 {
+                    drop(writer.take());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(sentinel_eof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_preserves_permission_failure_while_a_pipe_holder_remains() {
+        let (read_fd, _write_fd) = unix_probe::create_cloexec_nonblocking_pipe().unwrap();
+        let mut stdout_eof = true;
+        let mut sentinel_eof = false;
+        let failure = unix_probe::wait_for_unix_pipes_closed(
+            None,
+            &mut stdout_eof,
+            Some(&read_fd),
+            &mut sentinel_eof,
+            Duration::from_secs(1),
+            || Err(io::Error::from_raw_os_error(libc::EPERM)),
+        )
+        .unwrap_err();
+        assert_eq!(failure.operation, "terminate remaining probe group members");
+        assert_eq!(failure.cleanup.raw_os_error(), Some(libc::EPERM));
+        assert!(!sentinel_eof);
     }
 
     #[cfg(unix)]
@@ -1981,34 +2132,80 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore]
+    fn windows_closed_stdout_descendant_fixture() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "bounded_probe::tests::windows_sleeping_descendant_fixture",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        println!("owned-descendant-pid={}", child.id());
+        println!("--no-model-autodiscovery");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_sleeping_descendant_fixture() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_drains_closed_stdout_descendant_and_handles_pipe_holding_descendants() {
         let cmd = Path::new("cmd.exe");
         let dir = tempfile::tempdir().unwrap();
 
-        let hold_file = dir.path().join("closed-stdout-bg.log");
-        let closed_bg_script = write_windows_cmd(
-            dir.path(),
-            "closed-bg.cmd",
-            &format!(
-                "@echo off\r\nstart \"\" /B ping -n 30 127.0.0.1 >\"{}\" 2>&1\r\necho --no-model-autodiscovery\r\nexit /B 0\r\n",
-                hold_file.display()
-            ),
-        );
-        let closed_bg_arg = closed_bg_script.to_string_lossy().into_owned();
+        let executable = std::env::current_exe().unwrap();
         let bg_started = Instant::now();
         let bg_ok = run_bounded_stdout_command(
-            cmd,
-            &["/C", "call", &closed_bg_arg],
+            &executable,
+            &[
+                "--ignored",
+                "--exact",
+                "bounded_probe::tests::windows_closed_stdout_descendant_fixture",
+                "--nocapture",
+            ],
             Duration::from_secs(5),
             DEFAULT_PROBE_MAX_STDOUT_BYTES,
         )
         .expect("background descendant inside Windows job must drain on exit");
         assert!(bg_ok.status.success());
         assert!(bg_started.elapsed() < Duration::from_secs(5));
-        assert!(String::from_utf8_lossy(&bg_ok.stdout).contains("--no-model-autodiscovery"));
-        assert!(hold_file.exists());
-        std::fs::remove_file(&hold_file)
-            .expect("closed-stdout background descendant must be dead before probe returns");
+        let stdout = String::from_utf8_lossy(&bg_ok.stdout);
+        assert!(stdout.contains("--no-model-autodiscovery"));
+        let pid: u32 = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("owned-descendant-pid="))
+            .expect("the child fixture must actually spawn its descendant")
+            .parse()
+            .unwrap();
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if process.is_null() {
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(ERROR_INVALID_PARAMETER as i32)
+            );
+        } else {
+            let state = unsafe { WaitForSingleObject(process, 0) };
+            unsafe {
+                CloseHandle(process);
+            }
+            assert_eq!(
+                state, WAIT_OBJECT_0,
+                "the owned descendant must be dead before probe returns"
+            );
+        }
 
         let short_helper = write_windows_cmd(
             dir.path(),

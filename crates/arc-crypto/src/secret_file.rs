@@ -1330,7 +1330,7 @@ fn replace_private_write_through(staging: &Path, final_path: &Path) -> io::Resul
 
 #[cfg(windows)]
 fn replace_private_write_through(staging: &Path, final_path: &Path) -> io::Result<()> {
-    windows_move_path_write_through(staging, final_path, true)?;
+    platform::replace_private_with_open_readers(staging, final_path)?;
     let final_handle = open_private(final_path)?;
     validate_private(&final_handle, final_path)
 }
@@ -4311,6 +4311,27 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_private_replacement_keeps_old_readers_and_publishes_complete_new_bytes() {
+        let root = TestDir::new("windows-open-private-replacement");
+        let path = root.0.join("response");
+        let mut readers = Vec::new();
+        for generation in 0..24u8 {
+            let payload = vec![generation; 8192];
+            durably_replace_private(&path, &payload).unwrap();
+            let current = open_private(&path).unwrap();
+            readers.push((generation, current));
+        }
+        for (generation, mut reader) in readers {
+            validate_private(&reader, &path).unwrap();
+            let mut payload = Vec::new();
+            reader.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload, vec![generation; 8192]);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), vec![23; 8192]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_private_publication_supports_extended_length_paths() {
         use std::os::windows::ffi::OsStrExt as _;
 
@@ -4760,6 +4781,58 @@ mod platform {
 
     fn open_private_raw(path: &Path) -> io::Result<File> {
         open_private_raw_with_access(path, GENERIC_READ | READ_CONTROL)
+    }
+
+    pub(super) fn replace_private_with_open_readers(
+        staging: &Path,
+        final_path: &Path,
+    ) -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_WRITE_THROUGH, FILE_RENAME_INFO, FileRenameInfoEx,
+            SetFileInformationByHandle,
+        };
+
+        const REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+        const POSIX_REPLACEMENT_SEMANTICS: u32 = 0x0000_0002;
+        let destination = wide_path(final_path)?;
+        if destination.len() > 32_767 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private replacement path exceeds Windows path limit",
+            ));
+        }
+        let filename_bytes = (destination.len() - 1) * size_of::<u16>();
+        let buffer_bytes = size_of::<FILE_RENAME_INFO>() + destination.len() * size_of::<u16>();
+        let mut buffer =
+            vec![FILE_RENAME_INFO::default(); buffer_bytes.div_ceil(size_of::<FILE_RENAME_INFO>())];
+        buffer[0].Anonymous.Flags = REPLACE_IF_EXISTS | POSIX_REPLACEMENT_SEMANTICS;
+        buffer[0].FileNameLength = filename_bytes as u32;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | READ_CONTROL | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+            .open(staging)?;
+        validate_private(&file, staging)?;
+        let rename_info = buffer.as_mut_ptr();
+        unsafe {
+            destination.as_ptr().copy_to_nonoverlapping(
+                std::ptr::addr_of_mut!((*rename_info).FileName).cast::<u16>(),
+                destination.len(),
+            );
+        }
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle().cast::<c_void>(),
+                FileRenameInfoEx,
+                rename_info.cast::<c_void>(),
+                buffer_bytes as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        validate_private(&file, final_path)
     }
 
     fn open_private_raw_with_access(path: &Path, desired_access: u32) -> io::Result<File> {

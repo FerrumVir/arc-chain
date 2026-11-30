@@ -781,7 +781,17 @@ supervision (`desktop/src-tauri/src/bounded_probe.rs`: null stdin, discarded
 stderr, stdout-only 256 KiB / 5 s bounds, Unix dedicated process-group kill
 before reaping and Windows suspended startup into a kill-on-close Job Object,
 single-threaded `PeekNamedPipe` polling and explicit teardown-failure reporting)
-and caches parsed CLI flag
+with repeated owned-group termination until pipe closure. On macOS, a group-kill
+`EPERM` is accepted only while the leader remains unreaped and a bounded native
+process inspection proves every remaining group member is a zombie; live members,
+unreadable membership and truncated inspection still fail teardown. Windows
+environment and closed-stdout descendant regressions use actual Rust fixture
+processes rather than shell redirection assumptions. Private Windows replacement
+uses a validated, write-through source handle and `FileRenameInfoEx` POSIX
+replacement semantics so existing authenticated response readers retain the old
+complete file while new readers open the replacement; unavailable semantics fail
+closed. Native regressions retain old readers across repeated publications.
+The capability probe caches parsed CLI flag
 tokens once per exact canonical executable identity only after a clean exit `0`
 (transient spawn, non-zero, timeout, overflow, and teardown failures are never
 cached). Captured older-binary durability recovery (`recovery_launch`) remains a

@@ -10750,13 +10750,35 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn managed_environment_fixture_child() {
+        for (label, variable) in [
+            ("comm", "ARC_COMMUNITY_RPC_URLS"),
+            ("model", "ARC_MODEL_URL"),
+            ("keep", "ARC_TEST_KEEP_ENV"),
+        ] {
+            println!(
+                "{label}={}",
+                std::env::var(variable).unwrap_or_else(|_| "UNSET".into())
+            );
+        }
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn configure_node_process_scrubs_polluted_env_in_spawned_child() {
-        let script = "if defined ARC_COMMUNITY_RPC_URLS (echo comm=%ARC_COMMUNITY_RPC_URLS%) else (echo comm=UNSET) & if defined ARC_MODEL_URL (echo model=%ARC_MODEL_URL%) else (echo model=UNSET) & if defined ARC_TEST_KEEP_ENV (echo keep=%ARC_TEST_KEEP_ENV%) else (echo keep=UNSET)";
+        let executable = std::env::current_exe().unwrap();
+        let arguments = [
+            "--ignored",
+            "--exact",
+            "node_manager::tests::managed_environment_fixture_child",
+            "--nocapture",
+        ];
 
-        let mut unscrubbed = Command::new("cmd.exe");
+        let mut unscrubbed = Command::new(&executable);
         unscrubbed
-            .args(["/C", script])
+            .args(arguments)
             .env("ARC_COMMUNITY_RPC_URLS", "https://polluted.invalid")
             .env("ARC_MODEL_URL", "https://polluted.invalid/model.gguf")
             .env("ARC_TEST_KEEP_ENV", "preserved");
@@ -10776,9 +10798,9 @@ mod tests {
             "{unscrubbed_text}"
         );
 
-        let mut scrubbed = Command::new("cmd.exe");
+        let mut scrubbed = Command::new(&executable);
         scrubbed
-            .args(["/C", script])
+            .args(arguments)
             .env("ARC_COMMUNITY_RPC_URLS", "https://polluted.invalid")
             .env("ARC_MODEL_URL", "https://polluted.invalid/model.gguf")
             .env("ARC_TEST_KEEP_ENV", "preserved");
