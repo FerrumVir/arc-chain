@@ -13701,14 +13701,14 @@ impl CommittedRewardMarkerScope {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommittedRewardMarkerConflict {
-    JobAlreadyPaid {
+    Job {
         scope: CommittedRewardMarkerScope,
     },
-    WorkerCertificateAlreadyPaid {
+    WorkerCertificate {
         scope: CommittedRewardMarkerScope,
         prior_job_id: Option<Hash256>,
     },
-    RecoveryProbeAlreadyPaid {
+    RecoveryProbe {
         scope: CommittedRewardMarkerScope,
         prior_job_id: Option<Hash256>,
     },
@@ -13717,49 +13717,47 @@ enum CommittedRewardMarkerConflict {
 impl CommittedRewardMarkerConflict {
     fn scope(self) -> CommittedRewardMarkerScope {
         match self {
-            Self::JobAlreadyPaid { scope }
-            | Self::WorkerCertificateAlreadyPaid { scope, .. }
-            | Self::RecoveryProbeAlreadyPaid { scope, .. } => scope,
+            Self::Job { scope }
+            | Self::WorkerCertificate { scope, .. }
+            | Self::RecoveryProbe { scope, .. } => scope,
         }
     }
 
     fn prior_job_id(self) -> Option<Hash256> {
         match self {
-            Self::JobAlreadyPaid { .. } => None,
-            Self::WorkerCertificateAlreadyPaid { prior_job_id, .. }
-            | Self::RecoveryProbeAlreadyPaid { prior_job_id, .. } => prior_job_id,
+            Self::Job { .. } => None,
+            Self::WorkerCertificate { prior_job_id, .. }
+            | Self::RecoveryProbe { prior_job_id, .. } => prior_job_id,
         }
     }
 
     fn approval_error_message(self) -> &'static str {
         match self {
-            Self::JobAlreadyPaid { .. } => "job already has a mined reward receipt",
-            Self::WorkerCertificateAlreadyPaid { .. } => {
+            Self::Job { .. } => "job already has a mined reward receipt",
+            Self::WorkerCertificate { .. } => {
                 "worker certificate already has a mined reward receipt"
             }
-            Self::RecoveryProbeAlreadyPaid { .. } => {
-                "recovery probe already has a mined reward receipt"
-            }
+            Self::RecoveryProbe { .. } => "recovery probe already has a mined reward receipt",
         }
     }
 
     fn status(self) -> &'static str {
         match self {
-            Self::JobAlreadyPaid { .. } => "reward_job_already_paid_receipt_unavailable",
-            Self::WorkerCertificateAlreadyPaid { .. } => "reward_certificate_already_paid",
-            Self::RecoveryProbeAlreadyPaid { .. } => "reward_recovery_probe_already_paid",
+            Self::Job { .. } => "reward_job_already_paid_receipt_unavailable",
+            Self::WorkerCertificate { .. } => "reward_certificate_already_paid",
+            Self::RecoveryProbe { .. } => "reward_recovery_probe_already_paid",
         }
     }
 
     fn reason(self) -> &'static str {
         match self {
-            Self::JobAlreadyPaid { .. } => {
+            Self::Job { .. } => {
                 "job already has a committed mined reward marker on chain, but no local canonical 0x25 transaction receipt is indexed"
             }
-            Self::WorkerCertificateAlreadyPaid { .. } => {
+            Self::WorkerCertificate { .. } => {
                 "worker certificate already has a committed mined reward marker under a prior job; this job was not newly rewarded"
             }
-            Self::RecoveryProbeAlreadyPaid { .. } => {
+            Self::RecoveryProbe { .. } => {
                 "recovery probe identity already has a committed mined reward marker; this job was not newly rewarded"
             }
         }
@@ -13767,13 +13765,13 @@ impl CommittedRewardMarkerConflict {
 
     fn evidence_source(self) -> &'static str {
         match self {
-            Self::JobAlreadyPaid { .. } => {
+            Self::Job { .. } => {
                 "committed chain marker exists for this job without a local indexed 0x25 receipt; no new transaction was submitted"
             }
-            Self::WorkerCertificateAlreadyPaid { .. } => {
+            Self::WorkerCertificate { .. } => {
                 "committed chain marker proves this worker certificate was already paid under a prior job; inference verification is separate from payment and this job was not newly rewarded"
             }
-            Self::RecoveryProbeAlreadyPaid { .. } => {
+            Self::RecoveryProbe { .. } => {
                 "committed chain marker proves this recovery probe identity was already paid; inference verification is separate from payment and this job was not newly rewarded"
             }
         }
@@ -13850,7 +13848,7 @@ fn committed_reward_marker_conflict(
         CommunityInferenceRewardBody::v3_marker_address(&reward.chain_domain, &reward.job_id)
     });
     if let Some((scope, _)) = committed_reward_marker_account(state, v3_job, legacy_job) {
-        return Some(CommittedRewardMarkerConflict::JobAlreadyPaid { scope });
+        return Some(CommittedRewardMarkerConflict::Job { scope });
     }
     let legacy_certificate = CommunityInferenceRewardBody::certificate_marker_address(
         &reward.chain_domain,
@@ -13867,12 +13865,10 @@ fn committed_reward_marker_conflict(
     if let Some((scope, account)) =
         committed_reward_marker_account(state, v3_certificate, legacy_certificate)
     {
-        return Some(
-            CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
-                scope,
-                prior_job_id: committed_marker_prior_job_id(&account, reward.job_id),
-            },
-        );
+        return Some(CommittedRewardMarkerConflict::WorkerCertificate {
+            scope,
+            prior_job_id: committed_marker_prior_job_id(&account, reward.job_id),
+        });
     }
     if let Some(legacy_probe) = CommunityInferenceRewardBody::recovery_probe_marker_address(
         &reward.chain_domain,
@@ -13889,7 +13885,7 @@ fn committed_reward_marker_conflict(
         if let Some((scope, account)) =
             committed_reward_marker_account(state, v3_probe, legacy_probe)
         {
-            return Some(CommittedRewardMarkerConflict::RecoveryProbeAlreadyPaid {
+            return Some(CommittedRewardMarkerConflict::RecoveryProbe {
                 scope,
                 prior_job_id: committed_marker_prior_job_id(&account, reward.job_id),
             });

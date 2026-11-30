@@ -251,7 +251,7 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     assert_eq!(
         committed_reward_marker_conflict(&state, legacy_reward),
-        Some(CommittedRewardMarkerConflict::RecoveryProbeAlreadyPaid {
+        Some(CommittedRewardMarkerConflict::RecoveryProbe {
             scope: CommittedRewardMarkerScope::Legacy,
             prior_job_id: Some(prior_probe_job),
         })
@@ -262,12 +262,10 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     assert_eq!(
         committed_reward_marker_conflict(&state, legacy_reward),
-        Some(
-            CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
-                scope: CommittedRewardMarkerScope::Legacy,
-                prior_job_id: Some(prior_cert_job),
-            }
-        )
+        Some(CommittedRewardMarkerConflict::WorkerCertificate {
+            scope: CommittedRewardMarkerScope::Legacy,
+            prior_job_id: Some(prior_cert_job),
+        })
     );
     state.update_account(
         &legacy_job,
@@ -275,7 +273,7 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     assert_eq!(
         committed_reward_marker_conflict(&state, legacy_reward),
-        Some(CommittedRewardMarkerConflict::JobAlreadyPaid {
+        Some(CommittedRewardMarkerConflict::Job {
             scope: CommittedRewardMarkerScope::Legacy,
         })
     );
@@ -333,7 +331,7 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     assert_eq!(
         committed_reward_marker_conflict(&state, v3_reward),
-        Some(CommittedRewardMarkerConflict::RecoveryProbeAlreadyPaid {
+        Some(CommittedRewardMarkerConflict::RecoveryProbe {
             scope: CommittedRewardMarkerScope::V3,
             prior_job_id: Some(prior_probe_job),
         })
@@ -344,12 +342,10 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     assert_eq!(
         committed_reward_marker_conflict(&state, v3_reward),
-        Some(
-            CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
-                scope: CommittedRewardMarkerScope::V3,
-                prior_job_id: None,
-            }
-        )
+        Some(CommittedRewardMarkerConflict::WorkerCertificate {
+            scope: CommittedRewardMarkerScope::V3,
+            prior_job_id: None,
+        })
     );
     state.update_account(
         &v3_cert,
@@ -357,12 +353,10 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     assert_eq!(
         committed_reward_marker_conflict(&state, v3_reward),
-        Some(
-            CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
-                scope: CommittedRewardMarkerScope::V3,
-                prior_job_id: Some(prior_cert_job),
-            }
-        )
+        Some(CommittedRewardMarkerConflict::WorkerCertificate {
+            scope: CommittedRewardMarkerScope::V3,
+            prior_job_id: Some(prior_cert_job),
+        })
     );
     state.update_account(
         &v3_job,
@@ -370,7 +364,7 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     assert_eq!(
         committed_reward_marker_conflict(&state, v3_reward),
-        Some(CommittedRewardMarkerConflict::JobAlreadyPaid {
+        Some(CommittedRewardMarkerConflict::Job {
             scope: CommittedRewardMarkerScope::V3,
         })
     );
@@ -405,12 +399,10 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     assert_eq!(
         committed_reward_marker_conflict(&legacy_state, &legacy_payload.reward),
-        Some(
-            CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
-                scope: CommittedRewardMarkerScope::Legacy,
-                prior_job_id: Some(prior_cert_job),
-            }
-        )
+        Some(CommittedRewardMarkerConflict::WorkerCertificate {
+            scope: CommittedRewardMarkerScope::Legacy,
+            prior_job_id: Some(prior_cert_job),
+        })
     );
 
     let _ = std::fs::remove_dir_all(temporary);
