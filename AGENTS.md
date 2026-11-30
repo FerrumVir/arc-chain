@@ -685,8 +685,8 @@ Rollback and original-binary preservation classify exact version output and
 reject every bridge executable, including an older bridge version. An existing
 preserved original is never replaced by a later updater's previous binary.
 
-The checked-in and published node release is 0.8.28. It ships under
-`desktop-update-existing-validators-v1`, while
+The checked-in and published node release is 0.8.28.
+v0.8.28 ships under `desktop-update-existing-validators-v1`, while
 validators remain on v0.8.26. The headless installer defaults `--worker-mode`
 to `auto`. With a model it qualifies the pinned community partial-shard mode
 through the node's offline `community-shard-worker --check-only` command. The
@@ -750,7 +750,7 @@ Other packaging commands remain single-attempt.
 - `.github/workflows/release.yml` runs on a `v*.*.*` tag push or a manual
   dispatch (lines 8-12). The current procedures are
   `scripts/release/EXISTING-CHAIN-UPDATE.md` and `scripts/recovery/README.md`.
-- The doc contract test pins the published version at 0.8.27 and the candidate
+- The doc contract test pins the published version at 0.8.28 and the candidate
   at 0.8.28, pins the exact published installer digest, requires the
   `desktop-update-existing-validators-v1` release profile, and keeps the actual
   validator baseline at v0.8.26. Active install links change only after

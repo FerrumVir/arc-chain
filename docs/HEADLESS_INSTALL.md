@@ -36,7 +36,7 @@ macOS or Windows-version floor.
 
 ## Linux and macOS
 
-For the published v0.8.27 release, download the installer from the
+For the published v0.8.28 release, download the installer from the
 owner-created protected source tag and pin the same version when running it.
 Keeping download and execution separate makes network errors visible and
 lets you inspect the script first.
@@ -45,24 +45,24 @@ The v0.8.x release is intentionally not GitHub's global `latest` while legacy
 v0.7 updaters remain deployed. Those unsigned updaters are not a migration
 path. This release uses `desktop-update-existing-validators-v1`, while
 validators remain on v0.8.26.
-The v0.8.27 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
+The v0.8.28 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 An exact protected tag and verified installer do not reconstruct those inputs.
 
 Installs whose released v0.7 updater still runs unattended can instead be
 moved only by a separately qualified, owner-published legacy bridge release
-with the required cutover and retirement evidence; v0.8.27 does not supply it. It starts the pinned,
+with the required cutover and retirement evidence; v0.8.28 does not supply it. It starts the pinned,
 signature-verified v0.8 node at stake 0 in a fresh data directory and never
 writes v0.7 data. See [LEGACY-BRIDGE.md](LEGACY-BRIDGE.md).
 
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.27/install.sh
-ARC_INSTALL_SHA256=3ff9c530ad3585a5916d84098fd05984b0d454355a3751dba8a05df54b5b3c22
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.28/install.sh
+ARC_INSTALL_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.27
+bash install.sh --version 0.8.28
 ```
 
 The branch above uses `sha256sum` on Linux and the standard `shasum` fallback
@@ -96,21 +96,21 @@ Choose one setup after verifying the installer. These are alternatives.
 Install a Linux user service under `~/.arc`:
 
 ```bash
-bash install.sh --version 0.8.27
+bash install.sh --version 0.8.28
 ```
 
 Install a Linux system service under `/var/lib/arc-chain`. The invoking `sudo`
 user owns the node identity and data; a direct root login uses root:
 
 ```bash
-sudo bash install.sh --version 0.8.27 --system-service
+sudo bash install.sh --version 0.8.28 --system-service
 ```
 
 Choose a custom installation directory, data directory, and ports:
 
 ```bash
 bash install.sh \
-  --version 0.8.27 \
+  --version 0.8.28 \
   --install-dir "$HOME/.arc-custom" \
   --data-dir "$HOME/arc-chain-data" \
   --port 19090 \
@@ -120,25 +120,25 @@ bash install.sh \
 Install files without starting a service or scheduling updates:
 
 ```bash
-bash install.sh --version 0.8.27 --no-service --no-auto-update
+bash install.sh --version 0.8.28 --no-service --no-auto-update
 ```
 
 Provide a verified model and let automatic mode choose the worker role:
 
 ```bash
-bash install.sh --version 0.8.27 --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.28 --model /absolute/path/to/model.gguf
 ```
 
 Keep whole-model execution explicitly:
 
 ```bash
-bash install.sh --version 0.8.27 --worker-mode full --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.28 --worker-mode full --model /absolute/path/to/model.gguf
 ```
 
 Require partial-shard qualification before changing an existing service:
 
 ```bash
-bash install.sh --version 0.8.27 --worker-mode shard --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.28 --worker-mode shard --model /absolute/path/to/model.gguf
 ```
 
 The default node without `--model` is deliberately `--stake 0 --community-mode`,
@@ -244,7 +244,7 @@ printf '%s  %s\n' \
   08a5566d61d7cb6b420c3e4387a39e0078e1f2fe5f055f3a03887385304d4bfa \
   "$HOME/.arc-models/llama2-7b.gguf" | sha256sum -c -
 
-bash install.sh --version 0.8.27 \
+bash install.sh --version 0.8.28 \
   --model "$HOME/.arc-models/llama2-7b.gguf"
 ```
 
@@ -383,7 +383,7 @@ fresh data directory it writes `genesis.network-hash`. Startup fails closed if
 an existing WAL has no marker or if the stored hash differs from the selected
 genesis. A reachable HTTP process is not permission to bypass that check.
 
-Do not point v0.8.27 at a v0.7.11-or-earlier data directory. For a stake-zero
+Do not point v0.8.28 at a v0.7.11-or-earlier data directory. For a stake-zero
 observer, stop the old service, back up its identity and data for forensics, and
 install with a fresh data directory (for example a new `--data-dir` path). Do
 not copy the old WAL into it. A validator may move state only through the
@@ -500,14 +500,14 @@ needed to diagnose a failed recovery.
 
 | Symptom | Safe check and action |
 |---|---|
-| `sudo authorization failed` | Install as the login user with `bash install.sh --version 0.8.27 --user-service`, or deliberately use `sudo bash install.sh --version 0.8.27 --system-service`. Do not mix the two scopes. |
+| `sudo authorization failed` | Install as the login user with `bash install.sh --version 0.8.28 --user-service`, or deliberately use `sudo bash install.sh --version 0.8.28 --system-service`. Do not mix the two scopes. |
 | `No systemd user manager is reachable` over SSH | Use the explicit system service command above, or install with `--no-service` and run the printed command under your own supervisor. `sudo loginctl enable-linger "$USER"` is an optional administrator decision for a user service that must start before login. |
 | Model file is unreadable | As the account that will run the node, use `test -r /absolute/path/to/model.gguf`. Move the model to a directory that account can traverse or correct only the specific file/directory ownership; do not make the model or identity world-writable. |
 | Port is already in use | On Linux inspect `ss -ltnp` for RPC and `ss -lunp` for P2P, then choose unused explicit values with `--port` and `--p2p-port`. Do not kill an unidentified process. |
 | Service starts but health is `degraded` | Read the matching user/system journal above, confirm peers and the selected genesis/checkpoint, and run `bash scripts/arc-diagnose.sh` from a reviewed checkout. `degraded` is not fixed by exposing RPC publicly or reusing an old WAL. |
 | Update says no existing installation | Run the updater from the same install scope and exact install directory recorded in `install.conf`. Installs created with `--no-service` or `--no-auto-update` intentionally have no retained `arc-installer`; download, verify, and rerun `install.sh` manually. |
 | Legacy adoption rejects a service or PID | Do not rename or weaken files to bypass the check. Confirm that the service is the unmodified v0.7 default, that both `arc-updater` units are present or absent together, that `node.pid` still names the live ARC process, and that `~/.arc` plus its ancestors are not symlinks or group/world writable. Stop and preserve an unrecognized custom layout for manual review. |
-| Installer reports an incomplete release or checksum/signature failure | Stop. Confirm the exact v0.8.27 release contains every required platform asset and signed manifest. Never fall back to a desktop package, a moving URL, or an unsigned older binary. |
+| Installer reports an incomplete release or checksum/signature failure | Stop. Confirm the exact v0.8.28 release contains every required platform asset and signed manifest. Never fall back to a desktop package, a moving URL, or an unsigned older binary. |
 
 For a support report, share the operating system/architecture, release version,
 service scope, redacted journal error, local `/health` response, and the output
@@ -549,7 +549,7 @@ Linux system service:
 sudo /var/lib/arc-chain/bin/arc-installer --update-only --install-dir /var/lib/arc-chain --system-service
 ```
 
-Those commands intentionally do not pin v0.8.27: update mode resolves the
+Those commands intentionally do not pin v0.8.28: update mode resolves the
 newest complete release and refuses any downgrade. When the resolved release
 matches the installed version, `--update-only` checks `worker-policy.conf`: if
 the policy revision, running installer SHA-256, configured mode, model path, and
@@ -571,10 +571,10 @@ a freshly downloaded and SHA-256-verified `install.sh`.
 Pinning is deterministic and never means “nearest available version”:
 
 ```bash
-bash install.sh --version 0.8.27
+bash install.sh --version 0.8.28
 ```
 
-If `v0.8.27` lacks any required asset or checksum, installation fails with the
+If `v0.8.28` lacks any required asset or checksum, installation fails with the
 missing filename. If a newer version is already installed, the command refuses
 to downgrade it.
 
@@ -587,7 +587,7 @@ the same release and the allowed-signers file from the protected source tag:
 - `arc-cli-windows-x86_64.exe`
 - `SHA256SUMS`
 - `SHA256SUMS.sig`
-- `release/arc-release-allowed-signers` from tag `v0.8.27`
+- `release/arc-release-allowed-signers` from tag `v0.8.28`
 
 Windows OpenSSH 8.1 or newer is required; `ssh -V` prints the installed
 version. First use that client to authenticate the exact manifest, then compare

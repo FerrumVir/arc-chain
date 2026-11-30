@@ -40,8 +40,8 @@ CLAUDE_GUIDE="$REPO_ROOT/CLAUDE.md"
 RELEASE_WORKFLOW="$REPO_ROOT/.github/workflows/release.yml"
 CANDIDATE_VERSION=0.8.28
 CANDIDATE_SNAPSHOT_DATE=2026-11-28
-PUBLISHED_VERSION=0.8.27
-PUBLISHED_INSTALLER_SHA256=3ff9c530ad3585a5916d84098fd05984b0d454355a3751dba8a05df54b5b3c22
+PUBLISHED_VERSION=0.8.28
+PUBLISHED_INSTALLER_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
 PUBLISHED_RELEASE_PROFILE=desktop-update-existing-validators-v1
 VALIDATOR_BASELINE_VERSION=0.8.26
 
@@ -2509,8 +2509,8 @@ PY
     }
 }
 
-run_test 'workspace, desktop, and changelog agree on the release candidate; README names published v0.8.27 and validator baseline v0.8.26' candidate_version_is_consistent
-run_test 'install commands pin exact published v0.8.27 and preserve historical snapshots and legacy refusal' candidate_install_commands_are_exact_and_honest
+run_test 'workspace, desktop, and changelog agree on the release candidate; README names published v0.8.28 and validator baseline v0.8.26' candidate_version_is_consistent
+run_test 'install commands pin exact published v0.8.28 and preserve historical snapshots and legacy refusal' candidate_install_commands_are_exact_and_honest
 run_test 'headless worker-mode policy, same-version reconciliation, walkthrough full mode, and desktop update profile stay truthful' headless_worker_mode_and_desktop_profile_are_truthful
 run_test 'README and headless guide share the same unpinned update-only commands' manual_updater_commands_are_identical
 run_test 'headless platform claims match the canonical release asset contract' headless_platform_claims_match_release_assets
