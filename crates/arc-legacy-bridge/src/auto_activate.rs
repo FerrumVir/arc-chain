@@ -41,6 +41,7 @@ pub(crate) const DESKTOP_SUPERVISOR_SUBCOMMAND: &str = "--legacy-bridge-supervis
 
 const MAX_PREP_ATTEMPTS: u32 = 3;
 const PREP_RETRY_BACKOFFS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
+const PREP_RETRY_COOLDOWN: Duration = Duration::from_secs(20 * 60);
 const SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const OBSERVER_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(unix)]
@@ -90,6 +91,36 @@ enum PostPrepResolution {
         plan: LaunchPlan,
         role: WorkerLaunchRole,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrepAdmission {
+    Allow,
+    OptedOut,
+    StayObserver(String),
+    ConfigError(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepRetryPolicy {
+    BurstOnly,
+    BurstThenCooldown,
+}
+
+struct PrepRetryState {
+    burst_attempt: u32,
+    total_attempt: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl PrepRetryState {
+    fn initial() -> Self {
+        Self {
+            burst_attempt: 1,
+            total_attempt: 1,
+            next_retry_at: Some(Instant::now()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1809,6 +1840,12 @@ fn resolve_post_prep_with(
     log: &mut Log,
     resolve_role: impl FnOnce(&Layout, &Pins, &Path, &Compute, &mut Log) -> Result<WorkerLaunchRole>,
 ) -> Result<PostPrepResolution> {
+    if !ctx.pins.node_release.worker_names_privacy_safe {
+        return Ok(PostPrepResolution::StayObserver(format!(
+            "arc-node {} would publish this computer's hostname when it registers, so community registration and compute stay off until a bridge release pins a privacy-safe build",
+            ctx.pins.node_release.version
+        )));
+    }
     if consent::enrollment(ctx.layout)? == ComputeEnrollment::ExplicitOptOut {
         return Ok(PostPrepResolution::OptedOut);
     }
@@ -1833,12 +1870,83 @@ fn resolve_post_prep(ctx: &ActivationContext<'_>, log: &mut Log) -> Result<PostP
     resolve_post_prep_with(ctx, log, shard_policy::resolve_worker_role)
 }
 
+fn check_prep_admission_with(
+    ctx: &ActivationContext<'_>,
+    log: &mut Log,
+    memory_probe: impl FnOnce() -> std::result::Result<u64, MemoryProbeError>,
+) -> Result<PrepAdmission> {
+    if !ctx.pins.node_release.worker_names_privacy_safe {
+        return Ok(PrepAdmission::StayObserver(format!(
+            "arc-node {} would publish this computer's hostname when it registers, so community registration and compute stay off until a bridge release pins a privacy-safe build",
+            ctx.pins.node_release.version
+        )));
+    }
+    let enrollment = match consent::enrollment(ctx.layout) {
+        Ok(ComputeEnrollment::ExplicitOptOut) => return Ok(PrepAdmission::OptedOut),
+        Ok(enrollment) => enrollment,
+        Err(error) => {
+            log.warn(&format!(
+                "could not read compute consent before preparation: {error:#}"
+            ));
+            return Ok(PrepAdmission::ConfigError(format!(
+                "invalid compute consent ({error:#}); continuing as observer"
+            )));
+        }
+    };
+    let worker_mode = match consent::read_worker_mode(ctx.layout) {
+        Ok(mode) => mode,
+        Err(error) => {
+            log.warn(&format!(
+                "could not read compute worker mode before preparation: {error:#}"
+            ));
+            return Ok(PrepAdmission::ConfigError(format!(
+                "invalid compute worker mode ({error:#}); continuing as observer"
+            )));
+        }
+    };
+    match preflight_auto_activation_gate(
+        enrollment,
+        worker_mode,
+        ctx.pins.shard_worker.is_some(),
+        memory_probe,
+        log,
+    )? {
+        Some(reason) => Ok(PrepAdmission::StayObserver(reason)),
+        None => Ok(PrepAdmission::Allow),
+    }
+}
+
+fn check_prep_admission(ctx: &ActivationContext<'_>, log: &mut Log) -> Result<PrepAdmission> {
+    check_prep_admission_with(ctx, log, shard_policy::preflight_host_memory)
+}
+
 #[derive(Clone, Copy)]
 struct SuperviseTiming<'a> {
     retry_backoffs: &'a [Duration],
+    retry_cooldown: Duration,
     poll_interval: Duration,
     drain_timeout: Duration,
     stop_drain_timeout: Duration,
+}
+
+impl SuperviseTiming<'static> {
+    fn production(stop_drain_timeout: Duration) -> Self {
+        Self {
+            retry_backoffs: &PREP_RETRY_BACKOFFS,
+            retry_cooldown: PREP_RETRY_COOLDOWN,
+            poll_interval: SUPERVISOR_POLL_INTERVAL,
+            drain_timeout: OBSERVER_GRACEFUL_DRAIN_TIMEOUT,
+            stop_drain_timeout,
+        }
+    }
+}
+
+fn is_retryable_prep_exit_code(code: Option<i32>) -> bool {
+    matches!(code, Some(exit::EX_TEMPFAIL | exit::EX_UNAVAILABLE))
+}
+
+fn is_retryable_prep_exit(status: ExitStatus) -> bool {
+    is_retryable_prep_exit_code(status.code())
 }
 
 fn exit_code_for_status(status: ExitStatus) -> i32 {
@@ -1895,13 +2003,14 @@ fn cleanup_observer_if_live(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn supervise_loop(
+fn supervise_loop_with_admission(
     ctx: &ActivationContext<'_>,
     observer_plan: &LaunchPlan,
     observer: &mut OwnedObserverChild,
     timing: SuperviseTiming<'_>,
     log: &mut Log,
     stop_requested: impl Fn() -> Option<i32>,
+    mut check_admission: impl FnMut(&mut Log) -> Result<PrepAdmission>,
     mut spawn_prep: impl FnMut(u32) -> std::result::Result<OwnedPrepChild, PrepSpawnError>,
     mut on_prep_succeeded: impl FnMut(&mut Log) -> Result<PostPrepResolution>,
 ) -> Result<SupervisorOutcome> {
@@ -1914,6 +2023,7 @@ fn supervise_loop(
         timing,
         log,
         &stop_requested,
+        &mut check_admission,
         &mut spawn_prep,
         &mut on_prep_succeeded,
     );
@@ -1956,6 +2066,45 @@ fn supervise_loop(
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn supervise_loop(
+    ctx: &ActivationContext<'_>,
+    observer_plan: &LaunchPlan,
+    observer: &mut OwnedObserverChild,
+    timing: SuperviseTiming<'_>,
+    log: &mut Log,
+    stop_requested: impl Fn() -> Option<i32>,
+    spawn_prep: impl FnMut(u32) -> std::result::Result<OwnedPrepChild, PrepSpawnError>,
+    on_prep_succeeded: impl FnMut(&mut Log) -> Result<PostPrepResolution>,
+) -> Result<SupervisorOutcome> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let timed_out = std::cell::Cell::new(false);
+    let outcome = supervise_loop_with_admission(
+        ctx,
+        observer_plan,
+        observer,
+        timing,
+        log,
+        || {
+            if Instant::now() >= deadline {
+                timed_out.set(true);
+                Some(0)
+            } else {
+                stop_requested()
+            }
+        },
+        |log| check_prep_admission_with(ctx, log, || Ok(8 * shard_policy::GIB)),
+        spawn_prep,
+        on_prep_succeeded,
+    );
+    assert!(
+        !timed_out.get(),
+        "supervisor exceeded the 60-second test deadline; fix retry progress or the observer exit condition: {outcome:?}"
+    );
+    outcome
+}
+
 #[allow(clippy::too_many_arguments)]
 fn supervise_loop_inner(
     ctx: &ActivationContext<'_>,
@@ -1965,11 +2114,11 @@ fn supervise_loop_inner(
     timing: SuperviseTiming<'_>,
     log: &mut Log,
     stop_requested: &impl Fn() -> Option<i32>,
+    check_admission: &mut impl FnMut(&mut Log) -> Result<PrepAdmission>,
     spawn_prep: &mut impl FnMut(u32) -> std::result::Result<OwnedPrepChild, PrepSpawnError>,
     on_prep_succeeded: &mut impl FnMut(&mut Log) -> Result<PostPrepResolution>,
 ) -> Result<SupervisorOutcome> {
-    let mut attempt: u32 = 1;
-    let mut next_retry_at: Option<Instant> = Some(Instant::now());
+    let mut retry = PrepRetryState::initial();
 
     loop {
         if let Some(signal) = stop_requested() {
@@ -1997,12 +2146,12 @@ fn supervise_loop_inner(
         }
 
         if prep_child.is_none()
-            && let Some(retry_at) = next_retry_at
+            && let Some(retry_at) = retry.next_retry_at
             && Instant::now() >= retry_at
         {
-            next_retry_at = None;
-            match consent::enrollment(ctx.layout) {
-                Ok(ComputeEnrollment::ExplicitOptOut) => {
+            retry.next_retry_at = None;
+            match check_admission(log)? {
+                PrepAdmission::OptedOut => {
                     let _ = write_state(
                         ctx,
                         observer_plan,
@@ -2011,39 +2160,47 @@ fn supervise_loop_inner(
                         false,
                     );
                 }
-                Ok(_) => match spawn_prep(attempt) {
-                    Ok(child) => {
-                        *prep_child = Some(child);
+                PrepAdmission::ConfigError(reason) => {
+                    let _ = write_state(ctx, observer_plan, format!("off: {reason}"), log, false);
+                }
+                PrepAdmission::StayObserver(reason) => {
+                    write_state(ctx, observer_plan, format!("off: {reason}"), log, false)?;
+                }
+                PrepAdmission::Allow => {
+                    if let Some(signal) = stop_requested() {
+                        let observer_cleanup =
+                            observer.stop_on_bridge_shutdown(timing.stop_drain_timeout);
+                        return finalize_stop_cleanup(Ok(None), observer_cleanup, signal);
                     }
-                    Err(PrepSpawnError::FatalCleanup(error)) => {
-                        return Err(error);
+                    if let Some(status) = observer
+                        .try_wait()
+                        .context("failed to inspect observer process state")?
+                    {
+                        return Ok(SupervisorOutcome::Exit(exit_code_for_status(status)));
                     }
-                    Err(PrepSpawnError::Retryable(error)) => {
-                        log.warn(&format!(
-                            "could not start model preparation attempt {attempt}/{MAX_PREP_ATTEMPTS}: {error}"
-                        ));
-                        schedule_retry_or_stay_observer(
-                            ctx,
-                            observer_plan,
-                            &mut attempt,
-                            &mut next_retry_at,
-                            timing.retry_backoffs,
-                            &format!("could not start model preparation: {error}"),
-                            log,
-                        )?;
+                    match spawn_prep(retry.total_attempt) {
+                        Ok(child) => {
+                            *prep_child = Some(child);
+                        }
+                        Err(PrepSpawnError::FatalCleanup(error)) => {
+                            return Err(error);
+                        }
+                        Err(PrepSpawnError::Retryable(error)) => {
+                            log.warn(&format!(
+                                "could not start model preparation attempt {}/{MAX_PREP_ATTEMPTS}: {error}",
+                                retry.burst_attempt
+                            ));
+                            schedule_retry_or_stay_observer(
+                                ctx,
+                                observer_plan,
+                                &mut retry,
+                                timing,
+                                PrepRetryPolicy::BurstOnly,
+                                &format!("could not start model preparation: {error}"),
+                                log,
+                            )?;
+                        }
                     }
-                },
-                Err(error) => {
-                    log.warn(&format!(
-                        "could not read compute consent before preparation: {error:#}"
-                    ));
-                    let _ = write_state(
-                        ctx,
-                        observer_plan,
-                        format!("off: invalid compute consent ({error:#}); continuing as observer"),
-                        log,
-                        false,
-                    );
                 }
             }
         }
@@ -2061,21 +2218,30 @@ fn supervise_loop_inner(
                     "model preparation exited with {}",
                     exit_code_for_status(status)
                 );
-                log.warn(&format!(
-                    "automatic model preparation attempt {attempt}/{MAX_PREP_ATTEMPTS} failed: {reason}"
-                ));
-                schedule_retry_or_stay_observer(
-                    ctx,
-                    observer_plan,
-                    &mut attempt,
-                    &mut next_retry_at,
-                    timing.retry_backoffs,
-                    &reason,
-                    log,
-                )?;
+                if is_retryable_prep_exit(status) {
+                    log.warn(&format!(
+                        "automatic model preparation attempt {}/{MAX_PREP_ATTEMPTS} failed transiently: {reason}",
+                        retry.burst_attempt
+                    ));
+                    schedule_retry_or_stay_observer(
+                        ctx,
+                        observer_plan,
+                        &mut retry,
+                        timing,
+                        PrepRetryPolicy::BurstThenCooldown,
+                        &reason,
+                        log,
+                    )?;
+                } else {
+                    log.warn(&format!(
+                        "automatic model preparation stopped after non-retryable failure: {reason}"
+                    ));
+                    record_non_retryable_prep_stop(ctx, observer_plan, &mut retry, &reason, log)?;
+                }
             } else {
                 match on_prep_succeeded(log)? {
                     PostPrepResolution::OptedOut => {
+                        retry.next_retry_at = None;
                         write_state(
                             ctx,
                             observer_plan,
@@ -2085,18 +2251,20 @@ fn supervise_loop_inner(
                         )?;
                     }
                     PostPrepResolution::StayObserver(reason) => {
+                        retry.next_retry_at = None;
                         write_state(ctx, observer_plan, format!("off: {reason}"), log, false)?;
                     }
                     PostPrepResolution::RetryableFailure(reason) => {
                         log.warn(&format!(
-                            "automatic model preparation attempt {attempt}/{MAX_PREP_ATTEMPTS} incomplete: {reason}"
+                            "automatic model preparation attempt {}/{MAX_PREP_ATTEMPTS} incomplete: {reason}",
+                            retry.burst_attempt
                         ));
                         schedule_retry_or_stay_observer(
                             ctx,
                             observer_plan,
-                            &mut attempt,
-                            &mut next_retry_at,
-                            timing.retry_backoffs,
+                            &mut retry,
+                            timing,
+                            PrepRetryPolicy::BurstOnly,
                             &reason,
                             log,
                         )?;
@@ -2233,43 +2401,121 @@ fn supervise_promoted_worker(
     }
 }
 
-fn schedule_retry_or_stay_observer(
+fn record_non_retryable_prep_stop(
     ctx: &ActivationContext<'_>,
     observer_plan: &LaunchPlan,
-    attempt: &mut u32,
-    next_retry_at: &mut Option<Instant>,
-    retry_backoffs: &[Duration],
+    retry: &mut PrepRetryState,
     reason: &str,
     log: &mut Log,
 ) -> Result<()> {
-    if consent::enrollment(ctx.layout)? == ComputeEnrollment::ExplicitOptOut {
-        write_state(
+    retry.next_retry_at = None;
+    match consent::enrollment(ctx.layout) {
+        Ok(ComputeEnrollment::ExplicitOptOut) => write_state(
             ctx,
             observer_plan,
             "off: the operator turned compute contribution off".to_string(),
             log,
             false,
-        )?;
-        return Ok(());
+        ),
+        Ok(_) => write_state(
+            ctx,
+            observer_plan,
+            format!(
+                "off: automatic model preparation stopped after permanent failure ({reason}); continuing as observer"
+            ),
+            log,
+            false,
+        ),
+        Err(error) => {
+            log.warn(&format!(
+                "could not read compute consent after preparation failure: {error:#}"
+            ));
+            write_state(
+                ctx,
+                observer_plan,
+                format!("off: invalid compute consent ({error:#}); continuing as observer"),
+                log,
+                false,
+            )
+        }
     }
-    if *attempt < MAX_PREP_ATTEMPTS {
-        let backoff = retry_backoffs
-            .get((*attempt - 1) as usize)
+}
+
+fn schedule_retry_or_stay_observer(
+    ctx: &ActivationContext<'_>,
+    observer_plan: &LaunchPlan,
+    retry: &mut PrepRetryState,
+    timing: SuperviseTiming<'_>,
+    policy: PrepRetryPolicy,
+    reason: &str,
+    log: &mut Log,
+) -> Result<()> {
+    retry.next_retry_at = None;
+    match consent::enrollment(ctx.layout) {
+        Ok(ComputeEnrollment::ExplicitOptOut) => {
+            return write_state(
+                ctx,
+                observer_plan,
+                "off: the operator turned compute contribution off".to_string(),
+                log,
+                false,
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log.warn(&format!(
+                "could not read compute consent after preparation failure: {error:#}"
+            ));
+            return write_state(
+                ctx,
+                observer_plan,
+                format!("off: invalid compute consent ({error:#}); continuing as observer"),
+                log,
+                false,
+            );
+        }
+    }
+    if retry.burst_attempt < MAX_PREP_ATTEMPTS {
+        let backoff = timing
+            .retry_backoffs
+            .get((retry.burst_attempt - 1) as usize)
+            .or_else(|| timing.retry_backoffs.last())
             .copied()
             .unwrap_or(Duration::from_secs(15));
-        *attempt += 1;
-        *next_retry_at = Some(Instant::now() + backoff);
+        retry.burst_attempt += 1;
+        retry.total_attempt = retry.total_attempt.saturating_add(1);
+        retry.next_retry_at = Some(Instant::now() + backoff);
         return Ok(());
     }
-    write_state(
-        ctx,
-        observer_plan,
-        format!(
-            "off: automatic model preparation failed after {MAX_PREP_ATTEMPTS} attempts ({reason}); continuing as observer"
+    match policy {
+        PrepRetryPolicy::BurstThenCooldown => {
+            retry.burst_attempt = 1;
+            retry.total_attempt = retry.total_attempt.saturating_add(1);
+            retry.next_retry_at = Some(Instant::now() + timing.retry_cooldown);
+            log.warn(&format!(
+                "automatic model preparation failed after {MAX_PREP_ATTEMPTS} attempts ({reason}); continuing as observer and retrying after {}s cooldown",
+                timing.retry_cooldown.as_secs()
+            ));
+            write_state(
+                ctx,
+                observer_plan,
+                format!(
+                    "off: automatic model preparation failed after {MAX_PREP_ATTEMPTS} attempts ({reason}); continuing as observer and will retry after cooldown"
+                ),
+                log,
+                false,
+            )
+        }
+        PrepRetryPolicy::BurstOnly => write_state(
+            ctx,
+            observer_plan,
+            format!(
+                "off: automatic model preparation failed after {MAX_PREP_ATTEMPTS} attempts ({reason}); continuing as observer"
+            ),
+            log,
+            false,
         ),
-        log,
-        false,
-    )
+    }
 }
 
 fn launch_observer_directly(
@@ -2398,18 +2644,14 @@ fn supervise_in_process_unix(
         .with_context(|| format!("could not start {}", observer_plan.program.display()))?;
     drop(lock);
 
-    let outcome = supervise_loop(
+    let outcome = supervise_loop_with_admission(
         ctx,
         &observer_plan,
         &mut observer,
-        SuperviseTiming {
-            retry_backoffs: &PREP_RETRY_BACKOFFS,
-            poll_interval: SUPERVISOR_POLL_INTERVAL,
-            drain_timeout: OBSERVER_GRACEFUL_DRAIN_TIMEOUT,
-            stop_drain_timeout: OBSERVER_GRACEFUL_DRAIN_TIMEOUT,
-        },
+        SuperviseTiming::production(OBSERVER_GRACEFUL_DRAIN_TIMEOUT),
         log,
         stop_signal_received,
+        |log| check_prep_admission(ctx, log),
         |_| OwnedPrepChild::spawn_for_layout(ctx.layout, candidates),
         |log| resolve_post_prep(ctx, log),
     )?;
@@ -2949,18 +3191,14 @@ pub(crate) fn supervise_auto_activation(
         )?;
         drop(lock);
 
-        let outcome = supervise_loop(
+        let outcome = supervise_loop_with_admission(
             ctx,
             &observer_plan,
             &mut observer,
-            SuperviseTiming {
-                retry_backoffs: &PREP_RETRY_BACKOFFS,
-                poll_interval: SUPERVISOR_POLL_INTERVAL,
-                drain_timeout: OBSERVER_GRACEFUL_DRAIN_TIMEOUT,
-                stop_drain_timeout: PREP_CHILD_TERMINATE_TIMEOUT,
-            },
+            SuperviseTiming::production(PREP_CHILD_TERMINATE_TIMEOUT),
             log,
             stop_signal_received,
+            |log| check_prep_admission(ctx, log),
             |_| OwnedPrepChild::spawn_for_layout(ctx.layout, &candidates),
             |log| resolve_post_prep(ctx, log),
         )?;
@@ -3296,7 +3534,8 @@ mod tests {
             &mut log,
         )
         .unwrap_err();
-        assert_eq!(exit::code_for(&err), exit::EX_UNAVAILABLE);
+        assert_eq!(exit::code_for(&err), exit::EX_CONFIG);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
         assert!(!layout.model_record().exists());
         assert_eq!(
             fs::read(&corrupt_local).unwrap(),
@@ -3765,6 +4004,153 @@ mod tests {
         );
     }
 
+    #[test]
+    fn production_supervise_timing_exit_classification_and_retry_admission_fail_closed() {
+        assert_eq!(MAX_PREP_ATTEMPTS, 3);
+        assert_eq!(
+            PREP_RETRY_BACKOFFS,
+            [Duration::from_secs(5), Duration::from_secs(15)]
+        );
+        assert_eq!(PREP_RETRY_COOLDOWN, Duration::from_secs(20 * 60));
+        let prod = SuperviseTiming::production(OBSERVER_GRACEFUL_DRAIN_TIMEOUT);
+        assert_eq!(prod.retry_backoffs, &PREP_RETRY_BACKOFFS);
+        assert_eq!(prod.retry_cooldown, Duration::from_secs(20 * 60));
+        assert_eq!(prod.poll_interval, SUPERVISOR_POLL_INTERVAL);
+        assert_eq!(prod.drain_timeout, OBSERVER_GRACEFUL_DRAIN_TIMEOUT);
+        assert_eq!(prod.stop_drain_timeout, OBSERVER_GRACEFUL_DRAIN_TIMEOUT);
+
+        assert!(is_retryable_prep_exit_code(Some(exit::EX_TEMPFAIL)));
+        assert!(is_retryable_prep_exit_code(Some(exit::EX_UNAVAILABLE)));
+        for code in 0..=255 {
+            assert_eq!(
+                is_retryable_prep_exit_code(Some(code)),
+                code == 69 || code == 75,
+                "only unavailable (69) and temporary failure (75) may enter repeated preparation cycles; unexpected classification for {code}"
+            );
+        }
+        for non_retryable in [
+            None,
+            Some(exit::EX_OK),
+            Some(1),
+            Some(exit::EX_USAGE),
+            Some(exit::EX_SOFTWARE),
+            Some(exit::EX_CONFIG),
+        ] {
+            assert!(
+                !is_retryable_prep_exit_code(non_retryable),
+                "exit code {non_retryable:?} must not be retryable"
+            );
+        }
+
+        let temp = TempDir::new("auto-retry-admission");
+        let body = tiny_model_bytes();
+        let kind = if cfg!(windows) {
+            LegacyKind::Desktop
+        } else {
+            LegacyKind::Headless
+        };
+        let (layout, invocation, pins, release, archived) = test_fixture(&temp, kind, &body);
+        let address = "ab".repeat(32);
+        let ctx = ActivationContext {
+            layout: &layout,
+            invocation: &invocation,
+            pins: &pins,
+            release: &release,
+            archived: &archived,
+            address: &address,
+        };
+        let mut log = Log::stderr_only();
+
+        assert_eq!(
+            check_prep_admission_with(&ctx, &mut log, || Ok(8 * shard_policy::GIB)).unwrap(),
+            PrepAdmission::Allow
+        );
+
+        match check_prep_admission_with(&ctx, &mut log, || {
+            Err(MemoryProbeError::Unavailable(
+                "nominal RAM 8 GB is below the 16 GB shard worker requirement".to_string(),
+            ))
+        })
+        .unwrap()
+        {
+            PrepAdmission::StayObserver(reason) => {
+                assert!(reason.contains("host memory did not qualify"), "{reason}");
+            }
+            other => panic!("expected StayObserver, got {other:?}"),
+        }
+
+        let fatal = check_prep_admission_with(&ctx, &mut log, || {
+            Err(MemoryProbeError::FatalCleanup(
+                shard_policy::TeardownFailure::new(
+                    "host memory probe",
+                    io::Error::other("simulated retry probe teardown failure"),
+                    None,
+                ),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(exit::code_for(&fatal), exit::EX_SOFTWARE);
+
+        consent::write_worker_mode(&layout, WorkerModePreference::Shard).unwrap();
+        let shard_refused = check_prep_admission_with(&ctx, &mut log, || {
+            Err(MemoryProbeError::Unavailable("only 8 GB RAM".to_string()))
+        })
+        .unwrap_err();
+        assert_eq!(exit::code_for(&shard_refused), exit::EX_CONFIG);
+
+        fs::write(layout.worker_mode_file(), b"invalid\n").unwrap();
+        match check_prep_admission_with(&ctx, &mut log, || {
+            unreachable!("invalid worker mode must fail closed before probing memory")
+        })
+        .unwrap()
+        {
+            PrepAdmission::ConfigError(reason) => {
+                assert!(reason.contains("invalid compute worker mode"), "{reason}");
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+        let _ = fs::remove_file(layout.worker_mode_file());
+
+        fs::write(layout.consent_file(), b"maybe\n").unwrap();
+        match check_prep_admission_with(&ctx, &mut log, || {
+            unreachable!("invalid consent must fail closed before probing memory")
+        })
+        .unwrap()
+        {
+            PrepAdmission::ConfigError(reason) => {
+                assert!(reason.contains("invalid compute consent"), "{reason}");
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+
+        consent::write_consent(&layout, false).unwrap();
+        assert_eq!(
+            check_prep_admission_with(&ctx, &mut log, || {
+                unreachable!("explicit opt-out must suppress preparation before probing memory")
+            })
+            .unwrap(),
+            PrepAdmission::OptedOut
+        );
+
+        let mut unsafe_pins = pins.clone();
+        unsafe_pins.node_release.worker_names_privacy_safe = false;
+        let unsafe_ctx = ActivationContext {
+            pins: &unsafe_pins,
+            ..ctx
+        };
+        let _ = fs::remove_file(layout.consent_file());
+        match check_prep_admission_with(&unsafe_ctx, &mut log, || {
+            unreachable!("unsafe pin must stay observer before probing memory")
+        })
+        .unwrap()
+        {
+            PrepAdmission::StayObserver(reason) => {
+                assert!(reason.contains("privacy-safe"), "{reason}");
+            }
+            other => panic!("expected StayObserver, got {other:?}"),
+        }
+    }
+
     #[cfg(unix)]
     mod unix_supervisor_tests {
         use super::*;
@@ -3864,6 +4250,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(15),
                     drain_timeout: Duration::from_secs(5),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -3956,6 +4343,7 @@ mod tests {
                     &mut observer,
                     SuperviseTiming {
                         retry_backoffs: &[Duration::from_millis(20)],
+                        retry_cooldown: Duration::from_secs(60),
                         poll_interval: Duration::from_millis(15),
                         drain_timeout: Duration::from_secs(5),
                         stop_drain_timeout: Duration::from_secs(5),
@@ -4036,6 +4424,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(15),
                     drain_timeout: Duration::from_secs(5),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -4116,6 +4505,7 @@ mod tests {
                     &mut observer,
                     SuperviseTiming {
                         retry_backoffs: &[Duration::from_millis(20)],
+                        retry_cooldown: Duration::from_secs(60),
                         poll_interval: Duration::from_millis(15),
                         drain_timeout: Duration::from_secs(5),
                         stop_drain_timeout: Duration::from_secs(5),
@@ -4201,6 +4591,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(10),
                     drain_timeout: Duration::from_secs(2),
                     stop_drain_timeout: Duration::from_secs(2),
@@ -4316,6 +4707,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(15),
                     drain_timeout: Duration::from_secs(5),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -4436,6 +4828,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(15),
                     drain_timeout: Duration::from_secs(5),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -4502,6 +4895,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(15),
                     drain_timeout: Duration::from_secs(2),
                     stop_drain_timeout: Duration::from_secs(2),
@@ -4585,6 +4979,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(15),
                     drain_timeout: Duration::from_millis(120),
                     stop_drain_timeout: Duration::from_secs(2),
@@ -4640,7 +5035,10 @@ mod tests {
                 address: &address,
             };
             let fail_prep = temp.path().join("fail-prep.sh");
-            write_exec(&fail_prep, "#!/bin/sh\nexit 1\n");
+            write_exec(
+                &fail_prep,
+                &format!("#!/bin/sh\nexit {}\n", exit::EX_UNAVAILABLE),
+            );
             let release_retry = temp.path().join("release-retry");
             let obs_script = temp.path().join("gated-obs.sh");
             write_exec(
@@ -4678,6 +5076,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(10),
                     drain_timeout: Duration::from_secs(2),
                     stop_drain_timeout: Duration::from_secs(2),
@@ -4728,6 +5127,7 @@ mod tests {
                 &mut observer_opt_out,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(10),
                     drain_timeout: Duration::from_secs(2),
                     stop_drain_timeout: Duration::from_secs(2),
@@ -4881,6 +5281,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(15),
                     drain_timeout: Duration::from_millis(150),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -5041,6 +5442,7 @@ mod tests {
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(10),
                     drain_timeout: Duration::from_secs(2),
                     stop_drain_timeout: Duration::from_secs(2),
@@ -5063,6 +5465,683 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&obs_drained).unwrap(), "cleaned");
             assert_pid_gone(obs_pid);
+        }
+
+        #[test]
+        fn transient_prep_failures_recover_after_cooldown_and_promote_without_restart() {
+            let temp = TempDir::new("auto-sup-cooldown-recover");
+            let body = tiny_model_bytes();
+            let (layout, invocation, pins, release, archived) =
+                test_fixture(&temp, LegacyKind::Headless, &body);
+            let address = "91".repeat(32);
+            let ctx = ActivationContext {
+                layout: &layout,
+                invocation: &invocation,
+                pins: &pins,
+                release: &release,
+                archived: &archived,
+                address: &address,
+            };
+            let ready_file = temp.path().join("recover-obs-ready");
+            let drained_file = temp.path().join("recover-obs-drained");
+            let observer_script = temp.path().join("recover-obs.sh");
+            write_exec(
+                &observer_script,
+                &format!(
+                    "#!/bin/sh\ntrap 'printf drained > \"{}\"; exit 0' TERM\nprintf '%s' \"$$\" > \"{}\"\nwhile true; do sleep 1; done\n",
+                    drained_file.display(),
+                    ready_file.display()
+                ),
+            );
+            let unavail_prep = temp.path().join("unavail-prep.sh");
+            write_exec(
+                &unavail_prep,
+                &format!("#!/bin/sh\nexit {}\n", exit::EX_UNAVAILABLE),
+            );
+            let tempfail_prep = temp.path().join("tempfail-prep.sh");
+            write_exec(
+                &tempfail_prep,
+                &format!("#!/bin/sh\nexit {}\n", exit::EX_TEMPFAIL),
+            );
+            let ok_prep = temp.path().join("ok-prep.sh");
+            write_exec(&ok_prep, "#!/bin/sh\nexit 0\n");
+
+            let model_path = layout.model_destination(&pins.model.file_name);
+            layout::ensure_private_dir(&layout.models_dir()).unwrap();
+            fs::write(&model_path, &body).unwrap();
+            let expected_pin = pins.shard_worker.clone().unwrap();
+
+            let observer_plan = fake_observer_plan(&layout, &observer_script);
+            let mut observer = OwnedObserverChild::spawn(&observer_plan).unwrap();
+            let obs_pid = observer.id() as libc::pid_t;
+            wait_for_file(&ready_file, Duration::from_secs(2));
+            let initial_pid_text = fs::read_to_string(&ready_file).unwrap();
+
+            let cooldown = Duration::from_millis(90);
+            let spawn_history: Arc<std::sync::Mutex<Vec<(u32, Instant)>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_history = Arc::clone(&spawn_history);
+            let mut log = Log::stderr_only();
+            let outcome = supervise_loop(
+                &ctx,
+                &observer_plan,
+                &mut observer,
+                SuperviseTiming {
+                    retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: cooldown,
+                    poll_interval: Duration::from_millis(10),
+                    drain_timeout: Duration::from_secs(5),
+                    stop_drain_timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                || None,
+                |attempt| {
+                    seen_history.lock().unwrap().push((attempt, Instant::now()));
+                    let script = match attempt {
+                        1 | 3 => &unavail_prep,
+                        2 | 4 => &tempfail_prep,
+                        _ => &ok_prep,
+                    };
+                    let mut cmd = std::process::Command::new(script);
+                    OwnedPrepChild::spawn_command(&mut cmd)
+                },
+                |_| {
+                    let role = WorkerLaunchRole::CommunityShardWorker {
+                        model: model_path.clone(),
+                        pin: Box::new(expected_pin.clone()),
+                        max_working_set_bytes: 8 * shard_policy::GIB,
+                        admitted_max_resident_layers: 6,
+                    };
+                    let plan = launch::plan_for_role(&layout, &invocation, &pins, &release, &role);
+                    Ok(PostPrepResolution::Ready { plan, role })
+                },
+            )
+            .unwrap();
+
+            let history = spawn_history.lock().unwrap().clone();
+            let attempts: Vec<u32> = history.iter().map(|(attempt, _)| *attempt).collect();
+            assert_eq!(attempts, vec![1, 2, 3, 4, 5]);
+            assert!(
+                history[3].1.saturating_duration_since(history[2].1) >= cooldown,
+                "attempt 4 must wait at least one cooldown after attempt 3: {history:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&ready_file).unwrap(),
+                initial_pid_text,
+                "healthy observer must not restart before promotion"
+            );
+            assert_eq!(fs::read_to_string(&drained_file).unwrap(), "drained");
+            assert_pid_gone(obs_pid);
+            let state = BridgeState::read(&layout.state_file()).unwrap();
+            assert!(
+                state.compute.contains("will retry after cooldown"),
+                "{}",
+                state.compute
+            );
+            match outcome {
+                SupervisorOutcome::Promote { role, .. } => assert!(role.is_community_shard()),
+                other => panic!("expected Promote after cooldown recovery, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn stop_during_prep_cooldown_drains_observer_immediately_without_more_prep() {
+            let temp = TempDir::new("auto-sup-stop-cooldown");
+            let body = tiny_model_bytes();
+            let (layout, invocation, pins, release, archived) =
+                test_fixture(&temp, LegacyKind::Headless, &body);
+            let address = "92".repeat(32);
+            let ctx = ActivationContext {
+                layout: &layout,
+                invocation: &invocation,
+                pins: &pins,
+                release: &release,
+                archived: &archived,
+                address: &address,
+            };
+            let obs_ready = temp.path().join("stop-cd-ready");
+            let obs_drained = temp.path().join("stop-cd-drained");
+            let obs_script = temp.path().join("stop-cd-obs.sh");
+            write_exec(
+                &obs_script,
+                &format!(
+                    "#!/bin/sh\ntrap 'printf cooldown-drained > \"{}\"; exit 0' TERM\nprintf ready > \"{}\"\nwhile true; do sleep 1; done\n",
+                    obs_drained.display(),
+                    obs_ready.display()
+                ),
+            );
+            let tempfail_prep = temp.path().join("tempfail-prep.sh");
+            write_exec(
+                &tempfail_prep,
+                &format!("#!/bin/sh\nexit {}\n", exit::EX_TEMPFAIL),
+            );
+
+            let observer_plan = fake_observer_plan(&layout, &obs_script);
+            let mut observer = OwnedObserverChild::spawn(&observer_plan).unwrap();
+            let obs_pid = observer.id() as libc::pid_t;
+            wait_for_file(&obs_ready, Duration::from_secs(2));
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_at: Arc<std::sync::Mutex<Option<Instant>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let trigger_flag = Arc::clone(&stop_flag);
+            let trigger_at = Arc::clone(&stop_at);
+            let state_path = layout.state_file();
+            let watcher = std::thread::spawn(move || {
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(5) {
+                    if let Ok(state) = BridgeState::read(&state_path)
+                        && state.compute.contains("will retry after cooldown")
+                    {
+                        *trigger_at.lock().unwrap() = Some(Instant::now());
+                        trigger_flag.store(true, Ordering::SeqCst);
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                trigger_flag.store(true, Ordering::SeqCst);
+                false
+            });
+
+            let attempts = Arc::new(AtomicU32::new(0));
+            let seen_attempts = Arc::clone(&attempts);
+            let mut log = Log::stderr_only();
+            let outcome = supervise_loop(
+                &ctx,
+                &observer_plan,
+                &mut observer,
+                SuperviseTiming {
+                    retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_secs(60),
+                    poll_interval: Duration::from_millis(10),
+                    drain_timeout: Duration::from_secs(5),
+                    stop_drain_timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                || stop_flag.load(Ordering::SeqCst).then_some(libc::SIGTERM),
+                |_| {
+                    seen_attempts.fetch_add(1, Ordering::SeqCst);
+                    let mut cmd = std::process::Command::new(&tempfail_prep);
+                    OwnedPrepChild::spawn_command(&mut cmd)
+                },
+                |_| unreachable!("failing prep must not reach post-prep"),
+            )
+            .unwrap();
+
+            assert!(watcher.join().unwrap(), "supervisor never entered cooldown");
+            let stop_started = stop_at.lock().unwrap().expect("stop timestamp recorded");
+            assert!(
+                stop_started.elapsed() < Duration::from_secs(3),
+                "stop during 60s cooldown took too long ({:?})",
+                stop_started.elapsed()
+            );
+            assert_eq!(outcome, SupervisorOutcome::Exit(0));
+            assert_eq!(attempts.load(Ordering::SeqCst), MAX_PREP_ATTEMPTS);
+            assert_eq!(
+                fs::read_to_string(&obs_drained).unwrap(),
+                "cooldown-drained"
+            );
+            assert_pid_gone(obs_pid);
+        }
+
+        #[test]
+        fn opt_out_and_admission_loss_during_cooldown_suppress_further_prep() {
+            let temp = TempDir::new("auto-sup-optout-cooldown");
+            let body = tiny_model_bytes();
+            let (layout, invocation, pins, release, archived) =
+                test_fixture(&temp, LegacyKind::Headless, &body);
+            let address = "93".repeat(32);
+            let ctx = ActivationContext {
+                layout: &layout,
+                invocation: &invocation,
+                pins: &pins,
+                release: &release,
+                archived: &archived,
+                address: &address,
+            };
+            let unavail_prep = temp.path().join("unavail-prep.sh");
+            write_exec(
+                &unavail_prep,
+                &format!("#!/bin/sh\nexit {}\n", exit::EX_UNAVAILABLE),
+            );
+            let release_opt_out = temp.path().join("release-opt-out");
+            let obs_script = temp.path().join("optout-cd-obs.sh");
+            write_exec(
+                &obs_script,
+                &format!(
+                    "#!/bin/sh\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nexit 0\n",
+                    release_opt_out.display()
+                ),
+            );
+
+            let state_path = layout.state_file();
+            let layout_for_watcher = layout.clone();
+            let release_trigger = release_opt_out.clone();
+            let watcher = std::thread::spawn(move || {
+                let started = Instant::now();
+                let mut saw_cooldown = false;
+                while started.elapsed() < Duration::from_secs(5) {
+                    if let Ok(state) = BridgeState::read(&state_path)
+                        && state.compute.contains("will retry after cooldown")
+                    {
+                        saw_cooldown = true;
+                        consent::write_consent(&layout_for_watcher, false).unwrap();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let mut saw_opt_out = false;
+                let wait_opt_out = Instant::now();
+                while wait_opt_out.elapsed() < Duration::from_secs(5) {
+                    if let Ok(state) = BridgeState::read(&state_path)
+                        && state.compute == "off: the operator turned compute contribution off"
+                    {
+                        saw_opt_out = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(350));
+                let _ = fs::write(&release_trigger, b"go");
+                (saw_cooldown, saw_opt_out)
+            });
+
+            let observer_plan = fake_observer_plan(&layout, &obs_script);
+            let mut observer = OwnedObserverChild::spawn(&observer_plan).unwrap();
+            let attempts = Arc::new(AtomicU32::new(0));
+            let seen_attempts = Arc::clone(&attempts);
+            let mut log = Log::stderr_only();
+            let outcome = supervise_loop(
+                &ctx,
+                &observer_plan,
+                &mut observer,
+                SuperviseTiming {
+                    retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_millis(300),
+                    poll_interval: Duration::from_millis(10),
+                    drain_timeout: Duration::from_secs(2),
+                    stop_drain_timeout: Duration::from_secs(2),
+                },
+                &mut log,
+                || None,
+                |_| {
+                    seen_attempts.fetch_add(1, Ordering::SeqCst);
+                    let mut cmd = std::process::Command::new(&unavail_prep);
+                    OwnedPrepChild::spawn_command(&mut cmd)
+                },
+                |_| unreachable!("opt-out during cooldown must suppress promotion"),
+            )
+            .unwrap();
+            let (saw_cooldown, saw_opt_out) = watcher.join().unwrap();
+            assert!(saw_cooldown, "supervisor never entered cooldown");
+            assert!(
+                saw_opt_out,
+                "supervisor never observed opt-out at cooldown retry boundary"
+            );
+            assert_eq!(outcome, SupervisorOutcome::Exit(0));
+            assert_eq!(attempts.load(Ordering::SeqCst), MAX_PREP_ATTEMPTS);
+
+            let _ = fs::remove_file(layout.consent_file());
+            let _ = fs::remove_file(layout.state_file());
+            let _ = fs::remove_file(&release_opt_out);
+            let state_path2 = layout.state_file();
+            let watcher2 = std::thread::spawn(move || {
+                let started = Instant::now();
+                let mut saw_memory_stop = false;
+                while started.elapsed() < Duration::from_secs(5) {
+                    if let Ok(state) = BridgeState::read(&state_path2)
+                        && state.compute.contains("host memory did not qualify")
+                    {
+                        saw_memory_stop = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = fs::write(&release_opt_out, b"go");
+                saw_memory_stop
+            });
+
+            let mut observer2 = OwnedObserverChild::spawn(&observer_plan).unwrap();
+            let attempts2 = Arc::new(AtomicU32::new(0));
+            let seen_attempts2 = Arc::clone(&attempts2);
+            let admission_checks = Arc::new(AtomicU32::new(0));
+            let seen_checks = Arc::clone(&admission_checks);
+            let outcome2 = supervise_loop_with_admission(
+                &ctx,
+                &observer_plan,
+                &mut observer2,
+                SuperviseTiming {
+                    retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_millis(50),
+                    poll_interval: Duration::from_millis(10),
+                    drain_timeout: Duration::from_secs(2),
+                    stop_drain_timeout: Duration::from_secs(2),
+                },
+                &mut log,
+                || None,
+                |log| {
+                    let check = seen_checks.fetch_add(1, Ordering::SeqCst) + 1;
+                    check_prep_admission_with(&ctx, log, || {
+                        if check <= MAX_PREP_ATTEMPTS {
+                            Ok(8 * shard_policy::GIB)
+                        } else {
+                            Err(MemoryProbeError::Unavailable(
+                                "nominal RAM 8 GB is below the 16 GB shard worker requirement"
+                                    .to_string(),
+                            ))
+                        }
+                    })
+                },
+                |_| {
+                    seen_attempts2.fetch_add(1, Ordering::SeqCst);
+                    let mut cmd = std::process::Command::new(&unavail_prep);
+                    OwnedPrepChild::spawn_command(&mut cmd)
+                },
+                |_| unreachable!("ineligible host must stay observer without promoting"),
+            )
+            .unwrap();
+            assert!(
+                watcher2.join().unwrap(),
+                "supervisor never recorded memory disqualification at cooldown retry boundary"
+            );
+            assert_eq!(outcome2, SupervisorOutcome::Exit(0));
+            assert_eq!(attempts2.load(Ordering::SeqCst), MAX_PREP_ATTEMPTS);
+            assert_eq!(
+                admission_checks.load(Ordering::SeqCst),
+                MAX_PREP_ATTEMPTS + 1
+            );
+            let state2 = BridgeState::read(&layout.state_file()).unwrap();
+            assert!(
+                state2.compute.starts_with("off: ")
+                    && state2.compute.contains("host memory did not qualify"),
+                "{}",
+                state2.compute
+            );
+        }
+
+        #[test]
+        fn terminal_prep_failures_fail_closed_without_retrying() {
+            let temp = TempDir::new("auto-sup-terminal-fail");
+            let body = tiny_model_bytes();
+            let (layout, invocation, pins, release, archived) =
+                test_fixture(&temp, LegacyKind::Headless, &body);
+            let address = "94".repeat(32);
+            let ctx = ActivationContext {
+                layout: &layout,
+                invocation: &invocation,
+                pins: &pins,
+                release: &release,
+                archived: &archived,
+                address: &address,
+            };
+
+            let cases = [
+                (
+                    "ex_config",
+                    format!("#!/bin/sh\nexit {}\n", exit::EX_CONFIG),
+                ),
+                ("ex_usage", format!("#!/bin/sh\nexit {}\n", exit::EX_USAGE)),
+                (
+                    "ex_software",
+                    format!("#!/bin/sh\nexit {}\n", exit::EX_SOFTWARE),
+                ),
+                ("unknown_1", "#!/bin/sh\nexit 1\n".to_string()),
+                ("signal_kill", "#!/bin/sh\nkill -KILL $$\n".to_string()),
+            ];
+
+            for (label, script_body) in cases {
+                let _ = fs::remove_file(layout.state_file());
+                let prep_script = temp.path().join(format!("term-{label}.sh"));
+                write_exec(&prep_script, &script_body);
+                let release_file = temp.path().join(format!("release-{label}"));
+                let obs_script = temp.path().join(format!("obs-{label}.sh"));
+                write_exec(
+                    &obs_script,
+                    &format!(
+                        "#!/bin/sh\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nexit 0\n",
+                        release_file.display()
+                    ),
+                );
+                let state_path = layout.state_file();
+                let watcher = std::thread::spawn(move || {
+                    let started = Instant::now();
+                    let mut saw_stop = false;
+                    while started.elapsed() < Duration::from_secs(5) {
+                        if let Ok(state) = BridgeState::read(&state_path)
+                            && state.compute.contains("stopped after permanent failure")
+                        {
+                            saw_stop = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                    let _ = fs::write(&release_file, b"go");
+                    saw_stop
+                });
+
+                let observer_plan = fake_observer_plan(&layout, &obs_script);
+                let mut observer = OwnedObserverChild::spawn(&observer_plan).unwrap();
+                let attempts = Arc::new(AtomicU32::new(0));
+                let seen_attempts = Arc::clone(&attempts);
+                let mut log = Log::stderr_only();
+                let outcome = supervise_loop(
+                    &ctx,
+                    &observer_plan,
+                    &mut observer,
+                    SuperviseTiming {
+                        retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                        retry_cooldown: Duration::from_millis(40),
+                        poll_interval: Duration::from_millis(10),
+                        drain_timeout: Duration::from_secs(2),
+                        stop_drain_timeout: Duration::from_secs(2),
+                    },
+                    &mut log,
+                    || None,
+                    |_| {
+                        seen_attempts.fetch_add(1, Ordering::SeqCst);
+                        let mut cmd = std::process::Command::new(&prep_script);
+                        OwnedPrepChild::spawn_command(&mut cmd)
+                    },
+                    |_| unreachable!("{label}: terminal failure must never reach post-prep"),
+                )
+                .unwrap();
+
+                assert!(
+                    watcher.join().unwrap(),
+                    "{label}: terminal stop state missing"
+                );
+                assert_eq!(outcome, SupervisorOutcome::Exit(0), "{label}");
+                assert_eq!(
+                    attempts.load(Ordering::SeqCst),
+                    1,
+                    "{label}: terminal prep failure must not retry"
+                );
+                let state = BridgeState::read(&layout.state_file()).unwrap();
+                assert!(
+                    state.compute.starts_with("off: ")
+                        && state.compute.contains("stopped after permanent failure"),
+                    "{label}: {}",
+                    state.compute
+                );
+            }
+
+            let _ = fs::remove_file(layout.state_file());
+            let tempfail_script = temp.path().join("mixed-tempfail.sh");
+            write_exec(
+                &tempfail_script,
+                &format!("#!/bin/sh\nexit {}\n", exit::EX_TEMPFAIL),
+            );
+            let config_script = temp.path().join("mixed-config.sh");
+            write_exec(
+                &config_script,
+                &format!("#!/bin/sh\nexit {}\n", exit::EX_CONFIG),
+            );
+            let release_mixed = temp.path().join("release-mixed");
+            let obs_mixed = temp.path().join("obs-mixed.sh");
+            write_exec(
+                &obs_mixed,
+                &format!(
+                    "#!/bin/sh\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nexit 0\n",
+                    release_mixed.display()
+                ),
+            );
+            let state_path = layout.state_file();
+            let watcher_mixed = std::thread::spawn(move || {
+                let started = Instant::now();
+                let mut saw_stop = false;
+                while started.elapsed() < Duration::from_secs(5) {
+                    if let Ok(state) = BridgeState::read(&state_path)
+                        && state.compute.contains("stopped after permanent failure")
+                    {
+                        saw_stop = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(120));
+                let _ = fs::write(&release_mixed, b"go");
+                saw_stop
+            });
+            let observer_plan = fake_observer_plan(&layout, &obs_mixed);
+            let mut observer = OwnedObserverChild::spawn(&observer_plan).unwrap();
+            let mixed_attempts = Arc::new(AtomicU32::new(0));
+            let seen_mixed = Arc::clone(&mixed_attempts);
+            let mut log = Log::stderr_only();
+            let outcome_mixed = supervise_loop(
+                &ctx,
+                &observer_plan,
+                &mut observer,
+                SuperviseTiming {
+                    retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_millis(40),
+                    poll_interval: Duration::from_millis(10),
+                    drain_timeout: Duration::from_secs(2),
+                    stop_drain_timeout: Duration::from_secs(2),
+                },
+                &mut log,
+                || None,
+                |attempt| {
+                    seen_mixed.fetch_add(1, Ordering::SeqCst);
+                    let script = if attempt == 1 {
+                        &tempfail_script
+                    } else {
+                        &config_script
+                    };
+                    let mut cmd = std::process::Command::new(script);
+                    OwnedPrepChild::spawn_command(&mut cmd)
+                },
+                |_| unreachable!("mixed terminal failure must not reach post-prep"),
+            )
+            .unwrap();
+            assert!(watcher_mixed.join().unwrap());
+            assert_eq!(outcome_mixed, SupervisorOutcome::Exit(0));
+            assert_eq!(mixed_attempts.load(Ordering::SeqCst), 2);
+        }
+
+        #[test]
+        fn slow_prep_children_never_overlap_across_burst_and_cooldown_retries() {
+            let temp = TempDir::new("auto-sup-no-overlap");
+            let body = tiny_model_bytes();
+            let (layout, invocation, pins, release, archived) =
+                test_fixture(&temp, LegacyKind::Headless, &body);
+            let address = "95".repeat(32);
+            let ctx = ActivationContext {
+                layout: &layout,
+                invocation: &invocation,
+                pins: &pins,
+                release: &release,
+                archived: &archived,
+                address: &address,
+            };
+            let obs_ready = temp.path().join("no-overlap-obs-ready");
+            let obs_drained = temp.path().join("no-overlap-obs-drained");
+            let obs_script = temp.path().join("no-overlap-obs.sh");
+            write_exec(
+                &obs_script,
+                &format!(
+                    "#!/bin/sh\ntrap 'printf drained > \"{}\"; exit 0' TERM\nprintf ready > \"{}\"\nwhile true; do sleep 1; done\n",
+                    obs_drained.display(),
+                    obs_ready.display()
+                ),
+            );
+            let active_lock_dir = temp.path().join("active-prep.lockdir");
+            let overlap_marker = temp.path().join("overlap-detected");
+            let prep_script = temp.path().join("slow-serialized-prep.sh");
+            write_exec(
+                &prep_script,
+                &format!(
+                    "#!/bin/sh\nif ! mkdir \"{}\" 2>/dev/null; then\n  printf overlap > \"{}\"\n  exit {}\nfi\nsleep 0.12\nrmdir \"{}\"\nexit \"$1\"\n",
+                    active_lock_dir.display(),
+                    overlap_marker.display(),
+                    exit::EX_CONFIG,
+                    active_lock_dir.display()
+                ),
+            );
+
+            let model_path = layout.model_destination(&pins.model.file_name);
+            layout::ensure_private_dir(&layout.models_dir()).unwrap();
+            fs::write(&model_path, &body).unwrap();
+            let expected_pin = pins.shard_worker.clone().unwrap();
+
+            let observer_plan = fake_observer_plan(&layout, &obs_script);
+            let mut observer = OwnedObserverChild::spawn(&observer_plan).unwrap();
+            let obs_pid = observer.id() as libc::pid_t;
+            wait_for_file(&obs_ready, Duration::from_secs(2));
+
+            let attempts = Arc::new(AtomicU32::new(0));
+            let seen_attempts = Arc::clone(&attempts);
+            let mut log = Log::stderr_only();
+            let outcome = supervise_loop(
+                &ctx,
+                &observer_plan,
+                &mut observer,
+                SuperviseTiming {
+                    retry_backoffs: &[Duration::from_millis(10), Duration::from_millis(10)],
+                    retry_cooldown: Duration::from_millis(30),
+                    poll_interval: Duration::from_millis(10),
+                    drain_timeout: Duration::from_secs(5),
+                    stop_drain_timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                || None,
+                |attempt| {
+                    seen_attempts.fetch_add(1, Ordering::SeqCst);
+                    let code = match attempt {
+                        1 | 3 => exit::EX_UNAVAILABLE,
+                        2 | 4 => exit::EX_TEMPFAIL,
+                        _ => exit::EX_OK,
+                    };
+                    let mut cmd = std::process::Command::new(&prep_script);
+                    cmd.arg(code.to_string());
+                    OwnedPrepChild::spawn_command(&mut cmd)
+                },
+                |_| {
+                    let role = WorkerLaunchRole::CommunityShardWorker {
+                        model: model_path.clone(),
+                        pin: Box::new(expected_pin.clone()),
+                        max_working_set_bytes: 8 * shard_policy::GIB,
+                        admitted_max_resident_layers: 6,
+                    };
+                    let plan = launch::plan_for_role(&layout, &invocation, &pins, &release, &role);
+                    Ok(PostPrepResolution::Ready { plan, role })
+                },
+            )
+            .unwrap();
+
+            assert!(
+                !overlap_marker.exists(),
+                "supervisor spawned overlapping model preparation children"
+            );
+            assert!(
+                !active_lock_dir.exists(),
+                "last prep child must have exited cleanly before promotion"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 5);
+            assert_eq!(fs::read_to_string(&obs_drained).unwrap(), "drained");
+            assert_pid_gone(obs_pid);
+            assert!(matches!(outcome, SupervisorOutcome::Promote { .. }));
         }
     }
 
@@ -5237,8 +6316,13 @@ exit 0\r\n",
         }
 
         fn spawn_quick_ok_prep() -> std::result::Result<OwnedPrepChild, PrepSpawnError> {
+            spawn_exit_code_prep(exit::EX_OK)
+        }
+
+        fn spawn_exit_code_prep(code: i32) -> std::result::Result<OwnedPrepChild, PrepSpawnError> {
+            let code_arg = code.to_string();
             let mut cmd = std::process::Command::new(cmd_executable());
-            cmd.args(["/C", "exit", "0"]);
+            cmd.args(["/C", "exit", code_arg.as_str()]);
             OwnedPrepChild::spawn_command(&mut cmd)
         }
 
@@ -5342,6 +6426,7 @@ exit 0\r\n",
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(20),
                     drain_timeout: Duration::from_secs(15),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -5479,6 +6564,7 @@ exit 0\r\n",
                     &mut observer,
                     SuperviseTiming {
                         retry_backoffs: &[Duration::from_millis(20)],
+                        retry_cooldown: Duration::from_secs(60),
                         poll_interval: Duration::from_millis(20),
                         drain_timeout: Duration::from_secs(15),
                         stop_drain_timeout: Duration::from_secs(5),
@@ -5556,6 +6642,7 @@ exit 0\r\n",
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(20),
                     drain_timeout: Duration::from_secs(5),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -5635,6 +6722,7 @@ exit 0\r\n",
                     &mut obs_s,
                     SuperviseTiming {
                         retry_backoffs: &[Duration::from_millis(20)],
+                        retry_cooldown: Duration::from_secs(60),
                         poll_interval: Duration::from_millis(20),
                         drain_timeout: Duration::from_secs(5),
                         stop_drain_timeout: Duration::from_secs(5),
@@ -5745,6 +6833,7 @@ exit 0\r\n",
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(20),
                     drain_timeout: Duration::from_millis(200),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -5854,6 +6943,7 @@ exit 0\r\n",
                 &mut observer,
                 SuperviseTiming {
                     retry_backoffs: &[Duration::from_millis(20), Duration::from_millis(20)],
+                    retry_cooldown: Duration::from_secs(60),
                     poll_interval: Duration::from_millis(20),
                     drain_timeout: Duration::from_secs(5),
                     stop_drain_timeout: Duration::from_secs(5),
@@ -6126,6 +7216,190 @@ exit 0\r\n",
             );
             assert_eq!(
                 desktop_shutdown_lifecycle_state(&layout_u.data_dir()).unwrap(),
+                DesktopShutdownLifecycleState::Armed
+            );
+        }
+
+        #[test]
+        fn windows_transient_prep_recovers_after_cooldown_and_terminal_fails_closed() {
+            let ps_exe = powershell_executable();
+
+            let temp = TempDir::new("win-sup-cooldown-recover");
+            let body = tiny_model_bytes();
+            let (layout, invocation, pins, release, archived) =
+                test_fixture(&temp, LegacyKind::Desktop, &body);
+            let address = "de".repeat(32);
+            let ctx = ActivationContext {
+                layout: &layout,
+                invocation: &invocation,
+                pins: &pins,
+                release: &release,
+                archived: &archived,
+                address: &address,
+            };
+            let ready_file = temp.path().join("win-cd-ready");
+            let observer_ps1 = temp.path().join("mock-win-cd-clean.ps1");
+            let shutdown_control = DesktopShutdownControl::prepare(&layout.data_dir()).unwrap();
+            write_mock_observer_ps1(
+                &observer_ps1,
+                "clean_ack",
+                &ready_file,
+                shutdown_control.data_dir(),
+                &ps_exe,
+                &release.genesis,
+                None,
+            );
+            let observer_plan = mock_windows_observer_plan(&layout, &observer_ps1);
+            let mut observer = OwnedObserverChild::spawn_with_shutdown_control(
+                &observer_plan,
+                shutdown_control,
+                &ps_exe,
+                &release.genesis,
+                Some(pins.node_release.tag.as_str()),
+            )
+            .unwrap();
+            let observer_pid = observer.id();
+            wait_for_file(&ready_file, Duration::from_secs(10));
+
+            let model_path = layout.model_destination(&pins.model.file_name);
+            layout::ensure_private_dir(&layout.models_dir()).unwrap();
+            fs::write(&model_path, &body).unwrap();
+            let expected_pin = pins.shard_worker.clone().unwrap();
+            let cooldown = Duration::from_millis(90);
+            let history: Arc<std::sync::Mutex<Vec<(u32, Instant)>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_history = Arc::clone(&history);
+            let mut log = Log::stderr_only();
+            let outcome = supervise_loop(
+                &ctx,
+                &observer_plan,
+                &mut observer,
+                SuperviseTiming {
+                    retry_backoffs: &[Duration::from_millis(15), Duration::from_millis(15)],
+                    retry_cooldown: cooldown,
+                    poll_interval: Duration::from_millis(15),
+                    drain_timeout: Duration::from_secs(15),
+                    stop_drain_timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                || None,
+                |attempt| {
+                    seen_history.lock().unwrap().push((attempt, Instant::now()));
+                    let code = match attempt {
+                        1 | 3 => exit::EX_UNAVAILABLE,
+                        2 | 4 => exit::EX_TEMPFAIL,
+                        _ => exit::EX_OK,
+                    };
+                    spawn_exit_code_prep(code)
+                },
+                |_| {
+                    let role = WorkerLaunchRole::CommunityShardWorker {
+                        model: model_path.clone(),
+                        pin: Box::new(expected_pin.clone()),
+                        max_working_set_bytes: 8 * shard_policy::GIB,
+                        admitted_max_resident_layers: 6,
+                    };
+                    let plan = launch::plan_for_role(&layout, &invocation, &pins, &release, &role);
+                    Ok(PostPrepResolution::Ready { plan, role })
+                },
+            )
+            .unwrap();
+
+            let recorded = history.lock().unwrap().clone();
+            let attempts: Vec<u32> = recorded.iter().map(|(attempt, _)| *attempt).collect();
+            assert_eq!(attempts, vec![1, 2, 3, 4, 5]);
+            assert!(
+                recorded[3].1.saturating_duration_since(recorded[2].1) >= cooldown,
+                "Windows attempt 4 must wait at least one cooldown after attempt 3: {recorded:?}"
+            );
+            assert_windows_pid_exited(observer_pid);
+            assert_eq!(
+                desktop_shutdown_lifecycle_state(&layout.data_dir()).unwrap(),
+                DesktopShutdownLifecycleState::Clear
+            );
+            assert!(matches!(outcome, SupervisorOutcome::Promote { .. }));
+
+            let temp_term = TempDir::new("win-sup-terminal");
+            let (layout_t, invocation_t, pins_t, release_t, archived_t) =
+                test_fixture(&temp_term, LegacyKind::Desktop, &body);
+            let ctx_t = ActivationContext {
+                layout: &layout_t,
+                invocation: &invocation_t,
+                pins: &pins_t,
+                release: &release_t,
+                archived: &archived_t,
+                address: &address,
+            };
+            let term_ready = temp_term.path().join("win-term-ready");
+            let term_release = temp_term.path().join("win-term-release");
+            let term_ps1 = temp_term.path().join("mock-win-term.ps1");
+            let term_ctl = DesktopShutdownControl::prepare(&layout_t.data_dir()).unwrap();
+            write_mock_observer_ps1(
+                &term_ps1,
+                "ignore_shutdown",
+                &term_ready,
+                term_ctl.data_dir(),
+                &ps_exe,
+                &release_t.genesis,
+                Some(&term_release),
+            );
+            let term_plan = mock_windows_observer_plan(&layout_t, &term_ps1);
+            let mut term_obs = OwnedObserverChild::spawn_with_shutdown_control(
+                &term_plan,
+                term_ctl,
+                &ps_exe,
+                &release_t.genesis,
+                Some(pins_t.node_release.tag.as_str()),
+            )
+            .unwrap();
+            let term_pid = term_obs.id();
+            wait_for_file(&term_ready, Duration::from_secs(10));
+
+            let state_path_t = layout_t.state_file();
+            let watcher_t = std::thread::spawn(move || {
+                let started = Instant::now();
+                let mut saw_stop = false;
+                while started.elapsed() < Duration::from_secs(10) {
+                    if let Ok(state) = BridgeState::read(&state_path_t)
+                        && state.compute.contains("stopped after permanent failure")
+                    {
+                        saw_stop = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(160));
+                let _ = fs::write(&term_release, b"go");
+                saw_stop
+            });
+            let term_attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let seen_term = Arc::clone(&term_attempts);
+            let term_outcome = supervise_loop(
+                &ctx_t,
+                &term_plan,
+                &mut term_obs,
+                SuperviseTiming {
+                    retry_backoffs: &[Duration::from_millis(15), Duration::from_millis(15)],
+                    retry_cooldown: Duration::from_millis(50),
+                    poll_interval: Duration::from_millis(15),
+                    drain_timeout: Duration::from_secs(5),
+                    stop_drain_timeout: Duration::from_secs(5),
+                },
+                &mut log,
+                || None,
+                |_| {
+                    seen_term.fetch_add(1, Ordering::SeqCst);
+                    spawn_exit_code_prep(exit::EX_CONFIG)
+                },
+                |_| unreachable!("terminal failure must never reach post-prep"),
+            )
+            .unwrap();
+            assert!(watcher_t.join().unwrap());
+            assert_eq!(term_outcome, SupervisorOutcome::Exit(0));
+            assert_eq!(term_attempts.load(Ordering::SeqCst), 1);
+            assert_windows_pid_exited(term_pid);
+            assert_eq!(
+                desktop_shutdown_lifecycle_state(&layout_t.data_dir()).unwrap(),
                 DesktopShutdownLifecycleState::Armed
             );
         }

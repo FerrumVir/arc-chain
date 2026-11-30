@@ -19,9 +19,18 @@ compute choice. An absent compute choice enrolls eligible headless and desktop
 installations automatically; an explicit saved opt-out keeps observer mode.
 Enrolled installations reuse or download the pinned model while the observer
 serves health, then drain it before activating partial inference. Model
-preparation retains bounded retries, disk and memory admission, exact artifact
-verification, and cancellation. Symlinked model paths are rejected before
-compute activation for every role. The launcher defaults to
+preparation retains bounded retries, disk and memory admission, exact
+artifact verification, and cancellation. Transient preparation failures
+(`EX_TEMPFAIL` / `EX_UNAVAILABLE`) retry in three-attempt short bursts (5 s,
+15 s) followed by a bounded 20-minute cancellable cooldown without restarting
+the healthy observer, rechecking enrollment and memory/mode admission at every
+retry boundary and never overlapping preparation children. Stop/cancellation,
+explicit opt-outs, and unsupported memory suppress further preparation while
+preserving observer behavior with no lowered floor; terminal configuration,
+integrity, protocol, and unknown failures (including fresh digest, size, or
+non-transient HTTP 4xx fetch refusals returning `EX_CONFIG`) fail closed in
+observer mode without indefinite retries. Symlinked model paths are rejected
+before compute activation for every role. The launcher defaults to
 `--worker-mode auto`: when the compiled pins include `shard_worker` (derived
 from the pinned release's `install.sh` via `pin-release.py --write`) and the
 host passes fresh memory qualification (nominal 16 GB floor, 6 GiB available,

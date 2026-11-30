@@ -690,9 +690,18 @@ enrolled and preserves an explicit saved opt-out. Eligible enrolled headless and
 desktop installations reuse or download the pinned canonical model while an
 observer serves health, then drain that observer before activating compute.
 Preparation retains bounded retries, disk and memory admission, exact model
-verification, and cancellation; explicit opt-outs prevent preparation. Symlinked
-model paths are rejected before activation for every role. The bridge defaults
-to `auto` worker mode (persisted separately in `compute-worker-mode`
+verification, and cancellation; explicit opt-outs prevent preparation.
+Transient preparation failures (`EX_TEMPFAIL` and `EX_UNAVAILABLE`) retry in
+three-attempt short bursts (5 s, 15 s) separated by a 20-minute cancellable
+cooldown while the healthy observer stays running without a restart, rechecking
+enrollment and admission at each retry boundary and never overlapping
+preparation children. Stop/cancellation, explicit opt-outs, and unsupported
+memory suppress further preparation (keeping unsupported-memory hosts in
+observer mode with no lowered floor), while terminal configuration, integrity,
+protocol, and unknown failures (including fresh digest, size, or non-transient
+HTTP 4xx fetch refusals as `EX_CONFIG`) fail closed without indefinite retries.
+Symlinked model paths are rejected before activation for every role. The bridge
+defaults to `auto` worker mode (persisted separately in `compute-worker-mode`
 so `BridgeState` keeps its v0.7.14 schema): on Linux, macOS and Windows, when
 optional `shard_worker` pins (derived from the tag's `install.sh` by
 `pin-release.py`) are present, it checks fresh host memory (16 GB nominal

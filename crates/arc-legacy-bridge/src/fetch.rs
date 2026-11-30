@@ -12,6 +12,16 @@ use crate::logging::Log;
 pub const USER_AGENT: &str = concat!("arc-legacy-bridge/", env!("CARGO_PKG_VERSION"));
 const ATTEMPTS: u32 = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadStart {
+    Fresh,
+    ResumedOrExisting,
+}
+
+fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 416 | 429 | 500..=599)
+}
+
 pub struct Fetcher {
     agent: ureq::Agent,
     base: String,
@@ -78,7 +88,7 @@ impl Fetcher {
         let mut last_error = anyhow!("no download attempt was made");
         for attempt in 1..=ATTEMPTS {
             match self.download_once(name, size, &partial) {
-                Ok(()) => {
+                Ok(start) => {
                     if file_matches(&partial, sha256, size)? {
                         fs::rename(&partial, dest).with_context(|| {
                             format!("cannot move {} into place", dest.display())
@@ -86,21 +96,36 @@ impl Fetcher {
                         return Ok(true);
                     }
                     let _ = fs::remove_file(&partial);
-                    last_error = anyhow!("downloaded {name} does not match its pinned SHA-256");
+                    last_error = exit::refused(format!(
+                        "downloaded {name} does not match its pinned SHA-256"
+                    ));
                     log.warn(&format!(
                         "downloaded {name} does not match its pinned SHA-256 (attempt {attempt}/{ATTEMPTS}); discarded"
                     ));
+                    if start == DownloadStart::Fresh {
+                        break;
+                    }
                 }
                 Err(error) => {
                     log.warn(&format!(
                         "download of {name} failed (attempt {attempt}/{ATTEMPTS}): {error:#}"
                     ));
+                    let non_retryable = exit::code_for(&error) == exit::EX_CONFIG;
                     last_error = error;
+                    if non_retryable {
+                        break;
+                    }
                 }
             }
             if attempt < ATTEMPTS {
                 std::thread::sleep(self.retry_pause * attempt);
             }
+        }
+        if exit::code_for(&last_error) == exit::EX_CONFIG {
+            return Err(exit::refused(format!(
+                "refused {name} from {}: {last_error:#}",
+                self.url(name)
+            )));
         }
         Err(exit::unavailable(format!(
             "could not fetch the pinned {name} from {}: {last_error:#}",
@@ -108,7 +133,7 @@ impl Fetcher {
         )))
     }
 
-    fn download_once(&self, name: &str, size: u64, partial: &Path) -> Result<()> {
+    fn download_once(&self, name: &str, size: u64, partial: &Path) -> Result<DownloadStart> {
         let offset = match fs::symlink_metadata(partial) {
             Ok(metadata) if metadata.is_file() && metadata.len() <= size => metadata.len(),
             Ok(_) => {
@@ -119,7 +144,7 @@ impl Fetcher {
             Err(_) => 0,
         };
         if offset == size {
-            return Ok(());
+            return Ok(DownloadStart::ResumedOrExisting);
         }
         let mut request = self
             .agent
@@ -134,11 +159,16 @@ impl Fetcher {
                 let _ = fs::remove_file(partial);
                 bail!("the server rejected resuming {name}; the next attempt starts over");
             }
-            Err(ureq::Error::Status(status, _)) => bail!("GET {name} returned HTTP {status}"),
+            Err(ureq::Error::Status(status, _)) => {
+                if is_transient_http_status(status) {
+                    bail!("GET {name} returned HTTP {status}");
+                }
+                return Err(exit::refused(format!("GET {name} returned HTTP {status}")));
+            }
             Err(error) => bail!("GET {name} failed: {error}"),
         };
         let status = response.status();
-        let (mut file, mut written) = if status == 206 && offset > 0 {
+        let (mut file, mut written, start) = if status == 206 && offset > 0 {
             let expected = format!("bytes {offset}-");
             let range_ok = response
                 .header("Content-Range")
@@ -151,7 +181,7 @@ impl Fetcher {
                 .append(true)
                 .open(partial)
                 .with_context(|| format!("cannot append to {}", partial.display()))?;
-            (file, offset)
+            (file, offset, DownloadStart::ResumedOrExisting)
         } else if status == 200 {
             let file = OpenOptions::new()
                 .write(true)
@@ -159,9 +189,9 @@ impl Fetcher {
                 .truncate(true)
                 .open(partial)
                 .with_context(|| format!("cannot write {}", partial.display()))?;
-            (file, 0)
+            (file, 0, DownloadStart::Fresh)
         } else {
-            bail!("GET {name} returned HTTP {status}");
+            return Err(exit::refused(format!("GET {name} returned HTTP {status}")));
         };
 
         let mut reader = response.into_reader().take(size - written + 1);
@@ -177,7 +207,14 @@ impl Fetcher {
             if written > size {
                 drop(file);
                 let _ = fs::remove_file(partial);
-                bail!("{name} is larger than its pinned size");
+                if start == DownloadStart::Fresh {
+                    return Err(exit::refused(format!(
+                        "{name} is larger than its pinned size"
+                    )));
+                }
+                bail!(
+                    "{name} exceeded its pinned size while resuming; the next attempt starts over"
+                );
             }
             file.write_all(&buffer[..read])
                 .with_context(|| format!("cannot write {}", partial.display()))?;
@@ -187,7 +224,7 @@ impl Fetcher {
         if written != size {
             bail!("{name} ended after {written} of {size} bytes; the next attempt resumes");
         }
-        Ok(())
+        Ok(start)
     }
 }
 
@@ -378,6 +415,7 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), body);
 
         let other = temp.path().join("other");
+        let before_wrong_requests = server.requests.lock().unwrap().len();
         let error = fetcher
             .ensure_file(
                 "asset",
@@ -387,7 +425,11 @@ mod tests {
                 &mut log,
             )
             .unwrap_err();
-        assert_eq!(exit::code_for(&error), exit::EX_UNAVAILABLE);
+        assert_eq!(exit::code_for(&error), exit::EX_CONFIG);
+        assert_eq!(
+            server.requests.lock().unwrap().len() - before_wrong_requests,
+            1
+        );
         assert!(!other.exists());
         assert!(!temp.path().join("other.partial").exists());
     }
@@ -400,23 +442,88 @@ mod tests {
         let temp = TempDir::new("fetch-oversize");
         let mut log = Log::stderr_only();
         let short = temp.path().join("short");
+        let oversize = fetcher
+            .ensure_file(
+                "asset",
+                &sha256_bytes(&body[..1000]),
+                1000,
+                &short,
+                &mut log,
+            )
+            .unwrap_err();
+        assert_eq!(exit::code_for(&oversize), exit::EX_CONFIG);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert!(!short.exists());
+        let missing = temp.path().join("missing");
+        let not_found = fetcher
+            .ensure_file("absent", &sha256_bytes(b""), 1, &missing, &mut log)
+            .unwrap_err();
+        assert_eq!(exit::code_for(&not_found), exit::EX_CONFIG);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corrupt_existing_partial_recovers_on_fresh_retry_and_http_503_is_transient() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let body = payload();
+        let server = serve(files(&body), None);
+        let fetcher = Fetcher::for_local_test_server(server.base.clone());
+        let temp = TempDir::new("fetch-corrupt-partial");
+        let dest = temp.path().join("asset");
+        let mut corrupt_partial = body.clone();
+        corrupt_partial[0] ^= 0xFF;
+        fs::write(partial_path(&dest).unwrap(), &corrupt_partial).unwrap();
+        let mut log = Log::stderr_only();
         assert!(
             fetcher
                 .ensure_file(
                     "asset",
-                    &sha256_bytes(&body[..1000]),
-                    1000,
-                    &short,
-                    &mut log
+                    &sha256_bytes(&body),
+                    body.len() as u64,
+                    &dest,
+                    &mut log,
                 )
-                .is_err()
+                .unwrap()
         );
-        assert!(!short.exists());
-        let missing = temp.path().join("missing");
-        assert!(
-            fetcher
-                .ensure_file("absent", &sha256_bytes(b""), 1, &missing, &mut log)
-                .is_err()
-        );
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(Mutex::new(0u32));
+        let seen = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(ATTEMPTS as usize) {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok() {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                *seen.lock().unwrap() += 1;
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let transient_fetcher = Fetcher::for_local_test_server(base);
+        let unavailable_dest = temp.path().join("outage");
+        let err = transient_fetcher
+            .ensure_file(
+                "asset",
+                &sha256_bytes(&body),
+                body.len() as u64,
+                &unavailable_dest,
+                &mut log,
+            )
+            .unwrap_err();
+        assert_eq!(exit::code_for(&err), exit::EX_UNAVAILABLE);
+        assert_eq!(*hits.lock().unwrap(), ATTEMPTS);
     }
 }
