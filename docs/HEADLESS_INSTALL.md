@@ -141,12 +141,31 @@ Require partial-shard qualification before changing an existing service:
 bash install.sh --version 0.8.28 --worker-mode shard --model /absolute/path/to/model.gguf
 ```
 
-The default node without `--model` is deliberately `--stake 0 --community-mode`,
+In published v0.8.28, the default node without `--model` is `--stake 0 --community-mode`,
 with the EVM RPC disabled (`resolved_worker_mode=observer`). It registers as a
 community observer/router without a model and cannot execute local model
 inference; passing `--worker-mode full` or `--worker-mode shard` without
 `--model` is rejected. Installing a model does not guarantee jobs or rewards;
 assignment and reward policy are network behavior, not an installer promise.
+In the current source-tree installer (unpublished v0.8.29 follow-up), observer
+installs require an authenticated release at or above v0.8.29 (which carries
+`--no-model-autodiscovery`) before changing files or services, render
+`--community-mode --no-model-autodiscovery` alongside the six
+`--community-rpc-url` relay origins so default-path GGUFs are not
+auto-discovered, scrub inherited `ARC_COMMUNITY_RPC_URLS` and `ARC_MODEL_URL`
+in `run-arc-node` across all modes, keep pinned older releases working with
+`--model`, and reconcile pre-guard observer or pre-scrub `full`/`shard` runners
+on same-version `--update-only`.
+
+The unpublished v0.8.29 installer also changes the default without `--model`:
+eligible installations prepare the pinned canonical model automatically and
+qualify for partial-shard execution before replacing the running service.
+`--observer-only` persistently disables compute; `--enable-compute` reenables
+automatic preparation. Explicit model selections remain separate from the
+automatically managed model. A failed automatic preparation or admission stays
+observer and is retried by later updater runs, without falling back to
+whole-model execution. Stopped and disabled services retain their prior state.
+This describes source under qualification, not a published fleet rollout.
 
 With `--model`, `--worker-mode` (`ARC_WORKER_MODE`) accepts `auto`, `shard`, or
 `full` and defaults to `auto`. The installer writes `worker-policy.conf` with

@@ -26,16 +26,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
                 crate::desktop_instance::show_main(app);
             }
             "quit" => {
-                crate::desktop_instance::begin_closing(app);
-                crate::sharing_awake::set_enabled(false);
-                let handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(state) = handle.try_state::<AppState>() {
-                        let _ = crate::commands::stop_node_inner(&state).await;
-                    }
-                    crate::sharing_awake::set_enabled(false);
-                    handle.exit(0);
-                });
+                crate::app_shutdown::request_shutdown(app, 0);
             }
             _ => {}
         })
@@ -50,9 +41,11 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
                 crate::desktop_instance::show_main(app);
             }
         })
-        .icon(app.default_window_icon().cloned().unwrap_or_else(|| {
-            tauri::image::Image::new(&[0; 4], 1, 1)
-        }))
+        .icon(
+            app.default_window_icon()
+                .cloned()
+                .unwrap_or_else(|| tauri::image::Image::new(&[0; 4], 1, 1)),
+        )
         .build(app)?;
     let _ = tray;
 
@@ -63,6 +56,9 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             interval.tick().await;
+            if crate::app_shutdown::is_shutdown_active(&handle) {
+                break;
+            }
             let state = match handle.try_state::<AppState>() {
                 Some(s) => s,
                 None => continue,

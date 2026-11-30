@@ -16,14 +16,16 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CONNECTIONS: usize = 8;
 const MAX_MESSAGE: u64 = 64 * 1024;
-static CLOSING: AtomicBool = AtomicBool::new(false);
-
-pub fn closing() -> bool {
-    CLOSING.load(Ordering::SeqCst)
+pub fn closing(app: &tauri::AppHandle) -> bool {
+    crate::app_shutdown::is_shutdown_active(app)
 }
-pub fn begin_closing(app: &tauri::AppHandle) {
-    CLOSING.store(true, Ordering::SeqCst);
+
+pub fn notify_closing(app: &tauri::AppHandle) {
     let _ = app.emit("desktop-closing", true);
+}
+
+pub fn has_startup_failure(app: &tauri::AppHandle) -> bool {
+    app.try_state::<StartupFailure>().is_some()
 }
 
 pub fn should_show(args: &[String]) -> bool {
@@ -117,8 +119,8 @@ pub fn show_main(app: &tauri::AppHandle) {
             "desktop show_main completed"
         );
         crate::wake::emit_signal(app, crate::wake::SignalReason::Shown);
-        if closing() {
-            let _ = app.emit("desktop-closing", true);
+        if closing(app) {
+            notify_closing(app);
         }
     } else {
         tracing::warn!("desktop show_main skipped: main window missing");

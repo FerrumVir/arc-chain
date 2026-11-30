@@ -23,11 +23,15 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn expand_tilde(s: &str) -> PathBuf {
+    expand_tilde_in(s, &home_dir())
+}
+
+pub(crate) fn expand_tilde_in(s: &str, home: &Path) -> PathBuf {
     if let Some(rest) = s.strip_prefix("~/") {
-        return home_dir().join(rest);
+        return home.join(rest);
     }
     if s == "~" {
-        return home_dir();
+        return home.to_path_buf();
     }
     PathBuf::from(s)
 }

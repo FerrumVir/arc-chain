@@ -1330,7 +1330,7 @@ fn replace_private_write_through(staging: &Path, final_path: &Path) -> io::Resul
 
 #[cfg(windows)]
 fn replace_private_write_through(staging: &Path, final_path: &Path) -> io::Result<()> {
-    windows_move_path_write_through(staging, final_path, true)?;
+    platform::replace_private_with_open_readers(staging, final_path)?;
     let final_handle = open_private(final_path)?;
     validate_private(&final_handle, final_path)
 }
@@ -1845,6 +1845,12 @@ pub fn publish_desktop_worker_quiescence_response(
     data_dir: &Path,
     response: DesktopWorkerQuiescenceResponse,
 ) -> io::Result<()> {
+    if response.pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worker quiescence response has invalid pid",
+        ));
+    }
     let (_, path) = worker_quiescence_paths(data_dir)?;
     let status = match response.status {
         DesktopWorkerQuiescenceStatus::Quiesced => "quiesced",
@@ -1901,6 +1907,12 @@ pub fn read_desktop_worker_quiescence_response(
     let pid = worker_quiescence_field(&mut lines, "pid=")?
         .parse::<u32>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid worker quiescence pid"))?;
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker quiescence response has invalid pid",
+        ));
+    }
     let receipt_nonce =
         worker_quiescence_hex32(worker_quiescence_field(&mut lines, "nonce=")?, "nonce")?;
     let request_id = worker_quiescence_hex32(
@@ -1923,15 +1935,17 @@ pub fn read_desktop_worker_quiescence_response(
     let active_jobs = worker_quiescence_field(&mut lines, "active_jobs=")?
         .parse::<u64>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid active_jobs"))?;
-    if lines.next().is_some()
-        || pid != expected_pid
-        || !worker_quiescence_eq(&receipt_nonce, expected_nonce)
-        || !worker_quiescence_eq(&request_id, expected_request_id)
-    {
+    if lines.next().is_some() {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "worker quiescence response failed exact identity checks",
+            io::ErrorKind::InvalidData,
+            "worker quiescence response contains trailing fields",
         ));
+    }
+    let pid_matches = pid == expected_pid;
+    let nonce_matches = worker_quiescence_eq(&receipt_nonce, expected_nonce);
+    let request_id_matches = worker_quiescence_eq(&request_id, expected_request_id);
+    if !(pid_matches && nonce_matches && request_id_matches) {
+        return Ok(None);
     }
     Ok(Some(DesktopWorkerQuiescenceResponse {
         pid,
@@ -2650,28 +2664,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn desktop_worker_quiescence_control_is_separate_authenticated_and_request_bound() {
-        let dir = TestDir::new("worker-quiescence-control");
+    fn quiescence_test_dir(label: &str) -> (TestDir, PathBuf, PathBuf) {
+        let dir = TestDir::new(label);
         let data_dir = dir.0.join("data");
         secure_private_directory_tree(&data_dir).unwrap();
         let control_dir = data_dir.join(DESKTOP_SHUTDOWN_CONTROL_DIR_NAME);
         secure_private_directory_tree(&control_dir).unwrap();
-        let token = [0x31; 32];
-        let nonce = [0x42; 32];
-        let request_id = [0x53; 32];
-        let request = DesktopWorkerQuiescenceRequest {
-            pid: std::process::id(),
-            receipt_nonce: nonce,
+        (dir, data_dir, control_dir)
+    }
+
+    fn quiescence_request_fixture(
+        pid: u32,
+        receipt_nonce: [u8; 32],
+        request_id: [u8; 32],
+        action: DesktopWorkerQuiescenceAction,
+    ) -> DesktopWorkerQuiescenceRequest {
+        DesktopWorkerQuiescenceRequest {
+            pid,
+            receipt_nonce,
             request_id,
-            action: DesktopWorkerQuiescenceAction::Quiesce,
+            action,
             timeout_ms: 5_000,
             lease_deadline_unix_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64
-                + 5_000,
-        };
+                + 10_000,
+        }
+    }
+
+    fn distinct_nonzero_pid(pid: u32) -> u32 {
+        pid.checked_add(1).unwrap_or(1)
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_control_is_separate_authenticated_and_request_bound() {
+        let (_dir, data_dir, _) = quiescence_test_dir("worker-quiescence-control");
+        let token = [0x31; 32];
+        let nonce = [0x42; 32];
+        let request_id = [0x53; 32];
+        let request = quiescence_request_fixture(
+            std::process::id(),
+            nonce,
+            request_id,
+            DesktopWorkerQuiescenceAction::Quiesce,
+        );
 
         assert!(publish_desktop_worker_quiescence_request(&data_dir, &token, request).unwrap());
         assert!(!publish_desktop_worker_quiescence_request(&data_dir, &token, request).unwrap());
@@ -2709,14 +2746,503 @@ mod tests {
             .unwrap(),
             Some(response)
         );
-        assert!(
+        assert_eq!(
             read_desktop_worker_quiescence_response(
                 &data_dir,
                 std::process::id(),
                 &nonce,
                 &[0x99; 32],
             )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_sequential_requests_wait_for_exact_reply() {
+        let (_dir, data_dir, _) = quiescence_test_dir("worker-quiescence-sequential");
+        let pid = std::process::id();
+        let token = [0x31; 32];
+        let nonce = [0x42; 32];
+        let first_request_id = [0x51; 32];
+        let second_request_id = [0x52; 32];
+
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            None
+        );
+
+        let first_quiesce = quiescence_request_fixture(
+            pid,
+            nonce,
+            first_request_id,
+            DesktopWorkerQuiescenceAction::Quiesce,
+        );
+        assert!(
+            publish_desktop_worker_quiescence_request(&data_dir, &token, first_quiesce).unwrap()
+        );
+        assert_eq!(
+            take_desktop_worker_quiescence_request(&data_dir, pid, &token, &nonce).unwrap(),
+            Some(first_quiesce)
+        );
+        let first_quiesced = DesktopWorkerQuiescenceResponse {
+            pid,
+            receipt_nonce: nonce,
+            request_id: first_request_id,
+            status: DesktopWorkerQuiescenceStatus::Quiesced,
+            active_jobs: 0,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, first_quiesced).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            Some(first_quiesced)
+        );
+
+        let first_resume = quiescence_request_fixture(
+            pid,
+            nonce,
+            first_request_id,
+            DesktopWorkerQuiescenceAction::Resume,
+        );
+        assert!(
+            publish_desktop_worker_quiescence_request(&data_dir, &token, first_resume).unwrap()
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            Some(first_quiesced)
+        );
+        assert_eq!(
+            take_desktop_worker_quiescence_request(&data_dir, pid, &token, &nonce).unwrap(),
+            Some(first_resume)
+        );
+        let first_resumed = DesktopWorkerQuiescenceResponse {
+            pid,
+            receipt_nonce: nonce,
+            request_id: first_request_id,
+            status: DesktopWorkerQuiescenceStatus::Resumed,
+            active_jobs: 0,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, first_resumed).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            Some(first_resumed)
+        );
+
+        let second_quiesce = quiescence_request_fixture(
+            pid,
+            nonce,
+            second_request_id,
+            DesktopWorkerQuiescenceAction::Quiesce,
+        );
+        assert!(
+            publish_desktop_worker_quiescence_request(&data_dir, &token, second_quiesce).unwrap()
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            Some(first_resumed)
+        );
+        assert_eq!(
+            take_desktop_worker_quiescence_request(&data_dir, pid, &token, &nonce).unwrap(),
+            Some(second_quiesce)
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            None
+        );
+
+        let second_resume = quiescence_request_fixture(
+            pid,
+            nonce,
+            second_request_id,
+            DesktopWorkerQuiescenceAction::Resume,
+        );
+        assert!(
+            publish_desktop_worker_quiescence_request(&data_dir, &token, second_resume).unwrap()
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            None
+        );
+
+        let second_quiesced = DesktopWorkerQuiescenceResponse {
+            pid,
+            receipt_nonce: nonce,
+            request_id: second_request_id,
+            status: DesktopWorkerQuiescenceStatus::Quiesced,
+            active_jobs: 0,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, second_quiesced).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            Some(second_quiesced)
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            None
+        );
+
+        assert_eq!(
+            take_desktop_worker_quiescence_request(&data_dir, pid, &token, &nonce).unwrap(),
+            Some(second_resume)
+        );
+        let second_resumed = DesktopWorkerQuiescenceResponse {
+            pid,
+            receipt_nonce: nonce,
+            request_id: second_request_id,
+            status: DesktopWorkerQuiescenceStatus::Resumed,
+            active_jobs: 2,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, second_resumed).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            Some(second_resumed)
+        );
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_stale_lifecycle_identity_is_pending_and_preserves_receipt() {
+        let (dir, token, executable, genesis) =
+            shutdown_fixture("worker-quiescence-stale-lifecycle");
+        let arm = arm_desktop_shutdown_receipt(&dir.0, &token, &executable, &genesis).unwrap();
+        let current_pid = std::process::id();
+        let old_pid = distinct_nonzero_pid(current_pid);
+        let current_nonce = arm.nonce;
+        let mut old_nonce = current_nonce;
+        old_nonce[0] ^= 0xff;
+        let current_request_id = [0x61; 32];
+        let old_request_id = [0x62; 32];
+        let response_path = dir
+            .0
+            .join(DESKTOP_SHUTDOWN_CONTROL_DIR_NAME)
+            .join(DESKTOP_WORKER_QUIESCENCE_RESPONSE_FILE_NAME);
+
+        let stale_identities = [
+            (old_pid, current_nonce, current_request_id),
+            (current_pid, old_nonce, current_request_id),
+            (current_pid, current_nonce, old_request_id),
+            (old_pid, old_nonce, old_request_id),
+        ];
+        for (stale_pid, stale_nonce, stale_request_id) in stale_identities {
+            for status in [
+                DesktopWorkerQuiescenceStatus::Quiesced,
+                DesktopWorkerQuiescenceStatus::Resumed,
+            ] {
+                let stale = DesktopWorkerQuiescenceResponse {
+                    pid: stale_pid,
+                    receipt_nonce: stale_nonce,
+                    request_id: stale_request_id,
+                    status,
+                    active_jobs: 0,
+                };
+                publish_desktop_worker_quiescence_response(&dir.0, stale).unwrap();
+                assert_eq!(
+                    read_desktop_worker_quiescence_response(
+                        &dir.0,
+                        current_pid,
+                        &current_nonce,
+                        &current_request_id,
+                    )
+                    .unwrap(),
+                    None
+                );
+                assert!(response_path.is_file());
+                assert_eq!(
+                    read_desktop_worker_quiescence_response(
+                        &dir.0,
+                        stale_pid,
+                        &stale_nonce,
+                        &stale_request_id,
+                    )
+                    .unwrap(),
+                    Some(stale)
+                );
+            }
+        }
+
+        assert!(
+            validate_desktop_shutdown_receipt(&dir.0, &token, &arm.nonce, &executable, &genesis)
+                .unwrap()
+        );
+        assert_eq!(
+            desktop_shutdown_lifecycle_state(&dir.0).unwrap(),
+            DesktopShutdownLifecycleState::Armed
+        );
+
+        for (status, active_jobs) in [
+            (DesktopWorkerQuiescenceStatus::Busy, 3),
+            (DesktopWorkerQuiescenceStatus::Unsupported, 0),
+            (DesktopWorkerQuiescenceStatus::Error, 1),
+            (DesktopWorkerQuiescenceStatus::Quiesced, 0),
+            (DesktopWorkerQuiescenceStatus::Resumed, 0),
+        ] {
+            let exact = DesktopWorkerQuiescenceResponse {
+                pid: current_pid,
+                receipt_nonce: current_nonce,
+                request_id: current_request_id,
+                status,
+                active_jobs,
+            };
+            publish_desktop_worker_quiescence_response(&dir.0, exact).unwrap();
+            assert_eq!(
+                read_desktop_worker_quiescence_response(
+                    &dir.0,
+                    current_pid,
+                    &current_nonce,
+                    &current_request_id,
+                )
+                .unwrap(),
+                Some(exact)
+            );
+            for (wrong_pid, wrong_nonce, wrong_request_id) in stale_identities {
+                assert_eq!(
+                    read_desktop_worker_quiescence_response(
+                        &dir.0,
+                        wrong_pid,
+                        &wrong_nonce,
+                        &wrong_request_id,
+                    )
+                    .unwrap(),
+                    None
+                );
+            }
+        }
+
+        assert!(
+            validate_desktop_shutdown_receipt(&dir.0, &token, &arm.nonce, &executable, &genesis)
+                .unwrap()
+        );
+        assert_eq!(
+            desktop_shutdown_lifecycle_state(&dir.0).unwrap(),
+            DesktopShutdownLifecycleState::Armed
+        );
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_malformed_trailing_and_oversized_responses_fail_closed() {
+        let (_dir, data_dir, control_dir) = quiescence_test_dir("worker-quiescence-malformed");
+        let response_path = control_dir.join(DESKTOP_WORKER_QUIESCENCE_RESPONSE_FILE_NAME);
+        let expected_pid = std::process::id();
+        let other_pid = distinct_nonzero_pid(expected_pid);
+        let expected_nonce = [0x71; 32];
+        let other_nonce = [0x72; 32];
+        let expected_request_id = [0x73; 32];
+        let other_request_id = [0x74; 32];
+        let expected_nonce_hex = hex::encode(expected_nonce);
+        let other_nonce_hex = hex::encode(other_nonce);
+        let expected_request_hex = hex::encode(expected_request_id);
+        let other_request_hex = hex::encode(other_request_id);
+
+        let zero_pid_error = publish_desktop_worker_quiescence_response(
+            &data_dir,
+            DesktopWorkerQuiescenceResponse {
+                pid: 0,
+                receipt_nonce: expected_nonce,
+                request_id: expected_request_id,
+                status: DesktopWorkerQuiescenceStatus::Quiesced,
+                active_jobs: 0,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(zero_pid_error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!response_path.exists());
+
+        let exact_valid = format!(
+            "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={expected_pid}\nnonce={expected_nonce_hex}\nrequest_id={expected_request_hex}\nstatus=quiesced\nactive_jobs=0\n"
+        );
+        let stale_valid = format!(
+            "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+        );
+        let oversized_len = DESKTOP_WORKER_QUIESCENCE_MAX_BYTES as usize + 1;
+        let mut oversized = stale_valid.as_bytes().to_vec();
+        oversized.resize(oversized_len, b'a');
+
+        let invalid_payloads: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            format!(
+                "arc.desktop.worker-quiescence-response.v2\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid=not-a-pid\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid=0\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce=abcd\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id=zzzz\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=draining\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=many\n"
+            )
+            .into_bytes(),
+            format!("{exact_valid}extra=1\n").into_bytes(),
+            format!("{stale_valid}extra=1\n").into_bytes(),
+            format!("{stale_valid}\n").into_bytes(),
+            vec![0xff, 0xfe, 0xfd],
+            oversized,
+        ];
+
+        for payload in invalid_payloads {
+            durably_replace_private(&response_path, &payload).unwrap();
+            let error = read_desktop_worker_quiescence_response(
+                &data_dir,
+                expected_pid,
+                &expected_nonce,
+                &expected_request_id,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+
+        let exact = DesktopWorkerQuiescenceResponse {
+            pid: expected_pid,
+            receipt_nonce: expected_nonce,
+            request_id: expected_request_id,
+            status: DesktopWorkerQuiescenceStatus::Quiesced,
+            active_jobs: 0,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, exact).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(
+                &data_dir,
+                expected_pid,
+                &expected_nonce,
+                &expected_request_id,
+            )
+            .unwrap(),
+            Some(exact)
+        );
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_non_regular_response_path_fails_closed() {
+        let (_dir, data_dir, control_dir) = quiescence_test_dir("worker-quiescence-non-regular");
+        let response_path = control_dir.join(DESKTOP_WORKER_QUIESCENCE_RESPONSE_FILE_NAME);
+        let pid = std::process::id();
+        let nonce = [0x81; 32];
+        let request_id = [0x82; 32];
+
+        std::fs::create_dir(&response_path).unwrap();
+        assert!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id).is_err()
+        );
+        std::fs::remove_dir(&response_path).unwrap();
+
+        #[cfg(windows)]
+        {
+            let stale_pid = distinct_nonzero_pid(pid);
+            let stale_nonce = hex::encode([0x83; 32]);
+            let stale_request_id = hex::encode([0x84; 32]);
+            let stale_payload = format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={stale_pid}\nnonce={stale_nonce}\nrequest_id={stale_request_id}\nstatus=resumed\nactive_jobs=0\n"
+            );
+            std::fs::write(&response_path, stale_payload.as_bytes()).unwrap();
+            let error =
+                read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id)
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_worker_quiescence_unix_unsafe_response_file_and_directory_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let (dir, data_dir, control_dir) = quiescence_test_dir("worker-quiescence-unix-unsafe");
+        let response_path = control_dir.join(DESKTOP_WORKER_QUIESCENCE_RESPONSE_FILE_NAME);
+        let pid = std::process::id();
+        let nonce = [0x91; 32];
+        let request_id = [0x92; 32];
+        let stale = DesktopWorkerQuiescenceResponse {
+            pid: distinct_nonzero_pid(pid),
+            receipt_nonce: [0x93; 32],
+            request_id: [0x94; 32],
+            status: DesktopWorkerQuiescenceStatus::Resumed,
+            active_jobs: 0,
+        };
+
+        publish_desktop_worker_quiescence_response(&data_dir, stale).unwrap();
+        std::fs::set_permissions(&response_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mode_error =
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id)
+                .unwrap_err();
+        assert_eq!(mode_error.kind(), io::ErrorKind::PermissionDenied);
+
+        std::fs::set_permissions(&response_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id).unwrap(),
+            None
+        );
+
+        std::fs::set_permissions(&control_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let dir_error =
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id)
+                .unwrap_err();
+        assert_eq!(dir_error.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&control_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::fs::remove_file(&response_path).unwrap();
+        let external_target = dir.0.join("external-response");
+        let external_payload = format!(
+            "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={pid}\nnonce={}\nrequest_id={}\nstatus=quiesced\nactive_jobs=0\n",
+            hex::encode(nonce),
+            hex::encode(request_id),
+        );
+        durably_replace_private(&external_target, external_payload.as_bytes()).unwrap();
+        symlink(&external_target, &response_path).unwrap();
+
+        assert!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id).is_err()
+        );
+        assert!(
+            read_desktop_worker_quiescence_response(
+                &data_dir,
+                stale.pid,
+                &stale.receipt_nonce,
+                &stale.request_id,
+            )
             .is_err()
+        );
+        assert!(
+            std::fs::symlink_metadata(&response_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(&external_target).unwrap(),
+            external_payload.as_bytes()
         );
     }
 
@@ -3785,6 +4311,293 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_private_replacement_keeps_old_readers_and_publishes_complete_new_bytes() {
+        let root = TestDir::new("windows-open-private-replacement");
+        let path = root.0.join("response");
+        let mut readers = Vec::new();
+        for generation in 0..24u8 {
+            let payload = vec![generation; 8192];
+            durably_replace_private(&path, &payload).unwrap();
+            let current = open_private(&path).unwrap();
+            readers.push((generation, current));
+        }
+        for (generation, mut reader) in readers {
+            validate_private(&reader, &path).unwrap();
+            let mut payload = Vec::new();
+            reader.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload, vec![generation; 8192]);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), vec![23; 8192]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_info_buffer_enforces_abi_alignment_bounds_and_tiny_paths() {
+        use std::mem::{offset_of, size_of};
+        use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+
+        let tiny = [b'a' as u16, 0];
+        let tiny_info = platform::inspect_rename_info_buffer_for_test(&tiny).unwrap();
+        assert!(tiny_info.aligned);
+        assert!(tiny_info.byte_len as usize >= size_of::<FILE_RENAME_INFO>());
+        assert!(tiny_info.allocated_bytes >= tiny_info.byte_len as usize);
+        assert!(tiny_info.root_directory_is_null);
+        assert_eq!(tiny_info.flags, 0x0000_0003);
+        assert_eq!(tiny_info.file_name_length, 2);
+        assert_eq!(tiny_info.copied_wide, tiny);
+
+        let extended = super::windows_extended_path(Path::new(r"C:\arc\response")).unwrap();
+        let normal_info = platform::inspect_rename_info_buffer_for_test(&extended).unwrap();
+        let expected_bytes = (offset_of!(FILE_RENAME_INFO, FileName)
+            + extended.len() * size_of::<u16>())
+        .max(size_of::<FILE_RENAME_INFO>());
+        assert!(normal_info.aligned);
+        assert_eq!(normal_info.byte_len as usize, expected_bytes);
+        assert!(normal_info.allocated_bytes >= normal_info.byte_len as usize);
+        assert!(normal_info.root_directory_is_null);
+        assert_eq!(normal_info.flags, 0x0000_0003);
+        assert_eq!(
+            normal_info.file_name_length as usize,
+            (extended.len() - 1) * size_of::<u16>()
+        );
+        assert_eq!(normal_info.copied_wide, extended);
+
+        let mut max_valid = vec![b'a' as u16; 32_766];
+        max_valid.push(0);
+        let max_info = platform::inspect_rename_info_buffer_for_test(&max_valid).unwrap();
+        assert_eq!(max_info.file_name_length, 32_766 * 2);
+        assert_eq!(max_info.copied_wide.len(), 32_767);
+
+        let mut oversized = vec![b'a' as u16; 32_767];
+        oversized.push(0);
+        for invalid in [
+            &[][..],
+            &[0u16][..],
+            &[b'a' as u16][..],
+            &[b'a' as u16, 0, b'b' as u16, 0][..],
+            &oversized[..],
+        ] {
+            let error = platform::inspect_rename_info_buffer_for_test(invalid)
+                .expect_err("invalid rename destination buffer must fail closed");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_replacement_enforces_staging_and_destination_path_and_dacl_policies() {
+        let root = TestDir::new("windows-replace-policy");
+        let private_dir = root.0.join("private");
+        create_private_directory_tree(&private_dir).unwrap();
+        let target = private_dir.join("response");
+        durably_replace_private(&target, b"original-target").unwrap();
+        let staging = private_dir.join("valid.staging");
+        {
+            let mut file = create_new_private(&staging).unwrap();
+            file.write_all(b"staged-replacement").unwrap();
+            file.sync_all().unwrap();
+        }
+
+        for rejected in [
+            Path::new(r"C:relative"),
+            Path::new(r"\root-relative"),
+            Path::new(r"\\.\PhysicalDrive0"),
+            Path::new(r"\\?\GLOBALROOT\Device\Harddisk0"),
+        ] {
+            let staging_err = platform::replace_private_with_open_readers(rejected, &target)
+                .expect_err("non-policy staging path must be rejected before rename");
+            assert_eq!(staging_err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read(&target).unwrap(), b"original-target");
+
+            let final_err = platform::replace_private_with_open_readers(&staging, rejected)
+                .expect_err("non-policy destination path must be rejected before rename");
+            assert_eq!(final_err.kind(), io::ErrorKind::InvalidInput);
+            assert!(staging.exists());
+        }
+
+        let inherited_staging = root.0.join("inherited.staging");
+        std::fs::write(&inherited_staging, b"inherited-dacl-payload").unwrap();
+        let dacl_err = platform::replace_private_with_open_readers(&inherited_staging, &target)
+            .expect_err("staging file with inherited DACL must be rejected before rename");
+        assert_eq!(dacl_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-target");
+        assert!(inherited_staging.exists());
+
+        let junction_target = root.0.join("junction-target");
+        std::fs::create_dir(&junction_target).unwrap();
+        let junction_staging = root.0.join("junction-staging");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_staging)
+            .arg(&junction_target)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "failed to create Windows junction fixture"
+        );
+        assert!(
+            platform::replace_private_with_open_readers(&junction_staging, &target).is_err(),
+            "reparse staging path must be rejected before rename"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-target");
+        std::fs::remove_dir(&junction_staging).unwrap();
+
+        let target_dir = private_dir.join("target-directory");
+        create_new_private_directory(&target_dir).unwrap();
+        assert!(
+            platform::replace_private_with_open_readers(&staging, &target_dir).is_err(),
+            "private file replacement must not overwrite a directory"
+        );
+        assert!(target_dir.is_dir());
+        assert!(staging.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-target");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_replacement_keeps_reader_snapshots_and_writer_exclusion() {
+        use std::sync::Barrier;
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+        let root = TestDir::new("windows-replace-sharing-contract");
+        let private_dir = root.0.join("private");
+        create_private_directory_tree(&private_dir).unwrap();
+        let path = private_dir.join("response");
+        let gen0 = [0u8; 4096];
+        let gen1 = [1u8; 4096];
+        durably_replace_private(&path, &gen0).unwrap();
+
+        let mut reader0 = open_private(&path).unwrap();
+        let writer_err = open_private_read_write(&path)
+            .expect_err("open_private must continue excluding concurrent read-write openers");
+        assert_eq!(
+            writer_err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32),
+            "{writer_err}"
+        );
+
+        durably_replace_private(&path, &gen1).unwrap();
+
+        let mut reader1 = open_private(&path).unwrap();
+        let writer_err_after = open_private_read_write(&path)
+            .expect_err("new generation reader must still exclude concurrent read-write openers");
+        assert_eq!(
+            writer_err_after.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32),
+            "{writer_err_after}"
+        );
+
+        let mut old_bytes = Vec::new();
+        reader0.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes.as_slice(), &gen0);
+        validate_private(&reader0, &path).unwrap();
+        drop(reader0);
+
+        let mut new_bytes = Vec::new();
+        reader1.read_to_end(&mut new_bytes).unwrap();
+        assert_eq!(new_bytes.as_slice(), &gen1);
+        validate_private(&reader1, &path).unwrap();
+        drop(reader1);
+
+        drop(open_private_read_write(&path).unwrap());
+
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let start = &start;
+                let path = &path;
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..128 {
+                        let mut handle = open_private(path).unwrap_or_else(|error| {
+                            panic!(
+                                "concurrent open_private failed during atomic replacement: {error}"
+                            )
+                        });
+                        let mut bytes = Vec::new();
+                        handle.read_to_end(&mut bytes).unwrap();
+                        assert_eq!(bytes.len(), 4096);
+                        let marker = bytes[0];
+                        assert!(
+                            bytes.iter().all(|&byte| byte == marker),
+                            "reader observed torn bytes across replacement"
+                        );
+                    }
+                });
+            }
+            start.wait();
+            for generation in 2..=40u8 {
+                let payload = [generation; 4096];
+                durably_replace_private(&path, &payload).unwrap();
+            }
+        });
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), &[40u8; 4096]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_replacement_changes_file_identity_and_rejects_exclusive_target() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+        let root = TestDir::new("windows-replace-identity-and-exclusive");
+        let private_dir = root.0.join("private");
+        create_private_directory_tree(&private_dir).unwrap();
+        let path = private_dir.join("receipt");
+        durably_replace_private(&path, b"generation-one").unwrap();
+
+        let mut first = open_private(&path).unwrap();
+        let first_id = platform::file_identity_for_test(&first).unwrap();
+
+        durably_replace_private(&path, b"generation-two").unwrap();
+        let mut second = open_private(&path).unwrap();
+        let second_id = platform::file_identity_for_test(&second).unwrap();
+        assert_ne!(
+            first_id, second_id,
+            "atomic replacement must publish a distinct file object rather than mutating in place"
+        );
+
+        let mut first_bytes = Vec::new();
+        first.read_to_end(&mut first_bytes).unwrap();
+        assert_eq!(first_bytes, b"generation-one");
+        drop(first);
+
+        let mut second_bytes = Vec::new();
+        second.read_to_end(&mut second_bytes).unwrap();
+        assert_eq!(second_bytes, b"generation-two");
+        drop(second);
+
+        let exclusive_target = private_dir.join("exclusive-target");
+        let mut exclusive = create_new_private(&exclusive_target).unwrap();
+        exclusive.write_all(b"exclusive-creator").unwrap();
+        exclusive.sync_all().unwrap();
+
+        let error = durably_replace_private(&exclusive_target, b"must-not-replace")
+            .expect_err("exclusive creator without FILE_SHARE_DELETE must block replacement");
+        let raw_error = error.raw_os_error();
+        assert!(
+            raw_error == Some(ERROR_SHARING_VIOLATION as i32)
+                || raw_error == Some(ERROR_ACCESS_DENIED as i32),
+            "unexpected error replacing exclusive target: {error}"
+        );
+        drop(exclusive);
+        assert_eq!(
+            std::fs::read(&exclusive_target).unwrap(),
+            b"exclusive-creator"
+        );
+        let leftover_staging = std::fs::read_dir(&private_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".replace"))
+            .count();
+        assert_eq!(
+            leftover_staging, 0,
+            "failed replacement must remove its staging file"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_private_publication_supports_extended_length_paths() {
         use std::os::windows::ffi::OsStrExt as _;
 
@@ -3892,11 +4705,12 @@ mod platform {
         PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_DATA, FileCaseSensitiveInfo, GetFileInformationByHandleEx,
-        OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_WRITE,
+        FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        FileCaseSensitiveInfo, FileRenameInfoEx, GetFileInformationByHandleEx, OPEN_EXISTING,
+        READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
     };
     use windows_sys::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_CS_FLAG_CASE_SENSITIVE_DIR,
@@ -4236,6 +5050,128 @@ mod platform {
         open_private_raw_with_access(path, GENERIC_READ | READ_CONTROL)
     }
 
+    const WINDOWS_RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+    const WINDOWS_RENAME_POSIX_SEMANTICS: u32 = 0x0000_0002;
+
+    struct WindowsRenameInfoBuffer {
+        storage: Vec<FILE_RENAME_INFO>,
+        byte_len: u32,
+    }
+
+    impl WindowsRenameInfoBuffer {
+        fn build(destination: &[u16], flags: u32) -> io::Result<Self> {
+            let filename_units = destination.strip_suffix(&[0]).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Windows replacement path is missing NUL terminator",
+                )
+            })?;
+            if filename_units.is_empty() || filename_units.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Windows replacement path is empty or contains an interior NUL",
+                ));
+            }
+            if destination.len() > 32_767 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "private replacement path exceeds Windows path limit",
+                ));
+            }
+            let filename_bytes = filename_units
+                .len()
+                .checked_mul(size_of::<u16>())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Windows replacement filename length overflows",
+                    )
+                })?;
+            let filename_length = u32::try_from(filename_bytes).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Windows replacement filename exceeds Win32 limit",
+                )
+            })?;
+            let copied_bytes =
+                destination
+                    .len()
+                    .checked_mul(size_of::<u16>())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Windows replacement buffer byte length overflows",
+                        )
+                    })?;
+            let filename_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+            let required_bytes = filename_offset.checked_add(copied_bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Windows rename info buffer size overflows",
+                )
+            })?;
+            let buffer_bytes = required_bytes.max(size_of::<FILE_RENAME_INFO>());
+            let byte_len = u32::try_from(buffer_bytes).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Windows rename info buffer exceeds Win32 size limit",
+                )
+            })?;
+            let elem_count = buffer_bytes.div_ceil(size_of::<FILE_RENAME_INFO>());
+            let mut storage = vec![FILE_RENAME_INFO::default(); elem_count];
+            storage[0].Anonymous.Flags = flags;
+            storage[0].RootDirectory = null_mut();
+            storage[0].FileNameLength = filename_length;
+            let base = storage.as_mut_ptr().cast::<u8>();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    destination.as_ptr().cast::<u8>(),
+                    base.add(filename_offset),
+                    copied_bytes,
+                );
+            }
+            Ok(Self { storage, byte_len })
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut c_void {
+            self.storage.as_mut_ptr().cast::<c_void>()
+        }
+
+        fn byte_len(&self) -> u32 {
+            self.byte_len
+        }
+    }
+
+    pub(super) fn replace_private_with_open_readers(
+        staging: &Path,
+        final_path: &Path,
+    ) -> io::Result<()> {
+        let destination = wide_path(final_path)?;
+        let mut rename_info = WindowsRenameInfoBuffer::build(
+            &destination,
+            WINDOWS_RENAME_REPLACE_IF_EXISTS | WINDOWS_RENAME_POSIX_SEMANTICS,
+        )?;
+        let file = open_private_raw_with_access_share_and_flags(
+            staging,
+            GENERIC_READ | READ_CONTROL | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+        )?;
+        validate_private(&file, staging)?;
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle().cast::<c_void>(),
+                FileRenameInfoEx,
+                rename_info.as_mut_ptr(),
+                rename_info.byte_len(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        validate_private(&file, final_path)
+    }
+
     fn open_private_raw_with_access(path: &Path, desired_access: u32) -> io::Result<File> {
         open_private_raw_with_access_and_share(
             path,
@@ -4249,6 +5185,20 @@ mod platform {
         desired_access: u32,
         share_mode: u32,
     ) -> io::Result<File> {
+        open_private_raw_with_access_share_and_flags(
+            path,
+            desired_access,
+            share_mode,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    }
+
+    fn open_private_raw_with_access_share_and_flags(
+        path: &Path,
+        desired_access: u32,
+        share_mode: u32,
+        flags_and_attributes: u32,
+    ) -> io::Result<File> {
         let path_wide = wide_path(path)?;
         let handle = unsafe {
             CreateFileW(
@@ -4257,7 +5207,7 @@ mod platform {
                 share_mode,
                 null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                flags_and_attributes,
                 null_mut(),
             )
         };
@@ -4710,6 +5660,64 @@ mod platform {
     pub(super) fn directory_owner_is_current_user_for_test(path: &Path) -> io::Result<bool> {
         let directory = open_private_directory_raw(path)?;
         handle_owner_is_current_user_for_test(&directory)
+    }
+
+    #[cfg(test)]
+    #[derive(Debug)]
+    pub(super) struct RenameInfoInspectionForTest {
+        pub(super) aligned: bool,
+        pub(super) byte_len: u32,
+        pub(super) allocated_bytes: usize,
+        pub(super) flags: u32,
+        pub(super) root_directory_is_null: bool,
+        pub(super) file_name_length: u32,
+        pub(super) copied_wide: Vec<u16>,
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect_rename_info_buffer_for_test(
+        destination: &[u16],
+    ) -> io::Result<RenameInfoInspectionForTest> {
+        let buffer = WindowsRenameInfoBuffer::build(
+            destination,
+            WINDOWS_RENAME_REPLACE_IF_EXISTS | WINDOWS_RENAME_POSIX_SEMANTICS,
+        )?;
+        let filename_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let copied_bytes = destination.len() * size_of::<u16>();
+        let mut copied_wide = vec![0u16; destination.len()];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buffer.storage.as_ptr().cast::<u8>().add(filename_offset),
+                copied_wide.as_mut_ptr().cast::<u8>(),
+                copied_bytes,
+            );
+        }
+        Ok(RenameInfoInspectionForTest {
+            aligned: buffer.storage.as_ptr().is_aligned(),
+            byte_len: buffer.byte_len(),
+            allocated_bytes: buffer.storage.len() * size_of::<FILE_RENAME_INFO>(),
+            flags: unsafe { buffer.storage[0].Anonymous.Flags },
+            root_directory_is_null: buffer.storage[0].RootDirectory.is_null(),
+            file_name_length: buffer.storage[0].FileNameLength,
+            copied_wide,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn file_identity_for_test(file: &File) -> io::Result<(u32, u64)> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+
+        let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut information) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            information.dwVolumeSerialNumber,
+            (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
+        ))
     }
 
     #[cfg(test)]
