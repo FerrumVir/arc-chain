@@ -12,11 +12,12 @@ installer, or Linux package without a terminal.
 > plus rollout evidence before presenting a build as released, deployed,
 > synced, or reward-producing.
 
-The unpublished v0.8.29 source removes the repeat legacy-upgrade compute
-question. Eligible existing installations without a saved choice enroll
-automatically; explicit opt-outs remain off. Model verification, managed
-shutdown recovery and resource admission still precede worker execution.
-Native release qualification and live rollout evidence remain required.
+v0.8.29 removes the repeat legacy-upgrade compute question. Eligible existing
+installations without a saved choice enroll automatically; explicit opt-outs
+remain off and manual-stop state stays preserved. Model verification, managed
+shutdown recovery, and resource admission still precede worker execution.
+Release qualification and publication are not proof of live fleet adoption or
+100 active operators.
 
 ## What's inside
 

@@ -659,9 +659,9 @@ request-success evidence.
 ## Releases and versions
 
 The separate legacy bridge candidate is unpublished v0.7.15 and pins the
-immutable, owner-signed v0.8.28 node release at
-`ed043e3a4ac71c32283a1fbc39b9c89005e4c1ff`. `pins/active.json` was regenerated
-from the published release with `pin-release.py --tag v0.8.28 --write`.
+immutable, owner-signed v0.8.29 node release at
+`380d83ca34a433da9775ff427afc8311229a21d4`. `pins/active.json` was regenerated
+from the published release with `pin-release.py --tag v0.8.29 --write`.
 The authentic published `SHA256SUMS` and `SHA256SUMS.sig` fixtures and their
 Rust `include_bytes!`/assertion references bind the same release.
 Automatic handoff runs derive
@@ -670,11 +670,11 @@ Automatic handoff runs derive
 fetch/build/signature checks and again at handoff assembly. GitHub's published
 global Latest remains v0.7.14 until the candidate's repin, legacy acceptance,
 handoff, and non-Latest published-asset canary qualify. Modern v0.8 releases
-(including v0.8.28) must remain non-Latest; v0.7 desktop Settings checks will
-see v0.8.28 only after qualified v0.7.15 carrying the v0.8.28 `latest.json` is
+(including v0.8.29) must remain non-Latest; v0.7 desktop Settings checks will
+see v0.8.29 only after qualified v0.7.15 carrying the v0.8.29 `latest.json` is
 promoted to global Latest. The headless acceptance runs both a fresh v0.7
 install and an existing immutable v0.7.14 bridge; the latter checks that the
-update from v0.8.13 to the pinned v0.8.28 node release preserves the bridge
+update from v0.8.13 to the pinned v0.8.29 node release preserves the bridge
 identity, data directory, WAL prefix, genesis
 binding and saved compute opt-out. It also
 reopens upgraded data with the previous node, recovers through the real updater,
@@ -724,14 +724,15 @@ fence. A private lifecycle nonce binds the namespace and spawned node. macOS
 desktop helpers use close-on-exec EOF supervision and validate the exact legacy
 path to node-directory binding. Unix promotion checks shutdown again after
 restoring signal handlers, and exhausted stop grace is not restarted. These
-changes still require native qualification and the v0.8.29 repin before release.
+changes still require native qualification and the non-Latest published-asset
+canary before promotion to Latest.
 Fresh headless acceptance waits for default-enrolled shard promotion and completed
 local startup before checking node identity, role, pins and state. Loading health
 alone cannot qualify it. Restart and corrupt-cache recovery repeat that readiness
 proof; rejected model choices preserve the verified model record, and reinstall
 preserves the subsequently saved compute opt-out.
-The pinned `v0.8.28` node release supports bounded `--check-header-only`
-qualification.
+The pinned `v0.8.29` node release supports bounded `--check-header-only`
+qualification and disables model autodiscovery on observer launches.
 Explicit `full` bypasses preflight, and explicit `shard` fails closed.
 The legacy workflow also accepts a published bridge tag and its expected Linux
 x86_64 SHA-256 from the qualified handoff. This separate read-only canary
@@ -745,8 +746,8 @@ Rollback and original-binary preservation classify exact version output and
 reject every bridge executable, including an older bridge version. An existing
 preserved original is never replaced by a later updater's previous binary.
 
-The checked-in candidate is 0.8.29; the published release is 0.8.28.
-v0.8.28 ships under `desktop-update-existing-validators-v1`, while
+The checked-in candidate is 0.8.29; the published release is 0.8.29.
+v0.8.29 ships under `desktop-update-existing-validators-v1`, while
 validators remain on v0.8.26. The headless installer defaults `--worker-mode`
 to `auto`. With a model it qualifies the pinned community partial-shard mode
 through the node's offline `community-shard-worker --check-only` command. The
@@ -755,7 +756,7 @@ headroom, six admitted layers and a bounded working-set budget. Memory credit
 comes only from a matching managed worker that the transaction will stop.
 Ineligible `auto` hosts fall back to whole-model mode and reassess on later
 updates; explicit `full` persists; `shard` refuses failed qualification before
-stopping the old service; no model remains observer-only. The separate
+stopping the old service; explicit `--observer-only` remains observer-only. The separate
 `worker-policy.conf` records configured and resolved modes, model, policy
 revision and the running installer's digest. Same-version `--update-only`
 reconciles missing or stale policy and can promote automatic whole-model
@@ -785,7 +786,7 @@ service state it cannot restore. Health verification remains mandatory when a se
 run; staging files for a positively identified stopped service is reported as
 staged, never as serving inference.
 
-The unpublished v0.8.29 installer adds default compute enrollment when no
+The v0.8.29 installer adds default compute enrollment when no
 explicit model is supplied. It verifies a reusable canonical artifact or
 prepares the pinned download before the service transaction, then repeats
 memory and shard admission checks. Failed automatic admission stays observer
@@ -797,11 +798,12 @@ boundary. Verification distinguishes a genuine mismatch from unavailable
 credentials or I/O: transient failures preserve model bytes, provenance and an
 existing healthy service for retry. Publication prevalidates the managed marker,
 retains resumable partial downloads, and reclaims only proven-owned quarantine.
-These source changes still require native release qualification and live
-adoption evidence. They do not provide a remote command for offline clients.
+Release qualification and publication are not live fleet-adoption proof, do not
+claim unbounded scaling or 100 active operators, and do not provide a remote
+command for offline clients.
 
-Observer model-discovery and inherited-environment isolation (unpublished
-v0.8.29 source follow-up): `arc-node` exposes `--no-model-autodiscovery` gated
+Observer model-discovery and inherited-environment isolation (v0.8.29):
+`arc-node` exposes `--no-model-autodiscovery` gated
 by `should_auto_discover_model` and `validate_model_discovery_policy`, rejecting
 conflicting compute, model-loading, shard, tokenizer, and auto-download flags
 (`--community`, `--model`, `--full-integer-worker`, `--community-shard-worker`,
@@ -893,8 +895,8 @@ Other packaging commands remain single-attempt.
 - `.github/workflows/release.yml` runs on a `v*.*.*` tag push or a manual
   dispatch (lines 8-12). The current procedures are
   `scripts/release/EXISTING-CHAIN-UPDATE.md` and `scripts/recovery/README.md`.
-- The doc contract test pins the published version at 0.8.28 and the candidate
-  at 0.8.29, pins the exact published installer digest, requires the
+- The doc contract test pins both the published version and the candidate at
+  0.8.29, pins the exact published installer digest, requires the
   `desktop-update-existing-validators-v1` release profile, and keeps the actual
   validator baseline at v0.8.26. Active install links change only after
   immutable publication is verified; historical version observations remain

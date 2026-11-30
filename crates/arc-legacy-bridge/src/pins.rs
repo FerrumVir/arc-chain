@@ -414,13 +414,13 @@ mod tests {
     use super::*;
     use crate::manifest;
 
-    const FIXTURE_MANIFEST: &[u8] = include_bytes!("../fixtures/v0.8.28/SHA256SUMS");
-    const FIXTURE_SIGNATURE: &[u8] = include_bytes!("../fixtures/v0.8.28/SHA256SUMS.sig");
+    const FIXTURE_MANIFEST: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS");
+    const FIXTURE_SIGNATURE: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS.sig");
 
     #[test]
     fn embedded_pins_parse_and_validate() {
         let pins = Pins::embedded().unwrap();
-        assert_eq!(pins.node_release.tag, "v0.8.28");
+        assert_eq!(pins.node_release.tag, "v0.8.29");
         assert!(pins.node_release.worker_names_privacy_safe);
         assert_eq!(pins.community_rpc_origins.len(), 6);
     }
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn pins_reject_tampering() {
-        let text = EMBEDDED_PINS.replace("\"v0.8.28\"", "\"v0.8.9\"");
+        let text = EMBEDDED_PINS.replace("\"v0.8.29\"", "\"v0.8.9\"");
         assert!(
             Pins::parse(&text).is_err(),
             "tag/version mismatch must fail"

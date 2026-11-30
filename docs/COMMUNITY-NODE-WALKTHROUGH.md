@@ -6,20 +6,22 @@ model loading, assignment, block inclusion, or the two-receipt earnings proof co
 in three minutes of wall-clock time. Record the verified waits, then cut them.
 At the 2026-08-31 source-freeze review cutoff, the v0.8.0 recovery candidate
 was not published or deployed; that is a tag-stable historical statement, not
-a live probe. Use this script only when the complete v0.8.28 CLI release is
+a live probe. Use this script only when the complete v0.8.29 CLI release is
 visible on GitHub and signed evidence proves the seed rollout checklist below
-has been completed. v0.8.28 ships under `desktop-update-existing-validators-v1`,
+has been completed. v0.8.29 ships under `desktop-update-existing-validators-v1`,
 while validators remain on v0.8.26. Do not record against a mixed v0.7.2/v0.7.9
 fleet as though these branch fixes are already live.
 
-The v0.8.28 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
+The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 This walkthrough deliberately qualifies the whole-model headless reward path
-with `--worker-mode full`. Omitting `--worker-mode` defaults a `--model`
-install to `auto`, which selects partial-shard worker mode on eligible hosts;
-partial-worker readiness and submitted shard steps are not whole jobs or `0x25`
-rewards, and multi-worker partial-shard rewards remain disabled. This
-walkthrough does not claim complete six-range community coverage or 100 active
-operators.
+with `--worker-mode full`. Omitting `--model` on an eligible v0.8.29 host
+enrolls bounded canonical model preparation and partial-shard admission by
+default (use `--observer-only` for a guarded model-free observer), and omitting
+`--worker-mode` with `--model` defaults to `auto`, which also selects
+partial-shard worker mode on eligible hosts; partial-worker readiness and
+submitted shard steps are not whole jobs or `0x25` rewards, and multi-worker
+partial-shard rewards remain disabled. This walkthrough does not claim
+complete six-range community coverage, unbounded scaling, or 100 active operators.
 
 ## Before recording
 
@@ -86,18 +88,18 @@ closed; the CLI flag alone cannot turn issuance on.
 Narration: “This is a plain server over SSH—no desktop and no GUI.”
 
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.28/install.sh
-ARC_INSTALL_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.29/install.sh
+ARC_INSTALL_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.28 --worker-mode full --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.29 --worker-mode full --model /absolute/path/to/model.gguf
 ```
 
 The pinned installer SHA-256 is
-`7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747`.
+`dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`.
 
 The protected source-tag installer resolves one exact semantic-versioned
 release and verifies the owner signature on `SHA256SUMS` before trusting any

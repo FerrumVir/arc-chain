@@ -20,8 +20,9 @@ All notable changes to ARC Chain are tracked here. This project follows
 
 ## v0.8.29 - Release-preparation snapshot (2026-11-29)
 
-> **Candidate note:** This entry records source under qualification. It does not
-> claim publication, completed fleet recovery, or 100 active operators.
+> **Candidate note:** This entry records the v0.8.29 release-preparation
+> snapshot. It does not claim publication, completed fleet recovery, or 100
+> active operators.
 
 - Model-free launches explicitly disable model auto-discovery. The desktop
   guards observer and recovery launches while retaining explicit whole-model

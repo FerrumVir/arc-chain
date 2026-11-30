@@ -3,10 +3,10 @@
 ## Current candidate: v0.7.15
 
 The unpublished v0.7.15 bridge candidate pins the immutable, owner-signed
-v0.8.28 node release at `ed043e3a4ac71c32283a1fbc39b9c89005e4c1ff` and its
+v0.8.29 node release at `380d83ca34a433da9775ff427afc8311229a21d4` and its
 matching desktop manifest. `crates/arc-legacy-bridge/pins/active.json` was
 regenerated from the published assets with
-`pin-release.py --tag v0.8.28 --write`. The authentic published `SHA256SUMS`
+`pin-release.py --tag v0.8.29 --write`. The authentic published `SHA256SUMS`
 and `SHA256SUMS.sig` unit-test fixtures and their Rust
 `include_bytes!`/assertion references bind that same release. The published
 global Latest is still v0.7.14, whose launcher pins v0.8.13. Candidate source is
@@ -15,10 +15,13 @@ establishes how many independent operator machines are currently online.
 
 This update reaches a legacy headless installation when its existing daily
 updater next runs. It preserves an existing bridge's identity, data and saved
-compute choice. Absent consent, saved compute opt-outs and v0.7 desktop
-installations remain observer-only, and symlinked model paths are rejected
-before compute activation for every role. For already-consenting headless
-bridges with a verified regular model file, the launcher defaults to
+compute choice. An absent compute choice enrolls eligible headless and desktop
+installations automatically; an explicit saved opt-out keeps observer mode.
+Enrolled installations reuse or download the pinned model while the observer
+serves health, then drain it before activating partial inference. Model
+preparation retains bounded retries, disk and memory admission, exact artifact
+verification, and cancellation. Symlinked model paths are rejected before
+compute activation for every role. The launcher defaults to
 `--worker-mode auto`: when the compiled pins include `shard_worker` (derived
 from the pinned release's `install.sh` via `pin-release.py --write`) and the
 host passes fresh memory qualification (nominal 16 GB floor, 6 GiB available,
@@ -39,44 +42,49 @@ Windows Job Object, or pipe-reader teardown failures during memory probing or
 header-admission preflight propagate as typed fatal cleanup errors and refuse
 node launch in both `auto` and explicit `shard` modes rather than falling back,
 while verified-cleanup timeouts, output-cap overflows, probe unavailability,
-and admission failures preserve `auto` fallback. The launched `arc-node` still
+and admission failures keep automatic activation in observer mode for retry.
+Automatic activation never falls back to whole-model compute. The launched `arc-node` still
 performs mandatory full-file BLAKE3 model verification after binding early
 `/health` and before worker registration or weight preparation, while
 `install.sh` keeps its full `--check-only` check unchanged. Unsupported
-platforms fail closed before probing or spawning; released v0.7 had no Windows
-headless installer, so Windows v0.7 desktop installations remain observer-only
-until updated to the v0.8 desktop app. The pinned `v0.8.28` node release
-supports bounded `community-shard-worker --check-header-only` qualification.
+platforms fail closed before probing or spawning. Released v0.7 had no Windows
+headless installer. Eligible Windows desktop installations can activate partial
+inference after an authenticated clean observer shutdown; unresolved recovery
+keeps the observer fence. The pinned `v0.8.29` node release
+supports bounded `community-shard-worker --check-header-only` qualification
+and `--no-model-autodiscovery` on observer launches.
 Operators can persist an
 explicit override in `compute-worker-mode` (`--legacy-bridge-worker-mode
 auto|shard|full` or `--legacy-bridge-compute on --worker-mode ...`) without
 mutating `BridgeState`'s v0.7.14 schema or saved compute consent: `full`
 bypasses preflight, and `shard` fails closed on failed qualification. A v0.7
 desktop reaches a new app only through its existing local Settings update check
-against GitHub's global Latest `latest.json`. Because v0.8.28 remains
-non-Latest, v0.7 Settings checks will see v0.8.28 only after
+against GitHub's global Latest `latest.json`. Because v0.8.29 remains
+non-Latest, v0.7 Settings checks will see v0.8.29 only after
 v0.7.15 is qualified (including its non-Latest published-asset
-canary), and qualified v0.7.15 carrying the v0.8.28 `latest.json` is promoted to
-global Latest. Once installed, the v0.8.28 desktop can then use its automatic
-update and recovery paths and select partial inference where its saved compute
-choice and capacity permit.
+canary), and qualified v0.7.15 carrying the v0.8.29 `latest.json` is promoted to
+global Latest. The target desktop's automatic activation, update and recovery
+paths select partial inference on eligible installations without another
+compute question, while preserving explicit saved opt-outs.
 
 Before publishing v0.7.15, require the legacy workflow's Linux
 and Windows unit and desktop acceptance jobs, the opt-in macOS desktop leg, both
-headless scenarios, and the signed-asset handoff with `desktop_tag=v0.8.28`
+headless scenarios, and the signed-asset handoff with `desktop_tag=v0.8.29`
 (push runs derive `desktop_tag` from `pins/active.json`, while any explicit
 `desktop_tag` or `latest.json` version mismatch fails closed before
 fetch/build/signature checks and again at handoff assembly). The
 `previous-bridge` headless scenario first runs the immutable v0.7.14 launcher
 and its real v0.8.13 node, then uses the unmodified daily updater to consume the
-candidate and move to the pinned v0.8.28 node release. It verifies
+candidate and move to the pinned v0.8.29 node release. It verifies
 retention of the private-key bytes, public identity, context and data paths,
 saved compute opt-out, genesis binding and persisted WAL prefix. It then reopens
 the upgraded data with v0.8.13 and verifies that the real updater recovers again.
 Desktop acceptance also exercises that rollback after killing the child in
-the same way as the old app. The headless scenario additionally downloads the
-pinned model on an isolated remote runner and qualifies a saved compute opt-in
-against the unmodified updater's 30-second health deadline. Passing on the
+the same way as the old app. Fresh headless acceptance verifies default-enrolled
+shard promotion and completed startup before checking identity and state. The
+previous-bridge scenario additionally downloads the pinned model on an isolated
+remote runner and qualifies a saved compute opt-in against the unmodified
+updater's 30-second health deadline. Passing on the
 runner does not establish startup time on slower operator hardware. These isolated CI
 machines are not operators and cannot count toward deployed shard coverage.
 
@@ -85,7 +93,7 @@ restored as the original pre-bridge node. Rollback requires genuine earlier
 node version output; an already preserved original stays untouched.
 
 Publish v0.7.15 non-Latest first, verify its exact handoff digests, and qualify
-the canary before promoting that bridge to Latest. Never mark v0.8.28 Latest
+the canary before promoting that bridge to Latest. Never mark v0.8.29 Latest
 or treat its update attestation as authorization to migrate old chain state
 through `install.sh`. The bridge uses its existing separate preserved-data
 path; it does not supply missing cutover or validator-retirement evidence.

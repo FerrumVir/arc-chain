@@ -3045,7 +3045,7 @@ mod tests {
                 .to_string(),
             required_admitted_layers: 6,
         });
-        let rel_dir = layout.releases_dir().join("v0.8.28");
+        let rel_dir = layout.releases_dir().join(&pins.node_release.tag);
         fs::create_dir_all(&rel_dir).unwrap();
         let release = VerifiedRelease {
             node: rel_dir.join("arc-node"),
