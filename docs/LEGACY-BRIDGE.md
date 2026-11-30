@@ -1,16 +1,28 @@
 # Legacy v0.7 bridge
 
-## Current candidate: v0.7.15
+## Published v0.7.15
 
-The unpublished v0.7.15 bridge candidate pins the immutable, owner-signed
+The published v0.7.15 bridge pins the immutable, owner-signed
 v0.8.29 node release at `380d83ca34a433da9775ff427afc8311229a21d4` and its
 matching desktop manifest. `crates/arc-legacy-bridge/pins/active.json` was
 regenerated from the published assets with
 `pin-release.py --tag v0.8.29 --write`. The authentic published `SHA256SUMS`
 and `SHA256SUMS.sig` unit-test fixtures and their Rust
-`include_bytes!`/assertion references bind that same release. The published
-global Latest is still v0.7.14, whose launcher pins v0.8.13. Candidate source is
-not evidence of publication or adoption. No historical installation estimate
+`include_bytes!`/assertion references bind that same release.
+[v0.7.15](https://github.com/FerrumVir/arc-chain/releases/tag/v0.7.15)
+was published from merge `0f99b4651cb0a1d02245ee53eb83b59db9afc997` and promoted
+to global Latest on 30 Nov 2026. Its source tree matches the qualified
+`f98d81142afdb043e8bdcea1daa02aad8ff2e374` candidate exactly.
+[Native acceptance](https://github.com/FerrumVir/arc-chain/actions/runs/46483144826),
+the [signed handoff](https://github.com/FerrumVir/arc-chain/actions/runs/46483148204),
+and the [published-asset canary](https://github.com/FerrumVir/arc-chain/actions/runs/46490743797)
+passed before promotion. The canary consumed the published Linux launcher
+without rebuilding it, and its saved compute opt-in reached production-model
+readiness in 27.027 seconds against the existing 30-second updater deadline.
+The Linux launcher SHA-256 is
+`7e266bae6c9ded964280eaf6424afe64103b2af3d4de7b551c5b1e48bef6c536`.
+Latest metadata and public launcher and manifest downloads were checked after
+promotion. Publication is not evidence of adoption. No historical installation estimate
 establishes how many independent operator machines are currently online.
 
 This update reaches a legacy headless installation when its existing daily
@@ -74,14 +86,12 @@ mutating `BridgeState`'s v0.7.14 schema or saved compute consent: `full`
 bypasses preflight, and `shard` fails closed on failed qualification. A v0.7
 desktop reaches a new app only through its existing local Settings update check
 against GitHub's global Latest `latest.json`. Because v0.8.29 remains
-non-Latest, v0.7 Settings checks will see v0.8.29 only after
-v0.7.15 is qualified (including its non-Latest published-asset
-canary), and qualified v0.7.15 carrying the v0.8.29 `latest.json` is promoted to
-global Latest. The target desktop's automatic activation, update and recovery
+non-Latest, v0.7 Settings checks discover it through the qualified v0.7.15
+bridge's `latest.json` on global Latest. The target desktop's automatic activation, update and recovery
 paths select partial inference on eligible installations without another
 compute question, while preserving explicit saved opt-outs.
 
-Before publishing v0.7.15, require the legacy workflow's Linux
+The v0.7.15 publication required the legacy workflow's Linux
 and Windows unit and desktop acceptance jobs, the opt-in macOS desktop leg, both
 headless scenarios, and the signed-asset handoff with `desktop_tag=v0.8.29`
 (push runs derive `desktop_tag` from `pins/active.json`, while any explicit
@@ -102,12 +112,16 @@ updater's 30-second health deadline. Passing on the
 runner does not establish startup time on slower operator hardware. These isolated CI
 machines are not operators and cannot count toward deployed shard coverage.
 
-The candidate also prevents a second-generation bridge from being kept or
+The bridge also prevents a second-generation bridge from being kept or
 restored as the original pre-bridge node. Rollback requires genuine earlier
 node version output; an already preserved original stays untouched.
 
-Publish v0.7.15 non-Latest first, verify its exact handoff digests, and qualify
-the canary before promoting that bridge to Latest. Never mark v0.8.29 Latest
+v0.7.15 was published non-Latest first; its exact handoff digests and published
+canary were verified before promotion to Latest. Its tag also triggered the
+separate modern release workflow, which refused publication because no
+`workflow_dispatch` with a positive `cutover_handoff_artifact_id` was supplied;
+all build and publication jobs in that run were skipped. The qualified legacy
+handoff and canary remain the bridge's publication path. Never mark v0.8.29 Latest
 or treat its update attestation as authorization to migrate old chain state
 through `install.sh`. The bridge uses its existing separate preserved-data
 path; it does not supply missing cutover or validator-retirement evidence.
@@ -126,7 +140,7 @@ source-build desktop acceptance remains required for the other platforms.
 
 The remaining sections document the published v0.7.14 rollout and its older
 pins. Their release commands are historical, not instructions to republish
-an immutable release or evidence that the new candidate has qualified.
+an immutable release. The qualification links above apply to v0.7.15.
 
 ## Published v0.7.14 design and historical rollout
 

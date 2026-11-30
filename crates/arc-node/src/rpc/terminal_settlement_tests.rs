@@ -137,92 +137,120 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     let (validators, state, temporary) = recovered_six_validator_state();
     let coordinator = validators[0].address();
     let worker_addr = arc_crypto::hash_bytes(b"terminal-conflict-worker");
-    let probe_epoch = terminal_settlement_probe_epoch(0x42);
-    let cert_hash = arc_crypto::hash_bytes(b"terminal-conflict-cert");
     let prior_cert_job = arc_crypto::hash_bytes(b"prior-cert-job");
     let prior_probe_job = arc_crypto::hash_bytes(b"prior-probe-job");
-    let payload = terminal_settlement_recovered_payload(
+
+    let empty_payload = terminal_settlement_recovered_payload(
         &state,
         coordinator,
         worker_addr,
-        probe_epoch,
-        11,
-        cert_hash,
+        terminal_settlement_probe_epoch(0x40),
+        10,
+        arc_crypto::hash_bytes(b"terminal-conflict-empty-cert"),
     );
-    let reward = &payload.reward;
-    assert_eq!(committed_reward_marker_conflict(&state, reward), None);
-    assert!(!non_v3_legacy_marker_address_occupied(&state, reward));
-
-    let legacy_job =
-        CommunityInferenceRewardBody::marker_address(&reward.chain_domain, &reward.job_id);
-    let legacy_cert = CommunityInferenceRewardBody::certificate_marker_address(
-        &reward.chain_domain,
-        &reward.worker,
-        &reward.worker_certificate.attestation_hash,
+    assert_eq!(
+        committed_reward_marker_conflict(&state, &empty_payload.reward),
+        None
     );
-    let legacy_probe = CommunityInferenceRewardBody::recovery_probe_marker_address(
-        &reward.chain_domain,
-        &reward.assignment_epoch,
-    )
-    .unwrap();
-    let v3_job =
-        CommunityInferenceRewardBody::v3_marker_address(&reward.chain_domain, &reward.job_id);
-    let v3_cert = CommunityInferenceRewardBody::v3_certificate_marker_address(
-        &reward.chain_domain,
-        &reward.worker,
-        &reward.worker_certificate.attestation_hash,
-    );
-    let v3_probe = CommunityInferenceRewardBody::v3_recovery_probe_marker_address(
-        &reward.chain_domain,
-        &reward.assignment_epoch,
-    )
-    .unwrap();
+    assert!(!non_v3_legacy_marker_address_occupied(
+        &state,
+        &empty_payload.reward
+    ));
 
     let spoofed_shapes = [
-        Account::new(legacy_cert, 1),
+        Account::new(Hash256::ZERO, 1),
         {
             let mut account =
-                terminal_settlement_marker_account(legacy_cert, worker_addr, prior_cert_job);
+                terminal_settlement_marker_account(Hash256::ZERO, worker_addr, prior_cert_job);
             account.balance = 1;
             account
         },
         {
             let mut account =
-                terminal_settlement_marker_account(legacy_cert, worker_addr, prior_cert_job);
+                terminal_settlement_marker_account(Hash256::ZERO, worker_addr, prior_cert_job);
             account.staked_balance = 1;
             account
         },
         {
             let mut account =
-                terminal_settlement_marker_account(legacy_cert, worker_addr, prior_cert_job);
+                terminal_settlement_marker_account(Hash256::ZERO, worker_addr, prior_cert_job);
             account.nonce = 0;
             account
         },
         {
             let mut account =
-                terminal_settlement_marker_account(legacy_cert, worker_addr, prior_cert_job);
+                terminal_settlement_marker_account(Hash256::ZERO, worker_addr, prior_cert_job);
             account.nonce = 2;
             account
         },
-        terminal_settlement_marker_account(legacy_cert, Hash256::ZERO, prior_cert_job),
+        terminal_settlement_marker_account(Hash256::ZERO, Hash256::ZERO, prior_cert_job),
     ];
-    for spoof in spoofed_shapes {
-        for address in [legacy_job, legacy_cert, legacy_probe] {
+    for (shape_index, spoof) in spoofed_shapes.iter().enumerate() {
+        for slot in 0..3u8 {
+            let tag = 0x10u8 + (shape_index as u8) * 4 + slot;
+            let spoof_payload = terminal_settlement_recovered_payload(
+                &state,
+                coordinator,
+                worker_addr,
+                terminal_settlement_probe_epoch(tag),
+                100 + u64::from(tag),
+                arc_crypto::hash_bytes(format!("spoof-cert-{shape_index}-{slot}").as_bytes()),
+            );
+            let spoof_reward = &spoof_payload.reward;
+            let target_address = match slot {
+                0 => CommunityInferenceRewardBody::marker_address(
+                    &spoof_reward.chain_domain,
+                    &spoof_reward.job_id,
+                ),
+                1 => CommunityInferenceRewardBody::certificate_marker_address(
+                    &spoof_reward.chain_domain,
+                    &spoof_reward.worker,
+                    &spoof_reward.worker_certificate.attestation_hash,
+                ),
+                _ => CommunityInferenceRewardBody::recovery_probe_marker_address(
+                    &spoof_reward.chain_domain,
+                    &spoof_reward.assignment_epoch,
+                )
+                .unwrap(),
+            };
             let mut candidate = spoof.clone();
-            candidate.address = address;
-            state.update_account(&address, candidate);
-            assert_eq!(committed_reward_marker_conflict(&state, reward), None);
-            assert!(!non_v3_legacy_marker_address_occupied(&state, reward));
-            state.accounts.remove(&address.0);
+            candidate.address = target_address;
+            state.update_account(&target_address, candidate);
+            assert_eq!(committed_reward_marker_conflict(&state, spoof_reward), None);
+            assert!(!non_v3_legacy_marker_address_occupied(&state, spoof_reward));
         }
     }
+
+    let legacy_case_payload = terminal_settlement_recovered_payload(
+        &state,
+        coordinator,
+        worker_addr,
+        terminal_settlement_probe_epoch(0x41),
+        11,
+        arc_crypto::hash_bytes(b"terminal-conflict-legacy-cert"),
+    );
+    let legacy_reward = &legacy_case_payload.reward;
+    let legacy_job = CommunityInferenceRewardBody::marker_address(
+        &legacy_reward.chain_domain,
+        &legacy_reward.job_id,
+    );
+    let legacy_cert = CommunityInferenceRewardBody::certificate_marker_address(
+        &legacy_reward.chain_domain,
+        &legacy_reward.worker,
+        &legacy_reward.worker_certificate.attestation_hash,
+    );
+    let legacy_probe = CommunityInferenceRewardBody::recovery_probe_marker_address(
+        &legacy_reward.chain_domain,
+        &legacy_reward.assignment_epoch,
+    )
+    .unwrap();
 
     state.update_account(
         &legacy_probe,
         terminal_settlement_marker_account(legacy_probe, coordinator, prior_probe_job),
     );
     assert_eq!(
-        committed_reward_marker_conflict(&state, reward),
+        committed_reward_marker_conflict(&state, legacy_reward),
         Some(CommittedRewardMarkerConflict::RecoveryProbeAlreadyPaid {
             scope: CommittedRewardMarkerScope::Legacy,
             prior_job_id: Some(prior_probe_job),
@@ -233,7 +261,7 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
         terminal_settlement_marker_account(legacy_cert, worker_addr, prior_cert_job),
     );
     assert_eq!(
-        committed_reward_marker_conflict(&state, reward),
+        committed_reward_marker_conflict(&state, legacy_reward),
         Some(
             CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
                 scope: CommittedRewardMarkerScope::Legacy,
@@ -243,50 +271,68 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     state.update_account(
         &legacy_job,
-        terminal_settlement_marker_account(legacy_job, worker_addr, reward.output_hash),
+        terminal_settlement_marker_account(legacy_job, worker_addr, legacy_reward.output_hash),
     );
     assert_eq!(
-        committed_reward_marker_conflict(&state, reward),
+        committed_reward_marker_conflict(&state, legacy_reward),
         Some(CommittedRewardMarkerConflict::JobAlreadyPaid {
             scope: CommittedRewardMarkerScope::Legacy,
         })
     );
 
-    let mut wrong_chain_domain = reward.clone();
+    let mut wrong_chain_domain = legacy_reward.clone();
     wrong_chain_domain.chain_domain = arc_crypto::hash_bytes(b"other-chain-domain");
     assert_eq!(
         committed_reward_marker_conflict(&state, &wrong_chain_domain),
         None
     );
-    let mut wrong_recovery_epoch = reward.clone();
+    let mut wrong_recovery_epoch = legacy_reward.clone();
     wrong_recovery_epoch.recovery_epoch += 1;
     assert_eq!(
         committed_reward_marker_conflict(&state, &wrong_recovery_epoch),
         None
     );
-    let mut wrong_validator_set = reward.clone();
+    let mut wrong_validator_set = legacy_reward.clone();
     wrong_validator_set.validator_set_id += 1;
     assert_eq!(
         committed_reward_marker_conflict(&state, &wrong_validator_set),
         None
     );
-    let mut wrong_tx_domain = reward.clone();
+    let mut wrong_tx_domain = legacy_reward.clone();
     wrong_tx_domain.transaction_domain = arc_crypto::hash_bytes(b"other-tx-domain");
     assert_eq!(
         committed_reward_marker_conflict(&state, &wrong_tx_domain),
         None
     );
 
-    state.accounts.remove(&legacy_job.0);
-    state.accounts.remove(&legacy_cert.0);
-    state.accounts.remove(&legacy_probe.0);
+    let v3_case_payload = terminal_settlement_recovered_payload(
+        &state,
+        coordinator,
+        worker_addr,
+        terminal_settlement_probe_epoch(0x42),
+        12,
+        arc_crypto::hash_bytes(b"terminal-conflict-v3-cert"),
+    );
+    let v3_reward = &v3_case_payload.reward;
+    let v3_job =
+        CommunityInferenceRewardBody::v3_marker_address(&v3_reward.chain_domain, &v3_reward.job_id);
+    let v3_cert = CommunityInferenceRewardBody::v3_certificate_marker_address(
+        &v3_reward.chain_domain,
+        &v3_reward.worker,
+        &v3_reward.worker_certificate.attestation_hash,
+    );
+    let v3_probe = CommunityInferenceRewardBody::v3_recovery_probe_marker_address(
+        &v3_reward.chain_domain,
+        &v3_reward.assignment_epoch,
+    )
+    .unwrap();
 
     state.update_account(
         &v3_probe,
         terminal_settlement_marker_account(v3_probe, coordinator, prior_probe_job),
     );
     assert_eq!(
-        committed_reward_marker_conflict(&state, reward),
+        committed_reward_marker_conflict(&state, v3_reward),
         Some(CommittedRewardMarkerConflict::RecoveryProbeAlreadyPaid {
             scope: CommittedRewardMarkerScope::V3,
             prior_job_id: Some(prior_probe_job),
@@ -294,10 +340,10 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     state.update_account(
         &v3_cert,
-        terminal_settlement_marker_account(v3_cert, worker_addr, reward.job_id),
+        terminal_settlement_marker_account(v3_cert, worker_addr, v3_reward.job_id),
     );
     assert_eq!(
-        committed_reward_marker_conflict(&state, reward),
+        committed_reward_marker_conflict(&state, v3_reward),
         Some(
             CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
                 scope: CommittedRewardMarkerScope::V3,
@@ -310,7 +356,7 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
         terminal_settlement_marker_account(v3_cert, worker_addr, prior_cert_job),
     );
     assert_eq!(
-        committed_reward_marker_conflict(&state, reward),
+        committed_reward_marker_conflict(&state, v3_reward),
         Some(
             CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
                 scope: CommittedRewardMarkerScope::V3,
@@ -320,10 +366,10 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
     );
     state.update_account(
         &v3_job,
-        terminal_settlement_marker_account(v3_job, worker_addr, reward.output_hash),
+        terminal_settlement_marker_account(v3_job, worker_addr, v3_reward.output_hash),
     );
     assert_eq!(
-        committed_reward_marker_conflict(&state, reward),
+        committed_reward_marker_conflict(&state, v3_reward),
         Some(CommittedRewardMarkerConflict::JobAlreadyPaid {
             scope: CommittedRewardMarkerScope::V3,
         })
@@ -335,9 +381,9 @@ fn terminal_marker_conflict_matches_v3_legacy_spoof_and_domain_rules() {
         &legacy_state,
         coordinator,
         worker_addr,
-        probe_epoch,
-        12,
-        cert_hash,
+        terminal_settlement_probe_epoch(0x43),
+        13,
+        arc_crypto::hash_bytes(b"terminal-conflict-nonv3-cert"),
     );
     let legacy_state_cert = CommunityInferenceRewardBody::certificate_marker_address(
         &legacy_payload.reward.chain_domain,
@@ -1386,4 +1432,636 @@ async fn transient_failure_still_retries_and_honors_shutdown_cancellation() {
         .unwrap()
         .clone();
     assert!(!record.retry_running);
+}
+
+#[tokio::test]
+async fn live_mempool_submission_and_submit_race_yield_to_committed_conflict_and_indexed_receipt() {
+    use arc_types::transaction::{
+        CommunityInferenceRewardBody, CommunityRewardValidatorApproval, WorkerInferenceCertificate,
+    };
+
+    let fixture = ReleaseOnVerificationFixture::build(true).await;
+    let chain_domain = CommunityInferenceRewardBody::expected_chain_domain();
+    let mut node = fixture.restarted_coordinator();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    node.runtime_shutdown = Some(shutdown_rx);
+
+    let signer = arc_crypto::KeyPair::generate_ed25519();
+    let mut live_tx = Transaction::new_transfer(signer.address(), Hash256([71; 32]), 1, 0);
+    live_tx.sign(&signer).unwrap();
+    let live_tx_hash = live_tx.hash;
+    node.mempool.insert(live_tx).unwrap();
+    assert!(node.mempool.contains(&live_tx_hash));
+
+    let probe_epoch = terminal_settlement_probe_epoch(0x61);
+    let cert_hash = arc_crypto::hash_bytes(b"live-mempool-conflict-cert");
+    let competing_prior_job = arc_crypto::hash_bytes(b"live-mempool-competing-prior-job");
+    let payload = terminal_settlement_recovered_payload(
+        &node.state,
+        node.validator_address,
+        fixture.worker.address(),
+        probe_epoch,
+        201,
+        cert_hash,
+    );
+    let job_id = payload.reward.job_id;
+    let submission = CommunityRewardSubmission {
+        worker: fixture.worker.address(),
+        output_hash: payload.reward.output_hash,
+        tx_hash: live_tx_hash,
+        approvals: 5,
+    };
+    let seed_live_state = |target: &NodeState| {
+        persist_verified_settlement_journal(target, &payload, 1).unwrap();
+        target.community_verified_settlements.insert(
+            job_id,
+            VerifiedCommunitySettlement {
+                output_tokens: None,
+                payload: payload.clone(),
+                verified_at_unix_ms: 1,
+                attempts: 1,
+                retry_running: false,
+                last_error: None,
+            },
+        );
+        target
+            .community_reward_submissions
+            .insert(job_id, submission.clone());
+    };
+
+    seed_live_state(&node);
+    let Json(pending_job) = community_reward_job(
+        AxumState(node.clone()),
+        axum::extract::Path(format!("0x{}", job_id.to_hex())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending_job["status"], "pending_mined_receipt");
+    assert_eq!(pending_job["submitted"], true);
+    assert_eq!(
+        pending_job["tx_hash"],
+        format!("0x{}", live_tx_hash.to_hex())
+    );
+    let Json(pending_receipt) = community_reward_receipt(
+        AxumState(node.clone()),
+        axum::extract::Path(format!("0x{}", live_tx_hash.to_hex())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending_receipt["status"], "pending_mined_receipt");
+    assert_eq!(pending_receipt["submitted"], true);
+
+    let cert_marker = CommunityInferenceRewardBody::v3_certificate_marker_address(
+        &chain_domain,
+        &fixture.worker.address(),
+        &cert_hash,
+    );
+    node.state.update_account(
+        &cert_marker,
+        terminal_settlement_marker_account(
+            cert_marker,
+            fixture.worker.address(),
+            competing_prior_job,
+        ),
+    );
+    assert!(node.mempool.contains(&live_tx_hash));
+
+    let probe_response = {
+        let _gate = node.community_verified_settlements_gate.lock();
+        recovery_probe_status_response(&node, probe_epoch, job_id, Some(&fixture.worker_id))
+            .unwrap()
+            .expect("live-mempool conflicted recovery probe resolves without deadlock")
+    };
+    assert_terminal_conflict_no_reward_matrix(
+        &probe_response["settlement"],
+        "reward_certificate_already_paid",
+        job_id,
+        fixture.worker.address(),
+        "v3",
+        Some(competing_prior_job),
+    );
+
+    let outcome = attempt_verified_community_reward_outcome(&node, job_id)
+        .await
+        .unwrap();
+    let SettlementAttemptOutcome::TerminalConflict { settlement, .. } = outcome else {
+        panic!("committed conflict must supersede live mempool pending claim");
+    };
+    assert_terminal_conflict_no_reward_matrix(
+        &settlement,
+        "reward_certificate_already_paid",
+        job_id,
+        fixture.worker.address(),
+        "v3",
+        Some(competing_prior_job),
+    );
+
+    let Json(by_job) = community_reward_job(
+        AxumState(node.clone()),
+        axum::extract::Path(format!("0x{}", job_id.to_hex())),
+    )
+    .await
+    .unwrap();
+    assert_terminal_conflict_no_reward_matrix(
+        &by_job,
+        "reward_certificate_already_paid",
+        job_id,
+        fixture.worker.address(),
+        "v3",
+        Some(competing_prior_job),
+    );
+    assert!(!node.community_verified_settlements.contains_key(&job_id));
+    assert!(!node.community_reward_submissions.contains_key(&job_id));
+    assert!(!settlement_journal_file(&node, job_id).unwrap().exists());
+    assert!(node.runtime_tasks.lock().is_empty());
+
+    seed_live_state(&node);
+    let Json(by_receipt) = community_reward_receipt(
+        AxumState(node.clone()),
+        axum::extract::Path(format!("0x{}", live_tx_hash.to_hex())),
+    )
+    .await
+    .unwrap();
+    assert_terminal_conflict_no_reward_matrix(
+        &by_receipt,
+        "reward_certificate_already_paid",
+        job_id,
+        fixture.worker.address(),
+        "v3",
+        Some(competing_prior_job),
+    );
+    assert_eq!(
+        by_receipt["previous_tx_hash"],
+        format!("0x{}", live_tx_hash.to_hex())
+    );
+    assert!(!node.community_verified_settlements.contains_key(&job_id));
+    assert!(!node.community_reward_submissions.contains_key(&job_id));
+    assert!(!settlement_journal_file(&node, job_id).unwrap().exists());
+    assert!(node.runtime_tasks.lock().is_empty());
+
+    seed_live_state(&node);
+    let mismatch_submit = WorkResult {
+        output_tokens: None,
+        job_id: format!("0x{}", job_id.to_hex()),
+        worker_id: fixture.worker_id.clone(),
+        success: true,
+        declined: false,
+        output: payload.output.clone(),
+        output_hash: format!("0x{}", Hash256([99; 32]).to_hex()),
+        tokens_generated: 1,
+        total_ms: 1,
+        ms_per_token: 1,
+        engine: canonical_profile(),
+        error: None,
+        signed_attestation_hex: None,
+    };
+    let (mismatch_status, _) =
+        community_submit_work(AxumState(node.clone()), Json(mismatch_submit))
+            .await
+            .expect_err("mismatched replay semantics must still fail closed with 409");
+    assert_eq!(mismatch_status, StatusCode::CONFLICT);
+    let replay_submit = WorkResult {
+        output_tokens: None,
+        job_id: format!("0x{}", job_id.to_hex()),
+        worker_id: fixture.worker_id.clone(),
+        success: true,
+        declined: false,
+        output: payload.output.clone(),
+        output_hash: format!("0x{}", payload.reward.output_hash.to_hex()),
+        tokens_generated: 1,
+        total_ms: 1,
+        ms_per_token: 1,
+        engine: canonical_profile(),
+        error: None,
+        signed_attestation_hex: None,
+    };
+    let Json(by_submit) = community_submit_work(AxumState(node.clone()), Json(replay_submit))
+        .await
+        .unwrap();
+    assert_eq!(by_submit["idempotent_replay"], true);
+    assert_terminal_conflict_no_reward_matrix(
+        &by_submit["settlement"],
+        "reward_certificate_already_paid",
+        job_id,
+        fixture.worker.address(),
+        "v3",
+        Some(competing_prior_job),
+    );
+    assert!(!node.community_verified_settlements.contains_key(&job_id));
+    assert!(!node.community_reward_submissions.contains_key(&job_id));
+    assert!(!settlement_journal_file(&node, job_id).unwrap().exists());
+    assert!(node.runtime_tasks.lock().is_empty());
+
+    seed_live_state(&node);
+    let stale_pending = pending_mined_receipt_value(&node, job_id, &submission);
+    let finalized_conflict =
+        finalize_pending_mempool_submission(&node, job_id, &payload.reward, stale_pending).unwrap();
+    assert_terminal_conflict_no_reward_matrix(
+        &finalized_conflict,
+        "reward_certificate_already_paid",
+        job_id,
+        fixture.worker.address(),
+        "v3",
+        Some(competing_prior_job),
+    );
+    assert!(!node.community_verified_settlements.contains_key(&job_id));
+    assert!(!node.community_reward_submissions.contains_key(&job_id));
+    assert!(!settlement_journal_file(&node, job_id).unwrap().exists());
+    assert!(node.runtime_tasks.lock().is_empty());
+    assert!(node.mempool.contains(&live_tx_hash));
+
+    let fresh_payload = terminal_settlement_recovered_payload(
+        &node.state,
+        node.validator_address,
+        fixture.worker.address(),
+        arc_crypto::hash_bytes(b"live-mempool-fresh-epoch"),
+        202,
+        arc_crypto::hash_bytes(b"live-mempool-fresh-cert"),
+    );
+    let fresh_job_id = fresh_payload.reward.job_id;
+    let fresh_submission = CommunityRewardSubmission {
+        worker: fixture.worker.address(),
+        output_hash: fresh_payload.reward.output_hash,
+        tx_hash: live_tx_hash,
+        approvals: 5,
+    };
+    persist_verified_settlement_journal(&node, &fresh_payload, 1).unwrap();
+    node.community_verified_settlements.insert(
+        fresh_job_id,
+        VerifiedCommunitySettlement {
+            output_tokens: None,
+            payload: fresh_payload.clone(),
+            verified_at_unix_ms: 1,
+            attempts: 1,
+            retry_running: false,
+            last_error: None,
+        },
+    );
+    node.community_reward_submissions
+        .insert(fresh_job_id, fresh_submission.clone());
+    let fresh_pending = pending_mined_receipt_value(&node, fresh_job_id, &fresh_submission);
+    let finalized_fresh = finalize_pending_mempool_submission(
+        &node,
+        fresh_job_id,
+        &fresh_payload.reward,
+        fresh_pending.clone(),
+    )
+    .unwrap();
+    assert_eq!(finalized_fresh, fresh_pending);
+    assert_eq!(node.runtime_tasks.lock().len(), 1);
+    shutdown_tx.send(true).unwrap();
+    let mut fresh_tasks = std::mem::take(&mut *node.runtime_tasks.lock());
+    let joined = tokio::time::timeout(Duration::from_secs(30), fresh_tasks.join_next())
+        .await
+        .expect("fresh pending retry task exits on shutdown");
+    assert!(matches!(joined, Some(Ok(()))));
+    assert!(fresh_tasks.is_empty());
+
+    let (validators, recovered, temporary) = recovered_six_validator_state();
+    let active = recovered.active_validators();
+    let recovery = recovered.recovery_context().unwrap();
+    let tx_domain = recovery.domain_hash();
+    let worker_key = arc_crypto::KeyPair::generate_ed25519();
+    let model_id = arc_crypto::hash_bytes(b"live-mempool-indexed-model");
+    let input_hash = arc_crypto::hash_bytes(b"ARC");
+    let output_hash = arc_crypto::hash_bytes(b"ARC-indexed-out");
+    let mut worker_tx = Transaction {
+        tx_type: TxType::InferenceAttestation,
+        from: worker_key.address(),
+        nonce: 0,
+        body: TxBody::InferenceAttestation(arc_types::transaction::InferenceAttestationBody {
+            model_id,
+            input_hash,
+            output_hash,
+            challenge_period: 100,
+            bond: 0,
+            beneficiary: None,
+        }),
+        fee: 0,
+        gas_limit: 0,
+        hash: Hash256::ZERO,
+        signature: arc_crypto::Signature::null(),
+        sig_verified: false,
+    };
+    worker_tx.sign_in_domain(&worker_key, &tx_domain).unwrap();
+    let mined_epoch = arc_crypto::hash_bytes(b"live-mempool-indexed-epoch");
+    let mined_job_id = CommunityInferenceRewardBody::derive_job_id(
+        &validators[0].address(),
+        &mined_epoch,
+        1,
+        &model_id,
+        &input_hash,
+        1,
+    );
+    let mut reward_body = CommunityInferenceRewardBody {
+        chain_domain,
+        job_id: mined_job_id,
+        coordinator: validators[0].address(),
+        assignment_epoch: mined_epoch,
+        job_nonce: 1,
+        recovery_epoch: recovery.recovery_epoch,
+        validator_set_id: recovery.validator_set_id,
+        transaction_domain: tx_domain,
+        worker: worker_key.address(),
+        model_id,
+        input_hash,
+        output_hash,
+        max_tokens: 1,
+        expires_at_height: recovered.height() + COMMUNITY_REWARD_EXPIRY_BLOCKS,
+        worker_certificate: WorkerInferenceCertificate {
+            attestation_hash: worker_tx.hash,
+            nonce: worker_tx.nonce,
+            challenge_period: 100,
+            signature: worker_tx.signature.clone(),
+        },
+        validator_approvals: Vec::new(),
+    };
+    let commitment = reward_body.validator_approval_commitment();
+    reward_body.validator_approvals = validators
+        .iter()
+        .take(5)
+        .map(|key| {
+            let signature = key.sign(&commitment).unwrap();
+            CommunityRewardValidatorApproval::from_ed25519_signature(key.address(), signature)
+                .unwrap()
+        })
+        .collect();
+    let mut reward_tx = Transaction::new_community_inference_reward(
+        validators[0].address(),
+        reward_body.job_nonce,
+        reward_body.clone(),
+    );
+    recovered
+        .sign_transaction(&mut reward_tx, &validators[0])
+        .unwrap();
+    let (_, receipts) = recovered
+        .execute_block(std::slice::from_ref(&reward_tx), validators[0].address())
+        .unwrap();
+    assert!(receipts[0].success);
+
+    let mut mined_node = fake_node_with_workers(Vec::new());
+    mined_node.state = recovered.clone();
+    mined_node.validator_address = validators[0].address();
+    mined_node.validator_keypair = Some(Arc::new(validators[0].clone()));
+    *mined_node.dag_validators.write() = active;
+    let alt_signer = arc_crypto::KeyPair::generate_ed25519();
+    let mut alt_live_tx = Transaction::new_transfer(alt_signer.address(), Hash256([72; 32]), 1, 0);
+    alt_live_tx.sign(&alt_signer).unwrap();
+    let alt_live_hash = alt_live_tx.hash;
+    mined_node.mempool.insert(alt_live_tx).unwrap();
+    mined_node.community_reward_submissions.insert(
+        mined_job_id,
+        CommunityRewardSubmission {
+            worker: worker_key.address(),
+            output_hash,
+            tx_hash: alt_live_hash,
+            approvals: 5,
+        },
+    );
+    let Json(mined_over_live) = community_reward_receipt(
+        AxumState(mined_node.clone()),
+        axum::extract::Path(format!("0x{}", alt_live_hash.to_hex())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mined_over_live["status"], "mined_success");
+    assert_eq!(mined_over_live["confirmed"], true);
+    assert_eq!(
+        mined_over_live["tx_hash"],
+        format!("0x{}", reward_tx.hash.to_hex())
+    );
+
+    let corrupt_payload = terminal_settlement_recovered_payload(
+        &recovered,
+        validators[0].address(),
+        worker_key.address(),
+        arc_crypto::hash_bytes(b"corrupt-live-receipt-epoch"),
+        77,
+        arc_crypto::hash_bytes(b"corrupt-live-receipt-cert"),
+    );
+    let corrupt_job_id = corrupt_payload.reward.job_id;
+    let corrupt_tx_hash = arc_crypto::hash_bytes(b"corrupt-live-receipt-index");
+    let mut corrupt_tx = Transaction::new_community_inference_reward(
+        validators[0].address(),
+        corrupt_payload.reward.job_nonce,
+        corrupt_payload.reward.clone(),
+    );
+    corrupt_tx.hash = corrupt_tx_hash;
+    corrupt_tx.tx_type = TxType::Transfer;
+    recovered
+        .full_transactions
+        .insert(corrupt_tx_hash.0, corrupt_tx);
+    let mut corrupt_live_tx =
+        Transaction::new_transfer(alt_signer.address(), Hash256([73; 32]), 1, 1);
+    corrupt_live_tx.sign(&alt_signer).unwrap();
+    let corrupt_live_hash = corrupt_live_tx.hash;
+    mined_node.mempool.insert(corrupt_live_tx).unwrap();
+    mined_node.community_reward_submissions.insert(
+        corrupt_job_id,
+        CommunityRewardSubmission {
+            worker: worker_key.address(),
+            output_hash: corrupt_payload.reward.output_hash,
+            tx_hash: corrupt_live_hash,
+            approvals: 5,
+        },
+    );
+    let (corrupt_status, _) = community_reward_receipt(
+        AxumState(mined_node),
+        axum::extract::Path(format!("0x{}", corrupt_live_hash.to_hex())),
+    )
+    .await
+    .expect_err("corrupt chain index must fail closed ahead of a live mempool tx");
+    assert_eq!(corrupt_status, StatusCode::CONFLICT);
+    recovered.full_transactions.remove(&corrupt_tx_hash.0);
+
+    let _ = std::fs::remove_dir_all(temporary);
+}
+
+#[tokio::test]
+async fn normal_indexed_mined_completion_emits_no_conflict_warning() {
+    use arc_types::transaction::{
+        CommunityInferenceRewardBody, CommunityRewardValidatorApproval, WorkerInferenceCertificate,
+    };
+
+    let (validators, recovered, temporary) = recovered_six_validator_state();
+    let chain_domain = CommunityInferenceRewardBody::expected_chain_domain();
+    let active = recovered.active_validators();
+    let recovery = recovered.recovery_context().unwrap();
+    let tx_domain = recovery.domain_hash();
+    let worker_key = arc_crypto::KeyPair::generate_ed25519();
+    let model_id = arc_crypto::hash_bytes(b"mined-log-check-model");
+    let input_hash = arc_crypto::hash_bytes(b"ARC");
+    let output_hash = arc_crypto::hash_bytes(b"ARC-mined-log-out");
+    let mut worker_tx = Transaction {
+        tx_type: TxType::InferenceAttestation,
+        from: worker_key.address(),
+        nonce: 0,
+        body: TxBody::InferenceAttestation(arc_types::transaction::InferenceAttestationBody {
+            model_id,
+            input_hash,
+            output_hash,
+            challenge_period: 100,
+            bond: 0,
+            beneficiary: None,
+        }),
+        fee: 0,
+        gas_limit: 0,
+        hash: Hash256::ZERO,
+        signature: arc_crypto::Signature::null(),
+        sig_verified: false,
+    };
+    worker_tx.sign_in_domain(&worker_key, &tx_domain).unwrap();
+    let mined_epoch = arc_crypto::hash_bytes(b"mined-log-check-epoch");
+    let mined_job_id = CommunityInferenceRewardBody::derive_job_id(
+        &validators[0].address(),
+        &mined_epoch,
+        1,
+        &model_id,
+        &input_hash,
+        1,
+    );
+    let mut reward_body = CommunityInferenceRewardBody {
+        chain_domain,
+        job_id: mined_job_id,
+        coordinator: validators[0].address(),
+        assignment_epoch: mined_epoch,
+        job_nonce: 1,
+        recovery_epoch: recovery.recovery_epoch,
+        validator_set_id: recovery.validator_set_id,
+        transaction_domain: tx_domain,
+        worker: worker_key.address(),
+        model_id,
+        input_hash,
+        output_hash,
+        max_tokens: 1,
+        expires_at_height: recovered.height() + COMMUNITY_REWARD_EXPIRY_BLOCKS,
+        worker_certificate: WorkerInferenceCertificate {
+            attestation_hash: worker_tx.hash,
+            nonce: worker_tx.nonce,
+            challenge_period: 100,
+            signature: worker_tx.signature.clone(),
+        },
+        validator_approvals: Vec::new(),
+    };
+    let commitment = reward_body.validator_approval_commitment();
+    reward_body.validator_approvals = validators
+        .iter()
+        .take(5)
+        .map(|key| {
+            let signature = key.sign(&commitment).unwrap();
+            CommunityRewardValidatorApproval::from_ed25519_signature(key.address(), signature)
+                .unwrap()
+        })
+        .collect();
+    let mut reward_tx = Transaction::new_community_inference_reward(
+        validators[0].address(),
+        reward_body.job_nonce,
+        reward_body.clone(),
+    );
+    recovered
+        .sign_transaction(&mut reward_tx, &validators[0])
+        .unwrap();
+    let (_, receipts) = recovered
+        .execute_block(std::slice::from_ref(&reward_tx), validators[0].address())
+        .unwrap();
+    assert!(receipts[0].success);
+
+    let mut mined_node = fake_node_with_workers(Vec::new());
+    mined_node.state = recovered.clone();
+    mined_node.validator_address = validators[0].address();
+    mined_node.validator_keypair = Some(Arc::new(validators[0].clone()));
+    mined_node.community_settlement_journal_dir = recovered
+        .persistence_dir()
+        .map(|directory| Arc::new(directory.join("community-settlements")));
+    *mined_node.dag_validators.write() = active;
+
+    let mut mined_payload = test_verified_settlement_payload(
+        mined_job_id,
+        recovered.height() + COMMUNITY_REWARD_EXPIRY_BLOCKS,
+    );
+    mined_payload.coordinator_id = format!("0x{}", validators[0].address().to_hex());
+    mined_payload.reward = reward_body.clone();
+    mined_payload.reward.validator_approvals.clear();
+    persist_verified_settlement_journal(&mined_node, &mined_payload, 1).unwrap();
+    mined_node.community_verified_settlements.insert(
+        mined_job_id,
+        VerifiedCommunitySettlement {
+            output_tokens: None,
+            payload: mined_payload,
+            verified_at_unix_ms: 1,
+            attempts: 1,
+            retry_running: false,
+            last_error: None,
+        },
+    );
+
+    let logs = CapturedLogs::default();
+    let _logging = logs.install();
+    schedule_verified_settlement_retry(&mined_node, mined_job_id);
+    let mut tasks = std::mem::take(&mut *mined_node.runtime_tasks.lock());
+    let joined = tokio::time::timeout(Duration::from_secs(30), tasks.join_next())
+        .await
+        .expect("mined settlement retry task exits promptly");
+    assert!(matches!(joined, Some(Ok(()))));
+    assert!(tasks.is_empty());
+    assert!(
+        !mined_node
+            .community_verified_settlements
+            .contains_key(&mined_job_id)
+    );
+    assert!(
+        !settlement_journal_file(&mined_node, mined_job_id)
+            .unwrap()
+            .exists()
+    );
+    let mined_logs = logs.text();
+    assert!(
+        !mined_logs.contains("committed chain marker conflict"),
+        "normal indexed mined completion must not emit a conflict warning: {mined_logs}"
+    );
+
+    let mut competing_body = reward_body;
+    competing_body.job_nonce = 2;
+    competing_body.job_id = CommunityInferenceRewardBody::derive_job_id(
+        &competing_body.coordinator,
+        &competing_body.assignment_epoch,
+        competing_body.job_nonce,
+        &competing_body.model_id,
+        &competing_body.input_hash,
+        competing_body.max_tokens,
+    );
+    competing_body.validator_approvals.clear();
+    let competing_job_id = competing_body.job_id;
+    let mut competing_payload = test_verified_settlement_payload(
+        competing_job_id,
+        recovered.height() + COMMUNITY_REWARD_EXPIRY_BLOCKS,
+    );
+    competing_payload.coordinator_id = format!("0x{}", validators[0].address().to_hex());
+    competing_payload.reward = competing_body;
+    persist_verified_settlement_journal(&mined_node, &competing_payload, 1).unwrap();
+    mined_node.community_verified_settlements.insert(
+        competing_job_id,
+        VerifiedCommunitySettlement {
+            output_tokens: None,
+            payload: competing_payload,
+            verified_at_unix_ms: 1,
+            attempts: 1,
+            retry_running: false,
+            last_error: None,
+        },
+    );
+    schedule_verified_settlement_retry(&mined_node, competing_job_id);
+    assert!(mined_node.runtime_tasks.lock().is_empty());
+    assert!(
+        !mined_node
+            .community_verified_settlements
+            .contains_key(&competing_job_id)
+    );
+    let conflict_logs = logs.text();
+    assert!(
+        conflict_logs.contains("committed chain marker conflict"),
+        "genuine committed marker conflict must emit the warning under the same capture guard: {conflict_logs}"
+    );
+
+    let _ = std::fs::remove_dir_all(temporary);
 }

@@ -6347,6 +6347,8 @@ fn recovery_probe_status_response(
     }
     let settlement = if let Some((tx_hash, _)) = indexed_reward_for_job(node, existing_job_id)? {
         community_reward_receipt_value(node, tx_hash)?
+    } else if let Some((terminal, _)) = retained_committed_marker_conflict(node, existing_job_id) {
+        terminal
     } else if let Some(submission) = live_community_reward_submission(node, existing_job_id) {
         pending_mined_receipt_value(node, existing_job_id, &submission)
     } else if let Some(record) = node.community_verified_settlements.get(&existing_job_id) {
@@ -15189,6 +15191,21 @@ fn reconcile_attempt_error(
     }
 }
 
+fn retained_committed_marker_conflict(
+    node: &NodeState,
+    job_id: Hash256,
+) -> Option<(Value, CommittedRewardMarkerConflict)> {
+    node.community_verified_settlements
+        .get(&job_id)
+        .and_then(|record| {
+            let conflict = committed_reward_marker_conflict(&node.state, &record.payload.reward)?;
+            Some((
+                terminal_marker_conflict_settlement(node, &record.payload.reward, conflict),
+                conflict,
+            ))
+        })
+}
+
 fn resolve_retained_verified_settlement(
     node: &NodeState,
     record: &VerifiedCommunitySettlement,
@@ -15209,6 +15226,12 @@ async fn attempt_verified_community_reward_outcome(
 ) -> Result<SettlementAttemptOutcome, String> {
     if let Some((tx_hash, _)) = indexed_reward_for_job(node, job_id)? {
         return community_reward_receipt_value(node, tx_hash).map(SettlementAttemptOutcome::Mined);
+    }
+    if let Some((settlement, conflict)) = retained_committed_marker_conflict(node, job_id) {
+        return Ok(SettlementAttemptOutcome::TerminalConflict {
+            settlement,
+            conflict,
+        });
     }
     if let Some(submission) = live_community_reward_submission(node, job_id) {
         return Ok(SettlementAttemptOutcome::PendingMempool(
@@ -15318,12 +15341,7 @@ fn verified_settlement_retry_delay_secs(
 
 fn schedule_verified_settlement_retry(node: &NodeState, job_id: Hash256) {
     if matches!(indexed_reward_for_job(node, job_id), Ok(None))
-        && let Some(conflict) =
-            node.community_verified_settlements
-                .get(&job_id)
-                .and_then(|record| {
-                    committed_reward_marker_conflict(&node.state, &record.payload.reward)
-                })
+        && let Some((_, conflict)) = retained_committed_marker_conflict(node, job_id)
     {
         tracing::warn!(
             job_id = %job_id,
@@ -15373,12 +15391,13 @@ fn schedule_verified_settlement_retry(node: &NodeState, job_id: Hash256) {
                     return;
                 }
             };
-            let terminal_conflict =
-                committed_reward_marker_conflict(&task_node.state, &record.payload.reward);
-            if indexed_reward.is_some()
-                || record.payload.reward.expires_at_height < task_node.state.height()
-                || terminal_conflict.is_some()
-            {
+            let expired = record.payload.reward.expires_at_height < task_node.state.height();
+            let terminal_conflict = if indexed_reward.is_none() && !expired {
+                committed_reward_marker_conflict(&task_node.state, &record.payload.reward)
+            } else {
+                None
+            };
+            if indexed_reward.is_some() || expired || terminal_conflict.is_some() {
                 if let Some(conflict) = terminal_conflict {
                     tracing::warn!(
                         job_id = %job_id,
@@ -15552,6 +15571,21 @@ fn retain_verified_community_reward_payload(
     Ok(job_id)
 }
 
+fn finalize_pending_mempool_submission(
+    node: &NodeState,
+    job_id: Hash256,
+    reward: &arc_types::transaction::CommunityInferenceRewardBody,
+    settlement: Value,
+) -> Result<Value, String> {
+    schedule_verified_settlement_retry(node, job_id);
+    if let Some(committed) = reconcile_committed_community_reward(node, reward)? {
+        prune_verified_settlement_job_best_effort(node, job_id);
+        Ok(committed.into_settlement())
+    } else {
+        Ok(settlement)
+    }
+}
+
 async fn submit_verified_community_reward(
     node: &NodeState,
     work_item: &WorkItem,
@@ -15580,8 +15614,7 @@ async fn submit_verified_community_reward(
             Ok(settlement)
         }
         Ok(SettlementAttemptOutcome::PendingMempool(settlement)) => {
-            schedule_verified_settlement_retry(node, job_id);
-            Ok(settlement)
+            finalize_pending_mempool_submission(node, job_id, &reward_snapshot, settlement)
         }
         Ok(SettlementAttemptOutcome::TerminalConflict { settlement, .. }) => {
             prune_verified_settlement_job_best_effort(node, job_id);
@@ -16202,6 +16235,33 @@ pub async fn community_submit_work(
             }
             let settlement = community_reward_receipt_value(&node, tx_hash)
                 .map_err(|error| (StatusCode::CONFLICT, error))?;
+            return Ok(Json(json!({
+                "ok": true,
+                "idempotent_replay": true,
+                "job_id": result.job_id,
+                "settlement": settlement,
+            })));
+        }
+        if let Some(record) = node.community_verified_settlements.get(&job_hash)
+            && let Some(conflict) =
+                committed_reward_marker_conflict(&node.state, &record.payload.reward)
+        {
+            let worker = parse_hash256_hex(&result.worker_id, "worker_id")
+                .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+            let output_hash = parse_hash256_hex(&result.output_hash, "output_hash")
+                .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+            if worker != record.payload.reward.worker
+                || output_hash != record.payload.reward.output_hash
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "verified job has different worker or output semantics".to_string(),
+                ));
+            }
+            let settlement =
+                terminal_marker_conflict_settlement(&node, &record.payload.reward, conflict);
+            drop(record);
+            prune_verified_settlement_job_best_effort(&node, job_hash);
             return Ok(Json(json!({
                 "ok": true,
                 "idempotent_replay": true,
@@ -16901,6 +16961,18 @@ async fn community_reward_receipt(
         .find(|entry| entry.value().tx_hash == tx_hash)
         .map(|entry| (*entry.key(), entry.value().clone()));
     if let Some((job_id, _)) = pending {
+        if let Some((mined_hash, _)) =
+            indexed_reward_for_job(&node, job_id).map_err(|error| (StatusCode::CONFLICT, error))?
+        {
+            let value = community_reward_receipt_value(&node, mined_hash)
+                .map_err(|error| (StatusCode::CONFLICT, error))?;
+            return Ok(Json(value));
+        }
+        if let Some((mut value, _)) = retained_committed_marker_conflict(&node, job_id) {
+            value["previous_tx_hash"] = Value::String(format!("0x{}", tx_hash.to_hex()));
+            prune_verified_settlement_job_best_effort(&node, job_id);
+            return Ok(Json(value));
+        }
         if let Some(submission) = live_community_reward_submission(&node, job_id)
             && submission.tx_hash == tx_hash
         {
@@ -16909,13 +16981,6 @@ async fn community_reward_receipt(
                 job_id,
                 &submission,
             )));
-        }
-        if let Some((mined_hash, _)) =
-            indexed_reward_for_job(&node, job_id).map_err(|error| (StatusCode::CONFLICT, error))?
-        {
-            let value = community_reward_receipt_value(&node, mined_hash)
-                .map_err(|error| (StatusCode::CONFLICT, error))?;
-            return Ok(Json(value));
         }
         if let Some(record) = node.community_verified_settlements.get(&job_id) {
             let (mut value, conflict) = resolve_retained_verified_settlement(&node, &record);
@@ -16947,6 +17012,10 @@ async fn community_reward_job(
         let value = community_reward_receipt_value(&node, tx_hash)
             .map_err(|error| (StatusCode::CONFLICT, error))?;
         return Ok(Json(value));
+    }
+    if let Some((settlement, _)) = retained_committed_marker_conflict(&node, job_id) {
+        prune_verified_settlement_job_best_effort(&node, job_id);
+        return Ok(Json(settlement));
     }
     if let Some(submission) = live_community_reward_submission(&node, job_id) {
         return Ok(Json(pending_mined_receipt_value(
