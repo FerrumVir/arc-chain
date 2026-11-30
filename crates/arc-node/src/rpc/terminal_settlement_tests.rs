@@ -1869,7 +1869,7 @@ async fn live_mempool_submission_and_submit_race_yield_to_committed_conflict_and
     let _ = std::fs::remove_dir_all(temporary);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn normal_indexed_mined_completion_emits_no_conflict_warning() {
     use arc_types::transaction::{
         CommunityInferenceRewardBody, CommunityRewardValidatorApproval, WorkerInferenceCertificate,
@@ -1959,6 +1959,8 @@ async fn normal_indexed_mined_completion_emits_no_conflict_warning() {
     assert!(receipts[0].success);
 
     let mut mined_node = fake_node_with_workers(Vec::new());
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    mined_node.runtime_shutdown = Some(shutdown_rx);
     mined_node.state = recovered.clone();
     mined_node.validator_address = validators[0].address();
     mined_node.validator_keypair = Some(Arc::new(validators[0].clone()));
@@ -1990,6 +1992,11 @@ async fn normal_indexed_mined_completion_emits_no_conflict_warning() {
     let logs = CapturedLogs::default();
     let _logging = logs.install();
     schedule_verified_settlement_retry(&mined_node, mined_job_id);
+    assert_eq!(
+        mined_node.runtime_tasks.lock().len(),
+        1,
+        "attach runtime shutdown to the fixture so the mined retry is tracked and joined"
+    );
     let mut tasks = std::mem::take(&mut *mined_node.runtime_tasks.lock());
     let joined = tokio::time::timeout(Duration::from_secs(30), tasks.join_next())
         .await
