@@ -707,10 +707,10 @@ and qualifies an explicitly opted-in worker against the old 30-second health
 deadline on a remote runner with enough memory. Desktop acceptance exercises
 the same bridge-to-bridge rollback after its normal child-kill lifecycle on
 Linux, Windows and the opt-in macOS leg. These are release qualification gates,
-not evidence that operator machines have adopted the candidate. Legacy
+not evidence that operator machines have adopted the bridge. Legacy
 headless updaters pull on their existing schedule; v0.7 desktop app updates
 still require their local update check. Neither path supplies remote control
-or proves a count of active operators. The unpublished automatic-activation candidate treats absent compute consent as
+or proves a count of active operators. The published v0.7.15 bridge treats absent compute consent as
 enrolled and preserves an explicit saved opt-out. Eligible enrolled headless and
 desktop installations reuse or download the pinned canonical model while an
 observer serves health, then drain that observer before activating compute.

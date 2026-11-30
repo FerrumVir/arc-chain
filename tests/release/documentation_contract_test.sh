@@ -41,6 +41,7 @@ RELEASE_WORKFLOW="$REPO_ROOT/.github/workflows/release.yml"
 CANDIDATE_VERSION=0.8.29
 CANDIDATE_SNAPSHOT_DATE=2026-11-29
 PUBLISHED_VERSION=0.8.29
+PUBLISHED_LEGACY_BRIDGE_VERSION=0.7.15
 PUBLISHED_INSTALLER_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 PUBLISHED_RELEASE_PROFILE=desktop-update-existing-validators-v1
 VALIDATOR_BASELINE_VERSION=0.8.26
@@ -56,6 +57,18 @@ require_literal() {
 first_literal_line() {
     local file="$1" literal="$2"
     grep -nF -- "$literal" "$file" | head -n 1 | cut -d: -f1
+}
+
+published_legacy_bridge_status_is_consistent() {
+    require_literal "$REPO_ROOT/docs/LEGACY-BRIDGE.md" "## Published v$PUBLISHED_LEGACY_BRIDGE_VERSION" \
+        'legacy bridge guide must identify the qualified published bridge' || return 1
+    require_literal "$REPO_ROOT/AGENTS.md" "The separate legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION was published" \
+        'agent guide must identify the qualified published bridge' || return 1
+    if tr -s '[:space:]' ' ' < "$REPO_ROOT/AGENTS.md" \
+        | grep -E 'unpublished automatic-activation candidate|bridge candidate is unpublished' >/dev/null; then
+        printf 'Update the agent guide after bridge publication; remove stale unpublished activation claims.\n'
+        return 1
+    fi
 }
 
 contains_hardware_evidence_boundary() {
@@ -2511,6 +2524,7 @@ PY
     }
 }
 
+run_test 'published legacy bridge status agrees across operator and agent guides' published_legacy_bridge_status_is_consistent
 run_test 'workspace, desktop, and changelog agree on the release candidate; README names published v0.8.29 and validator baseline v0.8.26' candidate_version_is_consistent
 run_test 'install commands pin exact published v0.8.29 and preserve historical snapshots and legacy refusal' candidate_install_commands_are_exact_and_honest
 run_test 'headless worker-mode policy, same-version reconciliation, walkthrough full mode, and desktop update profile stay truthful' headless_worker_mode_and_desktop_profile_are_truthful
