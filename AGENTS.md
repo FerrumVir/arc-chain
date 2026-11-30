@@ -756,6 +756,11 @@ memory and shard admission checks. Failed automatic admission stays observer
 and never selects a full-model fallback. `--observer-only` and
 `--enable-compute` persist the compute choice, with strict boolean parsing;
 pending model preparation is reconsidered by same-version updater runs.
+Managed system caches are inspected and hashed through their install-owner
+boundary. Verification distinguishes a genuine mismatch from unavailable
+credentials or I/O: transient failures preserve model bytes, provenance and an
+existing healthy service for retry. Publication prevalidates the managed marker,
+retains resumable partial downloads, and reclaims only proven-owned quarantine.
 These source changes still require native release qualification and live
 adoption evidence. They do not provide a remote command for offline clients.
 
@@ -789,11 +794,20 @@ a timeout retains the final diagnostic and the unreaped leader keeps process
 group ownership through the proof. Live members,
 unreadable membership and truncated inspection still fail teardown. Windows
 environment and closed-stdout descendant regressions use actual Rust fixture
-processes rather than shell redirection assumptions. Private Windows replacement
+processes rather than shell redirection assumptions. Windows teardown pins
+job-member handles, verifies membership before waiting, and requires both zero
+active processes and signaled tracked handles within one cleanup deadline.
+The descendant regression pins its handle before releasing the fixture, so
+post-exit PID reuse cannot substitute an unrelated process. Private Windows replacement
 uses a validated, write-through source handle and `FileRenameInfoEx` POSIX
 replacement semantics so existing authenticated response readers retain the old
 complete file while new readers open the replacement; unavailable semantics fail
-closed. Native regressions retain old readers across repeated publications.
+closed. The rename buffer uses checked UTF-16 byte lengths and allocation-base
+addressing, and both paths use the same Windows namespace policy. The read handle
+keeps the existing writer-exclusion contract. Native regressions retain old readers
+across repeated publications and reject invalid paths, DACLs and exclusive targets.
+The write-through metadata guarantee is documented by Microsoft for NTFS; ordinary
+CI does not constitute a power-loss or cross-filesystem qualification.
 The capability probe caches parsed CLI flag
 tokens once per exact canonical executable identity only after a clean exit `0`
 (transient spawn, non-zero, timeout, overflow, and teardown failures are never
@@ -805,6 +819,9 @@ warning naming any residual legacy limitation until recovery completes and
 Linux process parent and group identity before reading executable links, avoiding
 unrelated privileged processes; an unreadable owned candidate still fails closed
 and the pidfd identity checks remain required before signaling.
+Its syscall parser accepts both bracketed stderr PID prefixes and the numeric
+PID prefixes emitted by `strace -f -o`, retaining strict completeness, exit,
+unfinished-call and zero-model-access checks for both formats.
 Headless `install.sh` observer installs enforce the
 authenticated release version floor
 (`OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION=0.8.29`) before entering the

@@ -132,6 +132,7 @@ RAW_TRACE_LINE_MARKERS = (
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 PID_PREFIX_RE = re.compile(r"^\[pid\s+(\d+)\]\s+(.*)$")
+FILE_PID_PREFIX_RE = re.compile(r"^([1-9][0-9]*)[ \t]+(.*)$")
 EXECVE_RE = re.compile(r'^execve\("((?:[^"\\]|\\.)*)"')
 EXECVEAT_RE = re.compile(r'^execveat\([^,]+,\s*"((?:[^"\\]|\\.)*)"')
 COMPLETE_SYSCALL_RE = re.compile(
@@ -1377,7 +1378,7 @@ class ObserverTraceAnalyzer:
 
         pid: int | None = None
         body = stripped
-        pid_match = PID_PREFIX_RE.match(stripped)
+        pid_match = PID_PREFIX_RE.match(stripped) or FILE_PID_PREFIX_RE.match(stripped)
         if pid_match is not None:
             pid = int(pid_match.group(1))
             self.observed_pids.add(pid)

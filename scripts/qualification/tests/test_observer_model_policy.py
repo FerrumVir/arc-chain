@@ -508,6 +508,55 @@ class ObserverModelPolicyQualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(WORKER_QUAL.QualificationError, "strictly disjoint"):
                 OBSERVER_QUAL.ensure_disjoint_directories(out_dir, model_dir, model_dir)
 
+    def test_file_output_pid_prefix_preserves_trace_completeness_and_access_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = make_analyzer_fixture(root)
+            _, node_bin, _, staged_model, _, _ = fixture
+            lines = [
+                f'2001  execve("{node_bin.resolve()}", ["{node_bin.resolve()}"], 0x7fff) = 0',
+                '2001  openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY) = 3</etc/ld.so.cache>',
+                '2002  openat(AT_FDCWD, "/etc/hosts", O_RDONLY <unfinished ...>',
+                '2002  <... openat resumed>) = 5</etc/hosts>',
+                '2001  --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER} ---',
+                '2002  +++ exited with 0 +++',
+                '2001  +++ exited with 0 +++',
+            ]
+            cases = (
+                ("clean", lines, None),
+                ("missing_exit", lines[:-1], "missing exit marker"),
+                (
+                    "model_access",
+                    lines[:4]
+                    + [f'2001  openat(AT_FDCWD, "{staged_model}", O_RDONLY) = 6<{staged_model}>']
+                    + lines[4:],
+                    "model",
+                ),
+                ("malformed_prefix", [lines[0].replace("2001  ", "2001bad ")] + lines[1:], "malformed"),
+                ("zero_pid", [lines[0].replace("2001  ", "0  ")] + lines[1:], "malformed"),
+            )
+            for name, records, expected_error in cases:
+                with self.subTest(name=name):
+                    analyzer = make_analyzer_fixture(root)[0]
+                    summary = summarize_lines(analyzer, records)
+                    args = dict(
+                        trace_summary=summary,
+                        analyzer=analyzer,
+                        verified_node_pid=2001,
+                        strace_exit_code=0,
+                        forced_kill=False,
+                    )
+                    if expected_error is not None:
+                        with self.assertRaisesRegex(WORKER_QUAL.QualificationError, expected_error):
+                            OBSERVER_QUAL.validate_trace_completeness_and_zero_access(**args)
+                    else:
+                        OBSERVER_QUAL.validate_trace_completeness_and_zero_access(**args)
+                        self.assertEqual(summary["syscall_lines"], 3)
+                        self.assertEqual(summary["unfinished_opened_count"], 1)
+                        self.assertEqual(summary["unfinished_resumed_count"], 1)
+                        self.assertEqual(summary["unclosed_pid_count"], 0)
+                        self.assertEqual(analyzer.pid_exit_codes, {2001: 0, 2002: 0})
+
     def test_trace_analyzer_detects_every_model_access_vector_and_passes_clean_trace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

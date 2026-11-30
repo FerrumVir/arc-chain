@@ -5,6 +5,7 @@ original_args="$*"
 first_arg="${1:-}"
 output_path=""
 resume_arg=""
+write_out_fmt=""
 has_auth_header=false
 url=""
 
@@ -16,6 +17,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         -C|--continue-at)
             resume_arg="$2"
+            shift 2
+            ;;
+        -w|--write-out)
+            write_out_fmt="$2"
             shift 2
             ;;
         -H|--header)
@@ -61,6 +66,13 @@ emit_text() {
         fi
     else
         printf '%s\n' "$value"
+    fi
+}
+
+emit_write_out() {
+    local status_code="$1"
+    if [ "$write_out_fmt" = '%{http_code}' ]; then
+        printf '%s' "$status_code"
     fi
 }
 
@@ -367,15 +379,16 @@ case "$url" in
         ;;
     https://huggingface.co/TheBloke/Llama-2-7B-Chat-GGUF/resolve/191239b3e26b2882fb562ffccdd1cf0f65402adb/llama-2-7b-chat.Q4_K_M.gguf)
         if [ -n "${MOCK_MODEL_CURL_ENV_LOG:-}" ]; then
-            printf 'first_arg=%s;curl_home=%s;github_token=%s;gh_token=%s;auth_header=%s;resume=%s\n' \
+            printf 'first_arg=%s;curl_home=%s;github_token=%s;gh_token=%s;auth_header=%s;hf_token=%s;hf_hub_token=%s;resume=%s\n' \
                 "$first_arg" "${CURL_HOME-UNSET}" "${GITHUB_TOKEN-UNSET}" "${GH_TOKEN-UNSET}" \
-                "$has_auth_header" "${resume_arg:-none}" \
+                "$has_auth_header" "${HF_TOKEN-UNSET}" "${HUGGING_FACE_HUB_TOKEN-UNSET}" "${resume_arg:-none}" \
                 >>"$MOCK_MODEL_CURL_ENV_LOG"
         fi
         if [ "${MOCK_MODEL_ASSERT_SERVICE_UNTOUCHED:-false}" = true ] \
             && [ -n "${MOCK_SERVICE_LOG:-}" ] && [ -f "$MOCK_SERVICE_LOG" ]; then
-            if grep -Eq '(stop|restart|disable|bootout|kickstart|bootstrap)' "$MOCK_SERVICE_LOG"; then
+            if grep -Eq '(^|[[:space:]])(systemctl|launchctl)[[:space:]].*(stop|restart|disable|bootout|kickstart|bootstrap)' "$MOCK_SERVICE_LOG"; then
                 printf 'mock curl observed service mutation before canonical model finished downloading\n' >&2
+                emit_write_out 000
                 exit 99
             fi
         fi
@@ -391,22 +404,27 @@ case "$url" in
         case "$model_mode" in
             ok)
                 emit_text 'ARC_MOCK_CANONICAL_SHARD_MODEL_V1'
+                emit_write_out 200
                 ;;
             fail-if-called)
                 printf 'mock curl canonical model download was called unexpectedly\n' >&2
+                emit_write_out 000
                 exit 91
                 ;;
             fail-connect)
+                emit_write_out 000
                 exit 7
                 ;;
             stall-always)
                 emit_text "ARC_MOCK_MODEL_PARTIAL_BYTES=${MOCK_MODEL_PARTIAL_BYTES:-1073741824}"
+                if [ -n "$resume_arg" ]; then emit_write_out 206; else emit_write_out 200; fi
                 exit 28
                 ;;
             stall-then-resume)
                 if [ "$model_attempt" -eq 1 ]; then
                     [ -z "$resume_arg" ] || exit 92
                     emit_text "ARC_MOCK_MODEL_PARTIAL_BYTES=${MOCK_MODEL_PARTIAL_BYTES:-1073741824}"
+                    emit_write_out 200
                     exit 28
                 fi
                 [ "$resume_arg" = - ] || {
@@ -419,17 +437,61 @@ case "$url" in
                         exit 94
                     }
                 emit_text 'ARC_MOCK_CANONICAL_SHARD_MODEL_V1'
+                emit_write_out 206
                 ;;
-            range-rejected-then-ok)
+            http-416-then-ok)
                 if [ "$model_attempt" -eq 1 ]; then
                     [ "$resume_arg" = - ] || exit 95
-                    exit 33
+                    emit_write_out 416
+                    exit 22
                 fi
                 [ -z "$resume_arg" ] || {
-                    printf 'mock curl expected clean non-resumed retry after HTTP 416/exit 33\n' >&2
+                    printf 'mock curl expected clean non-resumed retry after HTTP 416\n' >&2
                     exit 96
                 }
                 emit_text 'ARC_MOCK_CANONICAL_SHARD_MODEL_V1'
+                emit_write_out 200
+                ;;
+            range-unsupported-then-ok)
+                if [ "$model_attempt" -eq 1 ]; then
+                    [ "$resume_arg" = - ] || exit 95
+                    emit_write_out 200
+                    exit 33
+                fi
+                [ -z "$resume_arg" ] || {
+                    printf 'mock curl expected clean non-resumed retry after curl exit 33\n' >&2
+                    exit 96
+                }
+                emit_text 'ARC_MOCK_CANONICAL_SHARD_MODEL_V1'
+                emit_write_out 200
+                ;;
+            http-503-then-resume)
+                if [ "$model_attempt" -eq 1 ]; then
+                    [ "$resume_arg" = - ] || exit 95
+                    emit_write_out 503
+                    exit 22
+                fi
+                [ "$resume_arg" = - ] || {
+                    printf 'mock curl expected -C - resume after transient HTTP 503\n' >&2
+                    exit 96
+                }
+                [ -n "$output_path" ] && [ -f "$output_path" ] \
+                    && grep -Fq 'ARC_MOCK_MODEL_PARTIAL_BYTES=' "$output_path" || {
+                        printf 'mock curl expected preserved valid partial after transient HTTP 503\n' >&2
+                        exit 94
+                    }
+                emit_text 'ARC_MOCK_CANONICAL_SHARD_MODEL_V1'
+                emit_write_out 206
+                ;;
+            stall-then-http-416-final)
+                if [ "$model_attempt" -lt 4 ]; then
+                    emit_text "ARC_MOCK_MODEL_PARTIAL_BYTES=${MOCK_MODEL_PARTIAL_BYTES:-1073741824}"
+                    if [ -n "$resume_arg" ]; then emit_write_out 206; else emit_write_out 200; fi
+                    exit 28
+                fi
+                [ "$resume_arg" = - ] || exit 95
+                emit_write_out 416
+                exit 22
                 ;;
             resume-only)
                 [ "$resume_arg" = - ] || {
@@ -442,19 +504,24 @@ case "$url" in
                         exit 98
                     }
                 emit_text 'ARC_MOCK_CANONICAL_SHARD_MODEL_V1'
+                emit_write_out 206
                 ;;
             wrong-size-small)
                 emit_text 'ARC_MOCK_MODEL_WRONG_SIZE_BYTES=12345'
+                emit_write_out 200
                 ;;
             wrong-size-large)
                 emit_text 'ARC_MOCK_MODEL_WRONG_SIZE_BYTES=5000000000'
+                emit_write_out 200
                 exit 63
                 ;;
             wrong-hash)
                 emit_text 'ARC_MOCK_MODEL_WRONG_HASH_V1'
+                emit_write_out 200
                 ;;
             *)
                 printf 'unknown MOCK_MODEL_DOWNLOAD_MODE: %s\n' "$model_mode" >&2
+                emit_write_out 500
                 exit 22
                 ;;
         esac

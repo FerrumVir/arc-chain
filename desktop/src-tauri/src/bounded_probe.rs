@@ -1203,27 +1203,33 @@ mod windows_probe {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_BAD_LENGTH, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_NO_MORE_FILES,
-        HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_BAD_LENGTH, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF,
+        ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     #[cfg(test)]
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+        OpenProcess, OpenThread, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW,
+        CREATE_SUSPENDED, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        THREAD_SUSPEND_RESUME,
     };
 
     const MAX_READ_CHUNKS_PER_TICK: usize = 64;
     const MAX_DISCARD_CHUNKS_PER_TICK: usize = 16;
+    const MAX_TRACKED_JOB_PROCESSES: usize = 1024;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum ReadProgress {
@@ -1375,6 +1381,18 @@ mod windows_probe {
         Ok((read_file, write_file))
     }
 
+    struct ProcessHandle(HANDLE);
+
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     struct WindowsJob {
         handle: HANDLE,
     }
@@ -1413,40 +1431,274 @@ mod windows_probe {
             }
         }
 
-        fn wait_until_empty(&self, timeout: Duration) -> io::Result<()> {
+        fn query_active_processes(&self) -> io::Result<u32> {
             let size = u32::try_from(size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>())
                 .map_err(|_| io::Error::other("job accounting size does not fit in u32"))?;
-            let deadline = Instant::now() + timeout;
+            let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicAccountingInformation,
+                    (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(accounting.ActiveProcesses)
+        }
+
+        fn query_process_ids(&self) -> io::Result<Vec<u32>> {
+            let list_offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+            let mut capacity = 64usize;
             loop {
-                let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+                let pids_bytes = capacity
+                    .checked_mul(size_of::<usize>())
+                    .ok_or_else(|| io::Error::other("Windows job process-list size overflows"))?;
+                let required_bytes = list_offset.checked_add(pids_bytes).ok_or_else(|| {
+                    io::Error::other("Windows job process-list buffer size overflows")
+                })?;
+                let buffer_bytes = required_bytes.max(size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>());
+                let buffer_len = u32::try_from(buffer_bytes)
+                    .map_err(|_| io::Error::other("Windows job process-list size exceeds u32"))?;
+                let elem_count =
+                    buffer_bytes.div_ceil(size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>());
+                let zero_entry: JOBOBJECT_BASIC_PROCESS_ID_LIST = unsafe { zeroed() };
+                let mut storage = vec![zero_entry; elem_count];
+
                 let ok = unsafe {
                     QueryInformationJobObject(
                         self.handle,
-                        JobObjectBasicAccountingInformation,
-                        (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                        size,
+                        JobObjectBasicProcessIdList,
+                        storage.as_mut_ptr().cast(),
+                        buffer_len,
                         null_mut(),
                     )
                 };
+                let assigned = storage[0].NumberOfAssignedProcesses as usize;
+                let listed = storage[0].NumberOfProcessIdsInList as usize;
                 if ok == 0 {
-                    return Err(io::Error::last_os_error());
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                        if capacity >= MAX_TRACKED_JOB_PROCESSES
+                            || assigned > MAX_TRACKED_JOB_PROCESSES
+                        {
+                            return Err(io::Error::other(format!(
+                                "Windows probe job process list exceeds inspection bound (assigned={assigned}, limit={MAX_TRACKED_JOB_PROCESSES})"
+                            )));
+                        }
+                        capacity = assigned
+                            .max(capacity.saturating_mul(2))
+                            .min(MAX_TRACKED_JOB_PROCESSES);
+                        continue;
+                    }
+                    return Err(error);
                 }
-                if accounting.ActiveProcesses == 0 {
+                if listed < assigned {
+                    if capacity >= MAX_TRACKED_JOB_PROCESSES || assigned > MAX_TRACKED_JOB_PROCESSES
+                    {
+                        return Err(io::Error::other(format!(
+                            "Windows probe job process list was truncated (listed={listed}, assigned={assigned})"
+                        )));
+                    }
+                    capacity = assigned
+                        .max(capacity.saturating_mul(2))
+                        .min(MAX_TRACKED_JOB_PROCESSES);
+                    continue;
+                }
+                if listed > capacity {
+                    return Err(io::Error::other(format!(
+                        "Windows probe job reported {listed} PIDs exceeding buffer capacity {capacity}"
+                    )));
+                }
+                let mut raw_pids = vec![0usize; listed];
+                if listed > 0 {
+                    let copy_bytes = listed * size_of::<usize>();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            storage.as_ptr().cast::<u8>().add(list_offset),
+                            raw_pids.as_mut_ptr().cast::<u8>(),
+                            copy_bytes,
+                        );
+                    }
+                }
+                let mut pids = Vec::with_capacity(listed);
+                for raw_pid in raw_pids {
+                    let pid = u32::try_from(raw_pid).map_err(|_| {
+                        io::Error::other(format!(
+                            "Windows probe job member PID {raw_pid} does not fit in u32"
+                        ))
+                    })?;
+                    if pid == 0 {
+                        return Err(io::Error::other(
+                            "Windows probe job reported invalid member PID 0",
+                        ));
+                    }
+                    pids.push(pid);
+                }
+                return Ok(pids);
+            }
+        }
+
+        fn open_owned_job_member(&self, pid: u32) -> io::Result<Option<ProcessHandle>> {
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if raw.is_null() {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            let handle = ProcessHandle(raw);
+            let mut in_job = 0i32;
+            let checked = unsafe { IsProcessInJob(handle.0, self.handle, &mut in_job) };
+            if checked == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if in_job == 0 {
+                return Ok(None);
+            }
+            Ok(Some(handle))
+        }
+
+        fn collect_unsignaled_members(
+            &self,
+            tracked: &mut Vec<(u32, ProcessHandle)>,
+            last_inspect_error: &mut Option<io::Error>,
+        ) -> io::Result<(usize, usize)> {
+            let pids = self.query_process_ids()?;
+            let mut added = 0usize;
+            let mut uninspected = 0usize;
+            for pid in pids {
+                if tracked.iter().any(|(existing, _)| *existing == pid) {
+                    continue;
+                }
+                match self.open_owned_job_member(pid) {
+                    Ok(None) => {}
+                    Ok(Some(handle)) => {
+                        let state = unsafe { WaitForSingleObject(handle.0, 0) };
+                        match state {
+                            WAIT_OBJECT_0 => {}
+                            WAIT_TIMEOUT => {
+                                if tracked.len() >= MAX_TRACKED_JOB_PROCESSES {
+                                    return Err(io::Error::other(format!(
+                                        "Windows probe job exceeded tracked handle limit ({MAX_TRACKED_JOB_PROCESSES})"
+                                    )));
+                                }
+                                tracked.push((pid, handle));
+                                added += 1;
+                            }
+                            WAIT_FAILED => {
+                                return Err(io::Error::last_os_error());
+                            }
+                            other => {
+                                return Err(io::Error::other(format!(
+                                    "unexpected WaitForSingleObject status {other} for Windows probe member {pid}"
+                                )));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        *last_inspect_error = Some(error);
+                        uninspected += 1;
+                    }
+                }
+            }
+            Ok((added, uninspected))
+        }
+
+        fn wait_until_drained(
+            &self,
+            deadline: Instant,
+            tracked: &mut Vec<(u32, ProcessHandle)>,
+            last_inspect_error: &mut Option<io::Error>,
+        ) -> io::Result<()> {
+            loop {
+                let (added, mut uninspected) =
+                    self.collect_unsignaled_members(tracked, last_inspect_error)?;
+                if added > 0 {
+                    let terminated = unsafe { TerminateJobObject(self.handle, 1) };
+                    if terminated == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+
+                let mut removed_any = false;
+                let mut index = 0usize;
+                while index < tracked.len() {
+                    let (pid, handle) = &tracked[index];
+                    let pid = *pid;
+                    let state = unsafe { WaitForSingleObject(handle.0, 0) };
+                    match state {
+                        WAIT_OBJECT_0 => {
+                            tracked.swap_remove(index);
+                            removed_any = true;
+                        }
+                        WAIT_TIMEOUT => {
+                            index += 1;
+                        }
+                        WAIT_FAILED => {
+                            return Err(io::Error::last_os_error());
+                        }
+                        other => {
+                            return Err(io::Error::other(format!(
+                                "unexpected WaitForSingleObject status {other} for Windows probe descendant {pid}"
+                            )));
+                        }
+                    }
+                }
+
+                if removed_any && tracked.is_empty() {
+                    let (recheck_added, recheck_uninspected) =
+                        self.collect_unsignaled_members(tracked, last_inspect_error)?;
+                    if recheck_added > 0 {
+                        let terminated = unsafe { TerminateJobObject(self.handle, 1) };
+                        if terminated == 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    uninspected = recheck_uninspected;
+                }
+
+                let active = self.query_active_processes()?;
+                if active == 0 && tracked.is_empty() && uninspected == 0 {
                     return Ok(());
                 }
+
                 let now = Instant::now();
                 if now >= deadline {
+                    let detail = match last_inspect_error.as_ref() {
+                        Some(error) => format!(" (last member inspect error: {error})"),
+                        None => String::new(),
+                    };
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
-                            "Windows probe job still had {} active process(es) after {} ms termination wait",
-                            accounting.ActiveProcesses,
-                            timeout.as_millis()
+                            "Windows probe job did not drain before deadline: active={active}, unsignaled_handles={}, uninspected_members={uninspected}{detail}",
+                            tracked.len(),
                         ),
                     ));
                 }
+
                 let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(POLL_INTERVAL.min(remaining));
+                let wait = POLL_INTERVAL.min(remaining);
+                if let Some((_, handle)) = tracked.first() {
+                    let wait_ms = u32::try_from(wait.as_millis().max(1)).unwrap_or(u32::MAX - 1);
+                    let state = unsafe { WaitForSingleObject(handle.0, wait_ms) };
+                    if state == WAIT_FAILED {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else {
+                    thread::sleep(wait);
+                }
             }
         }
 
@@ -1454,14 +1706,27 @@ mod windows_probe {
             if self.handle.is_null() {
                 return Ok(());
             }
+            let deadline = Instant::now() + wait_timeout;
             let mut errors: Vec<io::Error> = Vec::new();
+            let mut tracked: Vec<(u32, ProcessHandle)> = Vec::new();
+            let mut last_inspect_error: Option<io::Error> = None;
+
+            if let Err(error) =
+                self.collect_unsignaled_members(&mut tracked, &mut last_inspect_error)
+            {
+                errors.push(error);
+            }
+
             let terminated = unsafe { TerminateJobObject(self.handle, 1) };
             if terminated == 0 {
                 errors.push(io::Error::last_os_error());
             }
-            if let Err(error) = self.wait_until_empty(wait_timeout) {
+            if let Err(error) =
+                self.wait_until_drained(deadline, &mut tracked, &mut last_inspect_error)
+            {
                 errors.push(error);
             }
+            drop(tracked);
             let closed = unsafe { CloseHandle(self.handle) };
             self.handle = null_mut();
             if closed == 0 {
@@ -1592,6 +1857,7 @@ mod windows_probe {
     ) -> BoundedProbeError {
         let mut cleanup_errors: Vec<io::Error> = Vec::new();
         let mut operation = "terminate probe Windows job after spawn error";
+        let deadline = Instant::now() + wait_timeout;
         if let Err(error) = job.terminate_and_close(wait_timeout) {
             cleanup_errors.push(error);
         }
@@ -1601,7 +1867,8 @@ mod windows_probe {
             }
             cleanup_errors.push(error);
         }
-        if let Err(error) = wait_for_child_exit_bounded(child, wait_timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Err(error) = wait_for_child_exit_bounded(child, remaining) {
             if cleanup_errors.is_empty() {
                 operation = "reap probe child after spawn error";
             }
@@ -1678,6 +1945,7 @@ mod windows_probe {
         fn terminate(&mut self, wait_timeout: Duration) -> Result<(), (&'static str, io::Error)> {
             let mut cleanup_errors: Vec<io::Error> = Vec::new();
             let mut operation = "terminate probe Windows job object";
+            let deadline = Instant::now() + wait_timeout;
             if let Err(error) = self.job.terminate_and_close(wait_timeout) {
                 cleanup_errors.push(error);
                 let kill_result = if self.exit_status.is_none() {
@@ -1690,7 +1958,8 @@ mod windows_probe {
                 }
             }
             if self.exit_status.is_none() {
-                match wait_for_child_exit_bounded(&mut self.child, wait_timeout) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match wait_for_child_exit_bounded(&mut self.child, remaining) {
                     Ok(status) => self.exit_status = Some(status),
                     Err(error) => {
                         if cleanup_errors.is_empty() {
@@ -1832,6 +2101,58 @@ mod windows_probe {
             if !more_available {
                 let remaining = timeout.saturating_sub(started.elapsed());
                 thread::sleep(POLL_INTERVAL.min(remaining));
+            }
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    mod windows_tests {
+        use super::*;
+
+        #[test]
+        fn windows_job_terminate_signals_held_member_handle_and_ignores_unrelated_pids() {
+            let executable = std::env::current_exe().unwrap();
+            for attempt in 0..8 {
+                let mut supervised = SupervisedWindowsChild::spawn(
+                    &executable,
+                    &[
+                        "--ignored",
+                        "--exact",
+                        "bounded_probe::tests::windows_sleeping_descendant_fixture",
+                    ],
+                    Duration::from_secs(2),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("attempt {attempt} failed spawning job fixture: {error}")
+                });
+                assert!(
+                    supervised
+                        .job
+                        .open_owned_job_member(std::process::id())
+                        .unwrap()
+                        .is_none(),
+                    "job member inspection must reject unrelated PIDs outside the owned job"
+                );
+                let held = supervised
+                    .job
+                    .open_owned_job_member(supervised.child.id())
+                    .unwrap()
+                    .expect("assigned probe process must belong to its Windows job");
+                assert_eq!(
+                    unsafe { WaitForSingleObject(held.0, 0) },
+                    WAIT_TIMEOUT,
+                    "attempt {attempt}: sleeping job member must be live before termination"
+                );
+                supervised.terminate(Duration::from_secs(2)).unwrap_or_else(
+                    |(operation, error)| {
+                        panic!("attempt {attempt} failed during {operation}: {error}")
+                    },
+                );
+                assert_eq!(
+                    unsafe { WaitForSingleObject(held.0, 0) },
+                    WAIT_OBJECT_0,
+                    "attempt {attempt}: held job member handle must be signaled before terminate returns"
+                );
             }
         }
     }
@@ -2384,6 +2705,55 @@ mod tests {
     }
 
     #[cfg(windows)]
+    static WINDOWS_HANDSHAKE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    struct WindowsHandshakeEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(windows)]
+    impl WindowsHandshakeEnvGuard {
+        fn set(dir: &Path) -> Self {
+            let previous = std::env::var_os("ARC_TEST_PROBE_HANDSHAKE_DIR");
+            std::env::set_var("ARC_TEST_PROBE_HANDSHAKE_DIR", dir);
+            Self { previous }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WindowsHandshakeEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("ARC_TEST_PROBE_HANDSHAKE_DIR", value),
+                None => std::env::remove_var("ARC_TEST_PROBE_HANDSHAKE_DIR"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    struct WindowsTestProcessHandle(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(windows)]
+    unsafe impl Send for WindowsTestProcessHandle {}
+
+    #[cfg(windows)]
+    impl Drop for WindowsTestProcessHandle {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    type WindowsHandshakeOutcome = Result<(u32, WindowsTestProcessHandle, u32), String>;
+
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn windows_closed_stdout_descendant_fixture() {
@@ -2409,6 +2779,22 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
+        if let Some(handshake_dir) = std::env::var_os("ARC_TEST_PROBE_HANDSHAKE_DIR") {
+            let dir = std::path::PathBuf::from(handshake_dir);
+            let ready_tmp = dir.join("descendant.ready.tmp");
+            let ready = dir.join("descendant.ready");
+            let release = dir.join("descendant.release");
+            std::fs::write(&ready_tmp, format!("{}\n", child.id())).unwrap();
+            std::fs::rename(&ready_tmp, &ready).unwrap();
+            let release_deadline = Instant::now() + Duration::from_secs(3);
+            while !release.exists() {
+                assert!(
+                    Instant::now() < release_deadline,
+                    "timed out waiting for Windows descendant handshake release"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         println!("\nowned-descendant-pid={}", child.id());
         println!("--no-model-autodiscovery");
         stdout.lock().flush().unwrap();
@@ -2424,53 +2810,118 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_drains_closed_stdout_descendant_and_handles_pipe_holding_descendants() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        };
+
         let cmd = Path::new("cmd.exe");
         let dir = tempfile::tempdir().unwrap();
-
         let executable = std::env::current_exe().unwrap();
-        let bg_started = Instant::now();
-        let bg_ok = run_bounded_stdout_command(
-            &executable,
-            &[
-                "--ignored",
-                "--exact",
-                "bounded_probe::tests::windows_closed_stdout_descendant_fixture",
-                "--nocapture",
-            ],
-            Duration::from_secs(5),
-            DEFAULT_PROBE_MAX_STDOUT_BYTES,
-        )
-        .expect("background descendant inside Windows job must drain on exit");
-        assert!(bg_ok.status.success());
-        assert!(bg_started.elapsed() < Duration::from_secs(5));
-        let stdout = String::from_utf8_lossy(&bg_ok.stdout);
-        assert!(stdout.contains("--no-model-autodiscovery"), "{stdout}");
-        let pid: u32 = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("owned-descendant-pid="))
-            .unwrap_or_else(|| {
-                panic!("the child fixture must actually spawn its descendant; stdout={stdout}")
-            })
-            .parse()
-            .unwrap();
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-        };
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        if process.is_null() {
-            assert_eq!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(ERROR_INVALID_PARAMETER as i32)
+
+        let _env_lock = WINDOWS_HANDSHAKE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for attempt in 0..4 {
+            let handshake_dir = dir
+                .path()
+                .join(format!("closed-stdout-handshake-{attempt}"));
+            std::fs::create_dir(&handshake_dir).unwrap();
+            let _env_guard = WindowsHandshakeEnvGuard::set(&handshake_dir);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let watcher_cancel = Arc::clone(&cancel);
+            let watcher_dir = handshake_dir.clone();
+            let watcher = thread::spawn(move || -> WindowsHandshakeOutcome {
+                let ready = watcher_dir.join("descendant.ready");
+                let release_tmp = watcher_dir.join("descendant.release.tmp");
+                let release = watcher_dir.join("descendant.release");
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let pid = loop {
+                    if let Some(pid) = std::fs::read_to_string(&ready)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok())
+                    {
+                        break pid;
+                    }
+                    if watcher_cancel.load(Ordering::Acquire) {
+                        return Err("probe exited before descendant ready".to_string());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for descendant ready file".to_string());
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                };
+                let raw = unsafe {
+                    OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
+                };
+                let result = if raw.is_null() {
+                    Err(format!(
+                        "OpenProcess({pid}) failed while fixture held descendant: {}",
+                        io::Error::last_os_error()
+                    ))
+                } else {
+                    let handle = WindowsTestProcessHandle(raw);
+                    let initial_state = unsafe { WaitForSingleObject(handle.0, 0) };
+                    Ok((pid, handle, initial_state))
+                };
+                let _ = std::fs::write(&release_tmp, b"release\n")
+                    .and_then(|_| std::fs::rename(&release_tmp, &release));
+                result
+            });
+
+            let bg_started = Instant::now();
+            let bg_result = run_bounded_stdout_command(
+                &executable,
+                &[
+                    "--ignored",
+                    "--exact",
+                    "bounded_probe::tests::windows_closed_stdout_descendant_fixture",
+                    "--nocapture",
+                ],
+                Duration::from_secs(5),
+                DEFAULT_PROBE_MAX_STDOUT_BYTES,
             );
-        } else {
-            let state = unsafe { WaitForSingleObject(process, 0) };
-            unsafe {
-                CloseHandle(process);
-            }
+            cancel.store(true, Ordering::Release);
+            let watched = watcher.join().unwrap();
+            let bg_ok = bg_result.unwrap_or_else(|error| {
+                panic!(
+                    "attempt {attempt}: background descendant inside Windows job must drain on exit: {error}"
+                )
+            });
+            let (watched_pid, held_handle, initial_state) = watched.unwrap_or_else(|error| {
+                panic!("attempt {attempt}: descendant live-handle handshake failed: {error}")
+            });
+            assert!(bg_ok.status.success());
+            assert!(bg_started.elapsed() < Duration::from_secs(5));
             assert_eq!(
-                state, WAIT_OBJECT_0,
-                "the owned descendant must be dead before probe returns"
+                initial_state, WAIT_TIMEOUT,
+                "attempt {attempt}: descendant PID {watched_pid} must be alive before fixture release"
+            );
+            let stdout = String::from_utf8_lossy(&bg_ok.stdout);
+            assert!(stdout.contains("--no-model-autodiscovery"), "{stdout}");
+            let pid: u32 = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("owned-descendant-pid="))
+                .unwrap_or_else(|| {
+                    panic!("the child fixture must actually spawn its descendant; stdout={stdout}")
+                })
+                .parse()
+                .unwrap();
+            assert_eq!(
+                pid, watched_pid,
+                "attempt {attempt}: fixture stdout PID must match live-pinned descendant"
+            );
+            let final_state = unsafe { WaitForSingleObject(held_handle.0, 0) };
+            assert_eq!(
+                final_state, WAIT_OBJECT_0,
+                "attempt {attempt}: held handle for owned descendant PID {watched_pid} must be signaled before probe returns"
             );
         }
 
