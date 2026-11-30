@@ -578,6 +578,25 @@ when local resource limits prohibit compilation.
   discovered during clean shutdown withholds the desktop shutdown receipt after
   the WAL barrier. Chain participants stop this worker path without stopping
   consensus. Partial workers do not use these whole-job certificates.
+- Verified community reward settlement in `crates/arc-node/src/rpc.rs`
+  reconciles against local committed `StateDB` state before journaling,
+  retrying, releasing early answers, or counting unpaid capacity. Indexed
+  same-job `0x25` receipts remain authoritative; when no same-job receipt is
+  indexed, authoritative same-domain committed v3 or shape-validated legacy
+  job, worker-certificate, and recovery-probe markers (`balance == 0`,
+  `staked_balance == 0`, `nonce == 1`, non-zero `code_hash`) classify as
+  terminal unsubmitted conflicts (`reward_certificate_already_paid`,
+  `reward_recovery_probe_already_paid`, or
+  `reward_job_already_paid_receipt_unavailable` with `submitted: false`,
+  `confirmed: false`, `retry_running: false`, and `prior_job_id` when
+  present) without claiming the current job was newly rewarded. Terminally
+  conflicted entries are pruned from memory and the durable settlement
+  journal (including on restart replay), excluded from unpaid budget and
+  high-water capacity, and never respawn retries from status or idempotent
+  replay paths; ordinary dust accounts at legacy marker addresses cannot
+  forge payment, non-v3 occupied legacy marker addresses remain refused
+  without claiming payment, and transient approval, network, or index/journal
+  corruption checks preserve existing retry and fail-closed behavior.
 - Whole-model public jobs retain the two-permit compute limit described at
   `8949910b` (`rpc.rs:179`). The partial pipeline above has separate admission.
 - A whole-model worker job is not split. One stake-0 worker runs every layer

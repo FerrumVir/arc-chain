@@ -6350,7 +6350,7 @@ fn recovery_probe_status_response(
     } else if let Some(submission) = live_community_reward_submission(node, existing_job_id) {
         pending_mined_receipt_value(node, existing_job_id, &submission)
     } else if let Some(record) = node.community_verified_settlements.get(&existing_job_id) {
-        pending_settlement_value(node, &record)
+        resolve_retained_verified_settlement(node, &record).0
     } else if let Some(pending) = node
         .community_work_results
         .as_ref()
@@ -13682,6 +13682,245 @@ async fn recompute_community_output_with_quorum(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommittedRewardMarkerScope {
+    V3,
+    Legacy,
+}
+
+impl CommittedRewardMarkerScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::V3 => "v3",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommittedRewardMarkerConflict {
+    JobAlreadyPaid {
+        scope: CommittedRewardMarkerScope,
+    },
+    WorkerCertificateAlreadyPaid {
+        scope: CommittedRewardMarkerScope,
+        prior_job_id: Option<Hash256>,
+    },
+    RecoveryProbeAlreadyPaid {
+        scope: CommittedRewardMarkerScope,
+        prior_job_id: Option<Hash256>,
+    },
+}
+
+impl CommittedRewardMarkerConflict {
+    fn scope(self) -> CommittedRewardMarkerScope {
+        match self {
+            Self::JobAlreadyPaid { scope }
+            | Self::WorkerCertificateAlreadyPaid { scope, .. }
+            | Self::RecoveryProbeAlreadyPaid { scope, .. } => scope,
+        }
+    }
+
+    fn prior_job_id(self) -> Option<Hash256> {
+        match self {
+            Self::JobAlreadyPaid { .. } => None,
+            Self::WorkerCertificateAlreadyPaid { prior_job_id, .. }
+            | Self::RecoveryProbeAlreadyPaid { prior_job_id, .. } => prior_job_id,
+        }
+    }
+
+    fn approval_error_message(self) -> &'static str {
+        match self {
+            Self::JobAlreadyPaid { .. } => "job already has a mined reward receipt",
+            Self::WorkerCertificateAlreadyPaid { .. } => {
+                "worker certificate already has a mined reward receipt"
+            }
+            Self::RecoveryProbeAlreadyPaid { .. } => {
+                "recovery probe already has a mined reward receipt"
+            }
+        }
+    }
+
+    fn status(self) -> &'static str {
+        match self {
+            Self::JobAlreadyPaid { .. } => "reward_job_already_paid_receipt_unavailable",
+            Self::WorkerCertificateAlreadyPaid { .. } => "reward_certificate_already_paid",
+            Self::RecoveryProbeAlreadyPaid { .. } => "reward_recovery_probe_already_paid",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::JobAlreadyPaid { .. } => {
+                "job already has a committed mined reward marker on chain, but no local canonical 0x25 transaction receipt is indexed"
+            }
+            Self::WorkerCertificateAlreadyPaid { .. } => {
+                "worker certificate already has a committed mined reward marker under a prior job; this job was not newly rewarded"
+            }
+            Self::RecoveryProbeAlreadyPaid { .. } => {
+                "recovery probe identity already has a committed mined reward marker; this job was not newly rewarded"
+            }
+        }
+    }
+
+    fn evidence_source(self) -> &'static str {
+        match self {
+            Self::JobAlreadyPaid { .. } => {
+                "committed chain marker exists for this job without a local indexed 0x25 receipt; no new transaction was submitted"
+            }
+            Self::WorkerCertificateAlreadyPaid { .. } => {
+                "committed chain marker proves this worker certificate was already paid under a prior job; inference verification is separate from payment and this job was not newly rewarded"
+            }
+            Self::RecoveryProbeAlreadyPaid { .. } => {
+                "committed chain marker proves this recovery probe identity was already paid; inference verification is separate from payment and this job was not newly rewarded"
+            }
+        }
+    }
+}
+
+fn is_legacy_reward_marker_account(account: &arc_types::Account) -> bool {
+    account.balance == 0
+        && account.staked_balance == 0
+        && account.nonce == 1
+        && account.code_hash != Hash256::ZERO
+}
+
+fn reward_matches_state_domain_and_recovery(
+    state: &StateDB,
+    reward: &arc_types::transaction::CommunityInferenceRewardBody,
+) -> bool {
+    if reward.chain_domain
+        != arc_types::transaction::CommunityInferenceRewardBody::expected_chain_domain()
+    {
+        return false;
+    }
+    match state.recovery_context() {
+        Some(context) => {
+            reward.recovery_epoch == context.recovery_epoch
+                && reward.validator_set_id == context.validator_set_id
+                && reward.transaction_domain == context.domain_hash()
+        }
+        None => {
+            reward.recovery_epoch == 0
+                && reward.validator_set_id == 0
+                && reward.transaction_domain == Hash256::ZERO
+        }
+    }
+}
+
+fn committed_marker_prior_job_id(
+    account: &arc_types::Account,
+    current_job_id: Hash256,
+) -> Option<Hash256> {
+    (account.storage_root != Hash256::ZERO && account.storage_root != current_job_id)
+        .then_some(account.storage_root)
+}
+
+fn committed_reward_marker_account(
+    state: &StateDB,
+    v3_address: Option<Address>,
+    legacy_address: Address,
+) -> Option<(CommittedRewardMarkerScope, arc_types::Account)> {
+    if let Some(address) = v3_address
+        && let Some(account) = state.get_account(&address)
+    {
+        return Some((CommittedRewardMarkerScope::V3, account));
+    }
+    state
+        .get_account(&legacy_address)
+        .filter(is_legacy_reward_marker_account)
+        .map(|account| (CommittedRewardMarkerScope::Legacy, account))
+}
+
+fn committed_reward_marker_conflict(
+    state: &StateDB,
+    reward: &arc_types::transaction::CommunityInferenceRewardBody,
+) -> Option<CommittedRewardMarkerConflict> {
+    use arc_types::transaction::CommunityInferenceRewardBody;
+
+    if !reward_matches_state_domain_and_recovery(state, reward) {
+        return None;
+    }
+    let protocol_v3 = state.active_protocol_version().major == 3;
+    let legacy_job =
+        CommunityInferenceRewardBody::marker_address(&reward.chain_domain, &reward.job_id);
+    let v3_job = protocol_v3.then(|| {
+        CommunityInferenceRewardBody::v3_marker_address(&reward.chain_domain, &reward.job_id)
+    });
+    if let Some((scope, _)) = committed_reward_marker_account(state, v3_job, legacy_job) {
+        return Some(CommittedRewardMarkerConflict::JobAlreadyPaid { scope });
+    }
+    let legacy_certificate = CommunityInferenceRewardBody::certificate_marker_address(
+        &reward.chain_domain,
+        &reward.worker,
+        &reward.worker_certificate.attestation_hash,
+    );
+    let v3_certificate = protocol_v3.then(|| {
+        CommunityInferenceRewardBody::v3_certificate_marker_address(
+            &reward.chain_domain,
+            &reward.worker,
+            &reward.worker_certificate.attestation_hash,
+        )
+    });
+    if let Some((scope, account)) =
+        committed_reward_marker_account(state, v3_certificate, legacy_certificate)
+    {
+        return Some(
+            CommittedRewardMarkerConflict::WorkerCertificateAlreadyPaid {
+                scope,
+                prior_job_id: committed_marker_prior_job_id(&account, reward.job_id),
+            },
+        );
+    }
+    if let Some(legacy_probe) = CommunityInferenceRewardBody::recovery_probe_marker_address(
+        &reward.chain_domain,
+        &reward.assignment_epoch,
+    ) {
+        let v3_probe = protocol_v3
+            .then(|| {
+                CommunityInferenceRewardBody::v3_recovery_probe_marker_address(
+                    &reward.chain_domain,
+                    &reward.assignment_epoch,
+                )
+            })
+            .flatten();
+        if let Some((scope, account)) =
+            committed_reward_marker_account(state, v3_probe, legacy_probe)
+        {
+            return Some(CommittedRewardMarkerConflict::RecoveryProbeAlreadyPaid {
+                scope,
+                prior_job_id: committed_marker_prior_job_id(&account, reward.job_id),
+            });
+        }
+    }
+    None
+}
+
+fn non_v3_legacy_marker_address_occupied(
+    state: &StateDB,
+    reward: &arc_types::transaction::CommunityInferenceRewardBody,
+) -> bool {
+    use arc_types::transaction::CommunityInferenceRewardBody;
+
+    if state.active_protocol_version().major == 3 {
+        return false;
+    }
+    let job_marker =
+        CommunityInferenceRewardBody::marker_address(&reward.chain_domain, &reward.job_id);
+    let certificate_marker = CommunityInferenceRewardBody::certificate_marker_address(
+        &reward.chain_domain,
+        &reward.worker,
+        &reward.worker_certificate.attestation_hash,
+    );
+    let recovery_probe_marker = CommunityInferenceRewardBody::recovery_probe_marker_address(
+        &reward.chain_domain,
+        &reward.assignment_epoch,
+    );
+    state.get_account(&job_marker).is_some()
+        || state.get_account(&certificate_marker).is_some()
+        || recovery_probe_marker.is_some_and(|marker| state.get_account(&marker).is_some())
+}
+
 fn validate_reward_approval_payload(
     node: &NodeState,
     payload: &CommunityRewardApprovalPayload,
@@ -13817,64 +14056,11 @@ fn validate_reward_approval_payload(
             "worker stake {worker_stake} is below active policy minimum {COMMUNITY_REWARD_MIN_WORKER_STAKE}"
         ));
     }
-    let protocol_v3 = node.state.active_protocol_version().major == 3;
-    let job_marker = if protocol_v3 {
-        CommunityInferenceRewardBody::v3_marker_address(
-            &payload.reward.chain_domain,
-            &payload.reward.job_id,
-        )
-    } else {
-        CommunityInferenceRewardBody::marker_address(
-            &payload.reward.chain_domain,
-            &payload.reward.job_id,
-        )
-    };
-    let certificate_marker = if protocol_v3 {
-        CommunityInferenceRewardBody::v3_certificate_marker_address(
-            &payload.reward.chain_domain,
-            &payload.reward.worker,
-            &payload.reward.worker_certificate.attestation_hash,
-        )
-    } else {
-        CommunityInferenceRewardBody::certificate_marker_address(
-            &payload.reward.chain_domain,
-            &payload.reward.worker,
-            &payload.reward.worker_certificate.attestation_hash,
-        )
-    };
-    let legacy_job_marker = CommunityInferenceRewardBody::marker_address(
-        &payload.reward.chain_domain,
-        &payload.reward.job_id,
-    );
-    let legacy_job_paid = node
-        .state
-        .get_account(&legacy_job_marker)
-        .is_some_and(|account| {
-            account.balance == 0
-                && account.staked_balance == 0
-                && account.nonce == 1
-                && account.code_hash != Hash256::ZERO
-        });
-    let legacy_certificate_marker = CommunityInferenceRewardBody::certificate_marker_address(
-        &payload.reward.chain_domain,
-        &payload.reward.worker,
-        &payload.reward.worker_certificate.attestation_hash,
-    );
-    let legacy_certificate_paid = node
-        .state
-        .get_account(&legacy_certificate_marker)
-        .is_some_and(|account| {
-            account.balance == 0
-                && account.staked_balance == 0
-                && account.nonce == 1
-                && account.code_hash != Hash256::ZERO
-        });
-    if node.state.get_account(&job_marker).is_some()
-        || node.state.get_account(&certificate_marker).is_some()
-        || legacy_job_paid
-        || legacy_certificate_paid
-    {
-        return Err("job or worker certificate already has a mined reward receipt".to_string());
+    if let Some(conflict) = committed_reward_marker_conflict(&node.state, &payload.reward) {
+        return Err(conflict.approval_error_message().to_string());
+    }
+    if non_v3_legacy_marker_address_occupied(&node.state, &payload.reward) {
+        return Err("legacy reward marker address is occupied by a non-marker account".to_string());
     }
 
     let work_item = WorkItem {
@@ -14698,9 +14884,14 @@ fn replay_verified_settlement_journal(node: &NodeState) -> Result<Vec<Hash256>, 
             return Err(format!("settlement journal entry {name:?} is future-dated"));
         }
         let expired = record.payload.reward.expires_at_height < node.state.height();
-        if expired || indexed_reward_for_job(node, expected_job)?.is_some() {
+        if expired
+            || indexed_reward_for_job(node, expected_job)?.is_some()
+            || committed_reward_marker_conflict(&node.state, &record.payload.reward).is_some()
+        {
             remove_settlement_journal_file(&path).map_err(|error| {
-                format!("remove expired/mined settlement journal entry {name:?}: {error}")
+                format!(
+                    "remove expired/mined/conflicted settlement journal entry {name:?}: {error}"
+                )
             })?;
             continue;
         }
@@ -14777,21 +14968,34 @@ fn retain_verified_settlement(
     Ok(())
 }
 
+fn prune_verified_settlement_job_locked(node: &NodeState, job_id: Hash256) -> Result<(), String> {
+    node.community_verified_settlements.remove(&job_id);
+    node.community_reward_submissions.remove(&job_id);
+    remove_verified_settlement_journal(node, job_id)
+}
+
+fn prune_verified_settlement_job_best_effort(node: &NodeState, job_id: Hash256) {
+    let _gate = node.community_verified_settlements_gate.lock();
+    if let Err(error) = prune_verified_settlement_job_locked(node, job_id) {
+        tracing::error!(job_id = %job_id, %error, "failed to prune terminal reward journal");
+    }
+}
+
 fn prune_verified_settlements_locked(node: &NodeState) -> Result<usize, String> {
     let height = node.state.height();
     let mut removable = Vec::new();
     for entry in node.community_verified_settlements.iter() {
         let job_id = *entry.key();
-        if entry.value().payload.reward.expires_at_height < height
+        let reward = &entry.value().payload.reward;
+        if reward.expires_at_height < height
             || indexed_reward_for_job(node, job_id)?.is_some()
+            || committed_reward_marker_conflict(&node.state, reward).is_some()
         {
             removable.push(job_id);
         }
     }
     for job_id in &removable {
-        node.community_verified_settlements.remove(job_id);
-        node.community_reward_submissions.remove(job_id);
-        remove_verified_settlement_journal(node, *job_id)?;
+        prune_verified_settlement_job_locked(node, *job_id)?;
     }
     Ok(removable.len())
 }
@@ -14888,29 +15092,151 @@ fn live_community_reward_submission(
     }
 }
 
-async fn attempt_verified_community_reward(
+enum CommittedCommunityReward {
+    Mined(Value),
+    TerminalConflict {
+        settlement: Value,
+        conflict: CommittedRewardMarkerConflict,
+    },
+}
+
+impl CommittedCommunityReward {
+    fn into_settlement(self) -> Value {
+        match self {
+            Self::Mined(settlement) | Self::TerminalConflict { settlement, .. } => settlement,
+        }
+    }
+}
+
+enum SettlementAttemptOutcome {
+    Mined(Value),
+    PendingMempool(Value),
+    TerminalConflict {
+        settlement: Value,
+        conflict: CommittedRewardMarkerConflict,
+    },
+}
+
+fn terminal_marker_conflict_settlement(
+    node: &NodeState,
+    reward: &arc_types::transaction::CommunityInferenceRewardBody,
+    conflict: CommittedRewardMarkerConflict,
+) -> Value {
+    let job_id = format!("0x{}", reward.job_id.to_hex());
+    let worker = format!("0x{}", reward.worker.to_hex());
+    let mut settlement = unsubmitted_community_reward_settlement(
+        conflict.status(),
+        &job_id,
+        &worker,
+        conflict.reason(),
+    );
+    settlement["output_hash"] = Value::String(format!("0x{}", reward.output_hash.to_hex()));
+    settlement["assignment_epoch"] =
+        Value::String(format!("0x{}", reward.assignment_epoch.to_hex()));
+    settlement["recovery_epoch"] = Value::from(reward_recovery_epoch(node));
+    settlement["validator_set_id"] = Value::from(reward_recovery_validator_set_id(node));
+    settlement["validator_set_commitment"] = Value::String(reward_validator_set_id(node));
+    settlement["worker_attestation_hash"] = Value::String(format!(
+        "0x{}",
+        reward.worker_certificate.attestation_hash.to_hex()
+    ));
+    settlement["retry_running"] = Value::Bool(false);
+    settlement["marker_scope"] = Value::String(conflict.scope().as_str().to_string());
+    settlement["prior_job_id"] = match conflict.prior_job_id() {
+        Some(prior_job_id) => Value::String(format!("0x{}", prior_job_id.to_hex())),
+        None => Value::Null,
+    };
+    settlement["evidence_source"] = Value::String(conflict.evidence_source().to_string());
+    settlement
+}
+
+fn reconcile_committed_community_reward(
+    node: &NodeState,
+    reward: &arc_types::transaction::CommunityInferenceRewardBody,
+) -> Result<Option<CommittedCommunityReward>, String> {
+    if let Some((tx_hash, _)) = indexed_reward_for_job(node, reward.job_id)? {
+        return community_reward_receipt_value(node, tx_hash)
+            .map(CommittedCommunityReward::Mined)
+            .map(Some);
+    }
+    Ok(
+        committed_reward_marker_conflict(&node.state, reward).map(|conflict| {
+            CommittedCommunityReward::TerminalConflict {
+                settlement: terminal_marker_conflict_settlement(node, reward, conflict),
+                conflict,
+            }
+        }),
+    )
+}
+
+fn reconcile_attempt_error(
+    node: &NodeState,
+    reward: &arc_types::transaction::CommunityInferenceRewardBody,
+    error: String,
+) -> Result<SettlementAttemptOutcome, String> {
+    match reconcile_committed_community_reward(node, reward)? {
+        Some(CommittedCommunityReward::Mined(settlement)) => {
+            Ok(SettlementAttemptOutcome::Mined(settlement))
+        }
+        Some(CommittedCommunityReward::TerminalConflict {
+            settlement,
+            conflict,
+        }) => Ok(SettlementAttemptOutcome::TerminalConflict {
+            settlement,
+            conflict,
+        }),
+        None => Err(error),
+    }
+}
+
+fn resolve_retained_verified_settlement(
+    node: &NodeState,
+    record: &VerifiedCommunitySettlement,
+) -> (Value, Option<CommittedRewardMarkerConflict>) {
+    if let Some(conflict) = committed_reward_marker_conflict(&node.state, &record.payload.reward) {
+        (
+            terminal_marker_conflict_settlement(node, &record.payload.reward, conflict),
+            Some(conflict),
+        )
+    } else {
+        (pending_settlement_value(node, record), None)
+    }
+}
+
+async fn attempt_verified_community_reward_outcome(
     node: &NodeState,
     job_id: Hash256,
-) -> Result<Value, String> {
+) -> Result<SettlementAttemptOutcome, String> {
     if let Some((tx_hash, _)) = indexed_reward_for_job(node, job_id)? {
-        return community_reward_receipt_value(node, tx_hash);
+        return community_reward_receipt_value(node, tx_hash).map(SettlementAttemptOutcome::Mined);
     }
     if let Some(submission) = live_community_reward_submission(node, job_id) {
-        return Ok(pending_mined_receipt_value(node, job_id, &submission));
+        return Ok(SettlementAttemptOutcome::PendingMempool(
+            pending_mined_receipt_value(node, job_id, &submission),
+        ));
     }
     let (payload, output_tokens) = node
         .community_verified_settlements
         .get(&job_id)
         .map(|record| (record.payload.clone(), record.output_tokens.clone()))
         .ok_or_else(|| "verified settlement retry state is unavailable".to_string())?;
+    if let Some(conflict) = committed_reward_marker_conflict(&node.state, &payload.reward) {
+        return Ok(SettlementAttemptOutcome::TerminalConflict {
+            settlement: terminal_marker_conflict_settlement(node, &payload.reward, conflict),
+            conflict,
+        });
+    }
     if let Some(mut record) = node.community_verified_settlements.get_mut(&job_id) {
         record.attempts = record.attempts.saturating_add(1);
     }
 
     let approvals =
-        collect_community_reward_approvals(node, payload.clone(), output_tokens).await?;
+        match collect_community_reward_approvals(node, payload.clone(), output_tokens).await {
+            Ok(approvals) => approvals,
+            Err(error) => return reconcile_attempt_error(node, &payload.reward, error),
+        };
     let approval_count = approvals.len();
-    let mut reward = payload.reward;
+    let mut reward = payload.reward.clone();
     reward.validator_approvals = approvals;
     let worker = reward.worker;
     let output_hash = reward.output_hash;
@@ -14928,15 +15254,23 @@ async fn attempt_verified_community_reward(
     node.state
         .sign_transaction(&mut tx, key)
         .map_err(|error| format!("sign community reward transaction: {error}"))?;
-    if node.state.active_protocol_version().major == 3 {
-        node.state
-            .validate_v3_transaction_admission(&tx)
-            .map_err(|error| format!("community reward failed v3 admission: {error}"))?;
+    if node.state.active_protocol_version().major == 3
+        && let Err(error) = node.state.validate_v3_transaction_admission(&tx)
+    {
+        return reconcile_attempt_error(
+            node,
+            &payload.reward,
+            format!("community reward failed v3 admission: {error}"),
+        );
     }
     let tx_hash = tx.hash;
-    node.mempool
-        .insert(tx)
-        .map_err(|error| format!("submit community reward to mempool: {error}"))?;
+    if let Err(error) = node.mempool.insert(tx) {
+        return reconcile_attempt_error(
+            node,
+            &payload.reward,
+            format!("submit community reward to mempool: {error}"),
+        );
+    }
     let submission = CommunityRewardSubmission {
         worker,
         output_hash,
@@ -14945,7 +15279,21 @@ async fn attempt_verified_community_reward(
     };
     node.community_reward_submissions
         .insert(job_id, submission.clone());
-    Ok(pending_mined_receipt_value(node, job_id, &submission))
+    Ok(SettlementAttemptOutcome::PendingMempool(
+        pending_mined_receipt_value(node, job_id, &submission),
+    ))
+}
+
+#[cfg(test)]
+async fn attempt_verified_community_reward(
+    node: &NodeState,
+    job_id: Hash256,
+) -> Result<Value, String> {
+    match attempt_verified_community_reward_outcome(node, job_id).await? {
+        SettlementAttemptOutcome::Mined(settlement)
+        | SettlementAttemptOutcome::PendingMempool(settlement)
+        | SettlementAttemptOutcome::TerminalConflict { settlement, .. } => Ok(settlement),
+    }
 }
 
 fn verified_settlement_retry_delay_secs(
@@ -14969,6 +15317,22 @@ fn verified_settlement_retry_delay_secs(
 }
 
 fn schedule_verified_settlement_retry(node: &NodeState, job_id: Hash256) {
+    if matches!(indexed_reward_for_job(node, job_id), Ok(None))
+        && let Some(conflict) =
+            node.community_verified_settlements
+                .get(&job_id)
+                .and_then(|record| {
+                    committed_reward_marker_conflict(&node.state, &record.payload.reward)
+                })
+    {
+        tracing::warn!(
+            job_id = %job_id,
+            ?conflict,
+            "skipping verified community settlement retry on committed chain marker conflict"
+        );
+        prune_verified_settlement_job_best_effort(node, job_id);
+        return;
+    }
     let should_spawn = node
         .community_verified_settlements
         .get_mut(&job_id)
@@ -15009,9 +15373,19 @@ fn schedule_verified_settlement_retry(node: &NodeState, job_id: Hash256) {
                     return;
                 }
             };
+            let terminal_conflict =
+                committed_reward_marker_conflict(&task_node.state, &record.payload.reward);
             if indexed_reward.is_some()
                 || record.payload.reward.expires_at_height < task_node.state.height()
+                || terminal_conflict.is_some()
             {
+                if let Some(conflict) = terminal_conflict {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        ?conflict,
+                        "stopping verified community settlement retry on committed chain marker conflict"
+                    );
+                }
                 if let Some(mut record) = task_node.community_verified_settlements.get_mut(&job_id)
                 {
                     record.retry_running = false;
@@ -15036,28 +15410,57 @@ fn schedule_verified_settlement_retry(node: &NodeState, job_id: Hash256) {
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
             }
-            if let Err(error) = attempt_verified_community_reward(&task_node, job_id).await
-                && let Some(mut record) = task_node.community_verified_settlements.get_mut(&job_id)
-            {
-                record.last_error = Some(error);
+            match attempt_verified_community_reward_outcome(&task_node, job_id).await {
+                Ok(SettlementAttemptOutcome::Mined(_)) => {
+                    if let Some(mut record) =
+                        task_node.community_verified_settlements.get_mut(&job_id)
+                    {
+                        record.retry_running = false;
+                    }
+                    if let Err(error) = prune_verified_settlements(&task_node) {
+                        tracing::error!(job_id = %job_id, %error, "failed to prune settled reward journal");
+                    }
+                    return;
+                }
+                Ok(SettlementAttemptOutcome::TerminalConflict { conflict, .. }) => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        ?conflict,
+                        "stopping verified community settlement retry after committed chain marker conflict"
+                    );
+                    if let Some(mut record) =
+                        task_node.community_verified_settlements.get_mut(&job_id)
+                    {
+                        record.retry_running = false;
+                    }
+                    prune_verified_settlement_job_best_effort(&task_node, job_id);
+                    return;
+                }
+                Ok(SettlementAttemptOutcome::PendingMempool(_)) => {}
+                Err(error) => {
+                    if let Some(mut record) =
+                        task_node.community_verified_settlements.get_mut(&job_id)
+                    {
+                        record.last_error = Some(error);
+                    }
+                }
             }
         }
     });
 }
 
-fn retain_verified_community_reward(
+fn build_verified_community_reward_payload(
     node: &NodeState,
     work_item: &WorkItem,
     assignment_epoch: Hash256,
     job_nonce: u64,
     result: &WorkResult,
     worker_attestation: &arc_types::Transaction,
-) -> Result<Hash256, String> {
+) -> Result<CommunityRewardApprovalPayload, String> {
     use arc_types::transaction::{CommunityInferenceRewardBody, WorkerInferenceCertificate};
 
     reward_approval_prerequisites(node).map_err(str::to_string)?;
     let worker = parse_hash256_hex(&result.worker_id, "worker_id")?;
-    require_community_reward_issuance_capacity(node, worker, node.validator_address)?;
     let job_id = parse_hash256_hex(&work_item.job_id, "job_id")?;
     let model_id = work_item
         .model_id
@@ -15120,7 +15523,7 @@ fn retain_verified_community_reward(
             "pending job metadata does not reproduce its assignment commitment".to_string(),
         );
     }
-    let payload = CommunityRewardApprovalPayload {
+    Ok(CommunityRewardApprovalPayload {
         output_tokens: None,
         coordinator_id: format!("0x{}", node.validator_address.to_hex()),
         reward,
@@ -15128,10 +15531,23 @@ fn retain_verified_community_reward(
         output: result.output.clone(),
         tokens_generated: result.tokens_generated,
         execution_profile: work_item.execution_profile.clone(),
-    };
+    })
+}
+
+fn retain_verified_community_reward_payload(
+    node: &NodeState,
+    payload: CommunityRewardApprovalPayload,
+    output_tokens: Option<Vec<u32>>,
+) -> Result<Hash256, String> {
+    let job_id = payload.reward.job_id;
+    require_community_reward_issuance_capacity(
+        node,
+        payload.reward.worker,
+        node.validator_address,
+    )?;
     retain_verified_settlement(node, payload)?;
     if let Some(mut record) = node.community_verified_settlements.get_mut(&job_id) {
-        record.output_tokens = result.output_tokens.clone();
+        record.output_tokens = output_tokens;
     }
     Ok(job_id)
 }
@@ -15144,7 +15560,7 @@ async fn submit_verified_community_reward(
     result: &WorkResult,
     worker_attestation: &arc_types::Transaction,
 ) -> Result<Value, String> {
-    let job_id = retain_verified_community_reward(
+    let payload = build_verified_community_reward_payload(
         node,
         work_item,
         assignment_epoch,
@@ -15152,20 +15568,43 @@ async fn submit_verified_community_reward(
         result,
         worker_attestation,
     )?;
-    match attempt_verified_community_reward(node, job_id).await {
-        Ok(settlement) => {
+    if let Some(committed) = reconcile_committed_community_reward(node, &payload.reward)? {
+        return Ok(committed.into_settlement());
+    }
+    let reward_snapshot = payload.reward.clone();
+    let job_id =
+        retain_verified_community_reward_payload(node, payload, result.output_tokens.clone())?;
+    match attempt_verified_community_reward_outcome(node, job_id).await {
+        Ok(SettlementAttemptOutcome::Mined(settlement)) => {
+            prune_verified_settlement_job_best_effort(node, job_id);
+            Ok(settlement)
+        }
+        Ok(SettlementAttemptOutcome::PendingMempool(settlement)) => {
             schedule_verified_settlement_retry(node, job_id);
             Ok(settlement)
         }
+        Ok(SettlementAttemptOutcome::TerminalConflict { settlement, .. }) => {
+            prune_verified_settlement_job_best_effort(node, job_id);
+            Ok(settlement)
+        }
         Err(error) => {
+            if let Some(committed) = reconcile_committed_community_reward(node, &reward_snapshot)? {
+                prune_verified_settlement_job_best_effort(node, job_id);
+                return Ok(committed.into_settlement());
+            }
             if let Some(mut record) = node.community_verified_settlements.get_mut(&job_id) {
                 record.last_error = Some(error);
             }
             schedule_verified_settlement_retry(node, job_id);
-            node.community_verified_settlements
-                .get(&job_id)
-                .map(|record| pending_settlement_value(node, &record))
-                .ok_or_else(|| "verified settlement retry state disappeared".to_string())
+            if let Some(record) = node.community_verified_settlements.get(&job_id) {
+                Ok(pending_settlement_value(node, &record))
+            } else if let Some(committed) =
+                reconcile_committed_community_reward(node, &reward_snapshot)?
+            {
+                Ok(committed.into_settlement())
+            } else {
+                Err("verified settlement retry state disappeared".to_string())
+            }
         }
     }
 }
@@ -15182,6 +15621,7 @@ enum EarlyRelease {
         settlement: Value,
         answer_release: Value,
     },
+    Resolved(Value),
     Inline {
         journal_error: Option<String>,
     },
@@ -15195,22 +15635,14 @@ struct UnpaidSettlements {
 }
 
 fn unpaid_verified_settlements(node: &NodeState, worker: Hash256) -> UnpaidSettlements {
-    use arc_types::transaction::CommunityInferenceRewardBody;
-
     let height = node.state.height();
-    let protocol_v3 = node.state.active_protocol_version().major == 3;
     let mut unpaid = UnpaidSettlements::default();
     for entry in node.community_verified_settlements.iter() {
         let reward = &entry.value().payload.reward;
         if reward.expires_at_height < height {
             continue;
         }
-        let job_marker = if protocol_v3 {
-            CommunityInferenceRewardBody::v3_marker_address(&reward.chain_domain, &reward.job_id)
-        } else {
-            CommunityInferenceRewardBody::marker_address(&reward.chain_domain, &reward.job_id)
-        };
-        if node.state.get_account(&job_marker).is_some() {
+        if committed_reward_marker_conflict(&node.state, reward).is_some() {
             continue;
         }
         unpaid.total += 1;
@@ -15267,11 +15699,29 @@ fn release_verified_community_reward(
     result: &WorkResult,
     worker_attestation: &arc_types::Transaction,
 ) -> EarlyRelease {
-    let Ok(worker) = parse_hash256_hex(&result.worker_id, "worker_id") else {
+    let Ok(payload) = build_verified_community_reward_payload(
+        node,
+        work_item,
+        assignment_epoch,
+        job_nonce,
+        result,
+        worker_attestation,
+    ) else {
         return EarlyRelease::Inline {
             journal_error: None,
         };
     };
+    match reconcile_committed_community_reward(node, &payload.reward) {
+        Ok(Some(committed)) => return EarlyRelease::Resolved(committed.into_settlement()),
+        Ok(None) => {}
+        Err(_) => {
+            return EarlyRelease::Inline {
+                journal_error: None,
+            };
+        }
+    }
+    let worker = payload.reward.worker;
+    let reward_snapshot = payload.reward.clone();
     let unpaid = unpaid_verified_settlements(node, worker);
     let above_high_water = unpaid.total >= VERIFIED_SETTLEMENT_RELEASE_HIGH_WATER;
     let was_above_high_water = node
@@ -15307,21 +15757,16 @@ fn release_verified_community_reward(
             journal_error: None,
         };
     }
-    let job_id = match retain_verified_community_reward(
-        node,
-        work_item,
-        assignment_epoch,
-        job_nonce,
-        result,
-        worker_attestation,
-    ) {
-        Ok(job_id) => job_id,
-        Err(error) => {
-            return EarlyRelease::Inline {
-                journal_error: Some(error),
-            };
-        }
-    };
+    let job_id =
+        match retain_verified_community_reward_payload(node, payload, result.output_tokens.clone())
+        {
+            Ok(job_id) => job_id,
+            Err(error) => {
+                return EarlyRelease::Inline {
+                    journal_error: Some(error),
+                };
+            }
+        };
     schedule_verified_settlement_retry(node, job_id);
     let Some((settlement, expires_at_height)) = node
         .community_verified_settlements
@@ -15333,11 +15778,18 @@ fn release_verified_community_reward(
             )
         })
     else {
-        tracing::error!(
-            job_id = %job_id,
-            "journaled settlement disappeared before release on verification"
-        );
-        return EarlyRelease::Failed("verified settlement retry state disappeared".to_string());
+        match reconcile_committed_community_reward(node, &reward_snapshot) {
+            Ok(Some(committed)) => return EarlyRelease::Resolved(committed.into_settlement()),
+            Ok(None) | Err(_) => {
+                tracing::error!(
+                    job_id = %job_id,
+                    "journaled settlement disappeared before release on verification"
+                );
+                return EarlyRelease::Failed(
+                    "verified settlement retry state disappeared".to_string(),
+                );
+            }
+        }
     };
     tracing::info!(
         job_id = %job_id,
@@ -15792,9 +16244,13 @@ pub async fn community_submit_work(
                 "verified job has different worker or output semantics".to_string(),
             ));
         }
-        let settlement = pending_settlement_value(&node, &record);
+        let (settlement, conflict) = resolve_retained_verified_settlement(&node, &record);
         drop(record);
-        schedule_verified_settlement_retry(&node, job_hash);
+        if conflict.is_some() {
+            prune_verified_settlement_job_best_effort(&node, job_hash);
+        } else {
+            schedule_verified_settlement_retry(&node, job_hash);
+        }
         return Ok(Json(json!({
             "ok": true,
             "idempotent_replay": true,
@@ -16003,6 +16459,7 @@ pub async fn community_submit_work(
                         answer_release = Some(release);
                         Ok(settlement)
                     }
+                    EarlyRelease::Resolved(settlement) => Ok(settlement),
                     EarlyRelease::Failed(reason) => Err(reason),
                     EarlyRelease::Inline { journal_error } => {
                         let inline = submit_verified_community_reward(
@@ -16461,10 +16918,14 @@ async fn community_reward_receipt(
             return Ok(Json(value));
         }
         if let Some(record) = node.community_verified_settlements.get(&job_id) {
-            let mut value = pending_settlement_value(&node, &record);
+            let (mut value, conflict) = resolve_retained_verified_settlement(&node, &record);
             value["previous_tx_hash"] = Value::String(format!("0x{}", tx_hash.to_hex()));
             drop(record);
-            schedule_verified_settlement_retry(&node, job_id);
+            if conflict.is_some() {
+                prune_verified_settlement_job_best_effort(&node, job_id);
+            } else {
+                schedule_verified_settlement_retry(&node, job_id);
+            }
             return Ok(Json(value));
         }
     }
@@ -16495,10 +16956,14 @@ async fn community_reward_job(
         )));
     }
     if let Some(record) = node.community_verified_settlements.get(&job_id) {
-        let pending = pending_settlement_value(&node, &record);
+        let (settlement, conflict) = resolve_retained_verified_settlement(&node, &record);
         drop(record);
-        schedule_verified_settlement_retry(&node, job_id);
-        return Ok(Json(pending));
+        if conflict.is_some() {
+            prune_verified_settlement_job_best_effort(&node, job_id);
+        } else {
+            schedule_verified_settlement_retry(&node, job_id);
+        }
+        return Ok(Json(settlement));
     }
     Err((
         StatusCode::NOT_FOUND,
@@ -17852,6 +18317,7 @@ mod tests {
     include!("rpc/community_routing_tests.rs");
     include!("rpc/teacher_forced_tests.rs");
     include!("rpc/worker_attestation_nonce_tests.rs");
+    include!("rpc/terminal_settlement_tests.rs");
     use super::*;
 
     #[cfg(unix)]
