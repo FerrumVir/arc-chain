@@ -330,7 +330,9 @@ mod unix_probe {
                 "retained probe process group {pgid} returned no members"
             )));
         }
-        if bytes >= buffer_bytes || bytes as usize % std::mem::size_of::<libc::pid_t>() != 0 {
+        if bytes >= buffer_bytes
+            || !(bytes as usize).is_multiple_of(std::mem::size_of::<libc::pid_t>())
+        {
             return Err(io::Error::other(
                 "probe process-group membership exceeds inspection bound",
             ));

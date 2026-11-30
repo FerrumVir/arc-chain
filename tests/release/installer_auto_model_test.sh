@@ -40,6 +40,50 @@ ACTIVE_TEST_PIDS=""
 NEW_SANDBOX=""
 SPAWNED_PID=""
 SPAWNED_WAITER_PID=""
+assert_only_readonly_systemctl_commands() {
+    local file="$1" message="$2" violations
+    violations="$(awk '
+        {
+            for (position = 1; position <= NF; position++) {
+                if ($position != "systemctl") continue
+                position++
+                while ($position == "--user" || $position == "--system") position++
+                if ($position != "is-active" && $position != "is-enabled" &&
+                    $position != "show" && $position != "show-environment") print NR ":" $0
+                break
+            }
+        }
+    ' "$file")" || return 1
+    if [ -n "$violations" ]; then
+        printf '%s\n%s\n' "$message" "$violations"
+        return 1
+    fi
+}
+
+readonly_systemctl_guard_rejects_mutations_without_matching_query_names() {
+    local sandbox command scope
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    printf '%s\n' \
+        'systemctl is-enabled --quiet arc-node.service' \
+        'systemctl --user is-active --quiet arc-node-update.timer' \
+        'systemctl --system show --property=MainPID --value arc-node.service' \
+        'systemctl show --property=Description restart' \
+        'systemctl --user show-environment' >"$sandbox/service.log"
+    assert_only_readonly_systemctl_commands "$sandbox/service.log" \
+        'read-only systemctl query was mistaken for a mutation' || return 1
+    for command in start restart stop enable disable daemon-reload reset-failed set-property unknown-command; do
+        for scope in system user; do
+            printf 'systemctl --%s %s arc-node.service\n' "$scope" "$command" >"$sandbox/service.log"
+            if assert_only_readonly_systemctl_commands "$sandbox/service.log" \
+                'reject mutating or unknown systemctl commands' >"$sandbox/guard.out" 2>&1; then
+                printf 'read-only service guard accepted systemctl --%s %s\n' "$scope" "$command"
+                return 1
+            fi
+        done
+    done
+}
+
 cleanup_sandboxes() {
     local sandbox test_pid
     for test_pid in $ACTIVE_TEST_PIDS; do
@@ -1142,7 +1186,7 @@ failed_retry_preserves_running_observer_and_health_rollback_restores_observer() 
         }
         assert_file_contains "$output" 'existing guarded observer service was left untouched' \
             "retry $fail_mode did not report preserving running observer" || return 1
-        assert_file_not_contains "$sandbox/service.log" '^systemctl( --user)? (stop|restart|disable|enable|start) ' \
+        assert_only_readonly_systemctl_commands "$sandbox/service.log" \
             "retry $fail_mode mutated the healthy running observer service" || return 1
         assert_equals "$key_before" "$(file_sha256 "$sandbox/arc/identity/validator-key.json")" \
             "retry $fail_mode mutated validator identity" || return 1
@@ -1494,7 +1538,7 @@ nonroot_and_root_system_service_hash_as_owner_preserve_partial_on_sudo_expiry_an
         printf 'sudo hashing failure deleted valid partial or published unverified model\n'
         return 1
     }
-    assert_file_not_contains "$sandbox/service.log" '(^|[[:space:]])systemctl[[:space:]].*(stop|restart|disable|enable|start)' \
+    assert_only_readonly_systemctl_commands "$sandbox/service.log" \
         'sudo hashing failure mutated healthy running system observer service' || return 1
     assert_file_contains "$arc_dir/worker-policy.conf" '^resolved_worker_mode=observer$' \
         'sudo hashing failure mutated worker-policy.conf' || return 1
@@ -1745,7 +1789,7 @@ system_user_unprivileged_auto_promotion_and_stopped_staging_never_escalates() {
             stop_reaped_sleep_pid "$pid2" "$waiter2"
             return 1
         }
-        assert_file_not_contains "$sandbox/service.log" '^systemctl .*(start|restart|stop|enable|disable|daemon-reload|reset-failed)' \
+        assert_only_readonly_systemctl_commands "$sandbox/service.log" \
             "system-user/$case_name invoked forbidden mutating systemctl call" || {
                 stop_reaped_sleep_pid "$pid1" "$waiter1"
                 stop_reaped_sleep_pid "$pid2" "$waiter2"
@@ -2144,7 +2188,7 @@ nonroot_system_service_reuses_private_cache_preserves_on_hash_failure_and_recove
         'sudo hash failure mutated existing provenance marker' || return 1
     assert_file_not_contains "$sandbox/curl.log" 'huggingface\.co' \
         'sudo hash failure on existing private cache triggered model download' || return 1
-    assert_file_not_contains "$sandbox/service.log" '(^|[[:space:]])systemctl[[:space:]].*(stop|restart|disable|enable|start)' \
+    assert_only_readonly_systemctl_commands "$sandbox/service.log" \
         'sudo hash failure on existing private cache mutated healthy observer service' || return 1
     assert_equals "$runner_before" "$(file_sha256 "$arc_dir/bin/run-arc-node")" \
         'sudo hash failure mutated run-arc-node' || return 1
@@ -2196,7 +2240,7 @@ nonroot_system_service_reuses_private_cache_preserves_on_hash_failure_and_recove
         'reconciled non-root --system-service shard did not no-op under private cache boundary' || return 1
     assert_file_not_contains "$sandbox/curl.log" 'huggingface\.co|/releases/download/' \
         'reconciled non-root --system-service no-op downloaded model or release assets' || return 1
-    assert_file_not_contains "$sandbox/service.log" '(^|[[:space:]])systemctl[[:space:]].*(stop|restart|disable|enable|start)' \
+    assert_only_readonly_systemctl_commands "$sandbox/service.log" \
         'reconciled non-root --system-service no-op restarted shard service' || return 1
 
     shard_runner_before="$(file_sha256 "$arc_dir/bin/run-arc-node")"
@@ -2224,7 +2268,7 @@ nonroot_system_service_reuses_private_cache_preserves_on_hash_failure_and_recove
         'transient sudo hash failure during shard upgrade altered worker-policy.conf' || return 1
     assert_file_not_contains "$sandbox/curl.log" 'huggingface\.co' \
         'transient sudo hash failure during shard upgrade triggered model download' || return 1
-    assert_file_not_contains "$sandbox/service.log" '(^|[[:space:]])systemctl[[:space:]].*(stop|restart|disable|enable|start)' \
+    assert_only_readonly_systemctl_commands "$sandbox/service.log" \
         'transient sudo hash failure during shard upgrade mutated running shard service' || return 1
 
     printf 'ARC_MOCK_MODEL_WRONG_HASH_V1\n' >"$managed_model"
@@ -2308,6 +2352,7 @@ nonroot_system_service_reuses_private_cache_preserves_on_hash_failure_and_recove
         'retry reusing user legacy model did not bind legacy model path' || return 1
 }
 
+run_test 'read-only systemctl guard recognizes complete query commands and rejects mutations and unknown verbs' readonly_systemctl_guard_rejects_mutations_without_matching_query_names
 run_test 'default enrollment cold download prepares verified canonical model before transaction and promotes shard' default_enrollment_cold_download_prepares_before_transaction_and_promotes_shard
 run_test 'legacy v1 and absent worker-policy.conf auto-enroll without inventing opt-out provenance' legacy_v1_and_absent_policy_auto_enroll_without_invented_opt_out
 run_test '--observer-only persists across updates and --enable-compute preserves saved explicit --model' observer_only_persists_across_updates_and_enable_compute_preserves_explicit_model

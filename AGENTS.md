@@ -419,6 +419,13 @@ ongoing work, and only actual fence release reopens preparation admission.
 Shutdown and manual stop drain without requiring owned model operations to
 acquire the node, settings or data-directory mutex. Native regressions hold
 those mutexes while proving drain completion and resumable partial preservation.
+Background model probes carry the original preparation flight's cancellation
+receivers through every await. Persistent activation changes check live shutdown,
+cancellation and update fencing after acquiring both settings and data-directory
+locks. The coordinator owns admitted synchronous commits until their writes and
+lock releases finish, so cancellation drain cannot return ahead of a settings
+write. A cancelled background flight returns to monitoring without starting a
+fresh verification or persisting a stale model selection.
 The release pins
 Singapore's verified coordinator identity, recovered domain and canonical model.
 Eligible desktop workers use partial shards; explicit compute opt-outs and

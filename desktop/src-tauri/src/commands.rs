@@ -1809,46 +1809,70 @@ fn node_config_eq(left: &NodeConfig, right: &NodeConfig) -> bool {
         && compute_default_notice_pending == &right.compute_default_notice_pending
 }
 
+#[derive(Clone, Debug)]
+enum PromotionPersistOutcome {
+    Promoted(NodeConfig),
+    SkippedBecauseStateChanged,
+    Cancelled,
+}
+
 async fn persist_promotion_if_still_consented_checked(
-    state: &AppState,
-    closing: bool,
+    ctx: &ModelPrepContext<'_>,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
     expected_snapshot: Option<&NodeConfig>,
     model_path: String,
-) -> Result<Option<NodeConfig>, String> {
-    require_settings_owner_with_closing(state, closing).await?;
-    if let Some(reason) = update_fence_admission_block(state) {
+) -> Result<PromotionPersistOutcome, String> {
+    if let Some(reason) = closing_block() {
         return Err(reason);
     }
-    let mut store = state.store.lock().await;
-    if let Some(reason) = update_fence_admission_block(state) {
+    if let Some(reason) = update_fence_admission_block(ctx.state) {
         return Err(reason);
     }
-    let Some(latest) = store.config.as_ref().cloned() else {
-        return Ok(None);
-    };
-    if !compute_contribution_enabled(&latest) {
-        return Ok(None);
+    if ctx.is_cancelled() {
+        return Ok(PromotionPersistOutcome::Cancelled);
     }
-    if let Some(expected) = expected_snapshot {
-        if !node_config_eq(expected, &latest) {
-            return Ok(None);
+    require_settings_owner_with_closing(ctx.state, closing_block().is_some()).await?;
+    let (commit_guard, outcome) = {
+        let mut store = ctx.state.store.lock().await;
+        let data_dir = ctx.state.data_dir.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
         }
-    }
-    let mut promoted = NodeConfig {
-        role: "worker".into(),
-        model_path: Some(model_path),
-        compute_consent: Some(true),
-        ..latest
+        if let Some(reason) = update_fence_admission_block(ctx.state) {
+            return Err(reason);
+        }
+        let Some(commit_guard) = ctx.try_begin_sync_commit(closing_block)? else {
+            return Ok(PromotionPersistOutcome::Cancelled);
+        };
+        let outcome = if let Some(latest) = store.config.as_ref().cloned() {
+            if !compute_contribution_enabled(&latest)
+                || expected_snapshot.is_some_and(|expected| !node_config_eq(expected, &latest))
+            {
+                Ok(PromotionPersistOutcome::SkippedBecauseStateChanged)
+            } else {
+                let mut promoted = NodeConfig {
+                    role: "worker".into(),
+                    model_path: Some(model_path),
+                    compute_consent: Some(true),
+                    ..latest
+                };
+                preserve_authoritative_data_dir(&mut promoted, store.config.as_ref());
+                let previous = store.config.replace(promoted.clone());
+                if let Err(error) = store.save_to(data_dir.as_path()) {
+                    store.config = previous;
+                    Err(map_err(error))
+                } else {
+                    clear_legacy_question_best_effort(data_dir.as_path());
+                    Ok(PromotionPersistOutcome::Promoted(promoted))
+                }
+            }
+        } else {
+            Ok(PromotionPersistOutcome::SkippedBecauseStateChanged)
+        };
+        (commit_guard, outcome)
     };
-    preserve_authoritative_data_dir(&mut promoted, store.config.as_ref());
-    let previous = store.config.replace(promoted.clone());
-    let dir = state.data_dir.lock().await.clone();
-    if let Err(error) = store.save_to(&dir) {
-        store.config = previous;
-        return Err(map_err(error));
-    }
-    clear_legacy_question_best_effort(&dir);
-    Ok(Some(promoted))
+    drop(commit_guard);
+    outcome
 }
 
 #[cfg(test)]
@@ -1856,7 +1880,21 @@ async fn persist_promotion_if_still_consented(
     state: &AppState,
     model_path: String,
 ) -> Result<Option<NodeConfig>, String> {
-    persist_promotion_if_still_consented_checked(state, false, None, model_path).await
+    let coordinator = ModelVerificationCoordinator::new();
+    let cancel_watch = state.startup_retry_cancel.subscribe();
+    let ctx = ModelPrepContext {
+        state,
+        coordinator: &coordinator,
+        ram_gb: 32,
+        logical_cores: 16,
+        cancel_watch: &cancel_watch,
+        coord_cancel: coordinator.subscribe_cancel(),
+    };
+    match persist_promotion_if_still_consented_checked(&ctx, &|| None, None, model_path).await? {
+        PromotionPersistOutcome::Promoted(promoted) => Ok(Some(promoted)),
+        PromotionPersistOutcome::SkippedBecauseStateChanged
+        | PromotionPersistOutcome::Cancelled => Ok(None),
+    }
 }
 
 fn withdraw_compute_consent(config: &mut NodeConfig) {
@@ -2228,6 +2266,42 @@ impl ModelVerificationCoordinator {
         result
     }
 
+    fn try_begin_sync_commit(
+        &self,
+        cancel_watch: &tokio::sync::watch::Receiver<()>,
+        coord_cancel: &tokio::sync::watch::Receiver<u64>,
+        update_fence: Option<&UpdateFenceGate>,
+        closing_block: &(impl Fn() -> Option<String> + Sync),
+    ) -> Result<Option<OwnedOperationGuard>, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
+        if let Some(reason) = update_fence.and_then(UpdateFenceGate::block_reason) {
+            return Err(reason);
+        }
+        if cancel_watch.has_changed().unwrap_or(true) || coord_cancel.has_changed().unwrap_or(true)
+        {
+            return Ok(None);
+        }
+        state.next_operation_id = state.next_operation_id.wrapping_add(1);
+        let id = state.next_operation_id;
+        let (op_cancel_tx, _op_cancel_rx) = tokio::sync::watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        state.active_operations.insert(
+            id,
+            ActiveOwnedOperation {
+                cancel: std::sync::Arc::new(op_cancel_tx),
+                done: done_rx,
+            },
+        );
+        Ok(Some(OwnedOperationGuard {
+            state: std::sync::Arc::clone(&self.state),
+            id,
+            done: done_tx,
+        }))
+    }
+
     #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).active
@@ -2436,56 +2510,103 @@ fn recover_startup_activation_persist_block_after_explicit_save(
     coordinator.clear_startup_activation_persist_block_and_arm(pending);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupActivationRetryOutcome {
+    NotBlocked,
+    Recovered,
+    Cancelled,
+}
+
 async fn retry_startup_activation_if_blocked_with(
-    state: &AppState,
-    coordinator: &ModelVerificationCoordinator,
+    ctx: &ModelPrepContext<'_>,
     home: &Path,
-    ram_gb: u64,
-    logical_cores: u32,
-    closing: bool,
-) -> Result<bool, String> {
-    if !coordinator.is_startup_activation_persist_blocked() {
-        return Ok(false);
-    }
-    if let Some(reason) = update_fence_block(state).await {
-        return Err(reason);
-    }
-    require_settings_owner_with_closing(state, closing).await?;
-    let mut store = state.store.lock().await;
-    if let Some(reason) = update_fence_admission_block(state) {
-        return Err(reason);
-    }
-    let dir = state.data_dir.lock().await.clone();
-    if !coordinator.is_startup_activation_persist_blocked() {
-        return Ok(false);
-    }
-    let activation = crate::legacy_upgrade::activate_existing_install_at_startup(
-        &mut store,
-        &dir,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
+) -> Result<StartupActivationRetryOutcome, String> {
+    retry_startup_activation_if_blocked_with_awake(
+        ctx,
         home,
-        ram_gb,
-        logical_cores,
-    );
-    if let Some(error) = activation.persist_error {
-        coordinator.block_for_startup_activation_persist_failure();
-        return Err(map_err(error));
+        closing_block,
+        crate::sharing_awake::set_enabled,
+    )
+    .await
+}
+
+async fn retry_startup_activation_if_blocked_with_awake(
+    ctx: &ModelPrepContext<'_>,
+    home: &Path,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
+    set_sharing_awake: impl FnOnce(bool),
+) -> Result<StartupActivationRetryOutcome, String> {
+    if !ctx.coordinator.is_startup_activation_persist_blocked() {
+        return Ok(StartupActivationRetryOutcome::NotBlocked);
     }
-    if let Some(error) = activation.cleanup_error {
-        tracing::warn!(
-            %error,
-            "could not clear obsolete legacy compute question record during activation retry"
-        );
+    if let Some(reason) = closing_block() {
+        return Err(reason);
     }
-    coordinator
-        .clear_startup_activation_persist_block_and_arm(activation.pending_model_verification);
-    if let Some(config) = store.config.as_ref() {
-        crate::sharing_awake::set_enabled(
-            !closing
-                && config.keep_awake_while_sharing == Some(true)
-                && compute_contribution_enabled(config),
-        );
+    if let Some(reason) = update_fence_block(ctx.state).await {
+        return Err(reason);
     }
-    Ok(true)
+    if ctx.is_cancelled() {
+        return Ok(StartupActivationRetryOutcome::Cancelled);
+    }
+    require_settings_owner_with_closing(ctx.state, closing_block().is_some()).await?;
+    let (commit_guard, awake_wanted, outcome) = {
+        let mut store = ctx.state.store.lock().await;
+        let data_dir = ctx.state.data_dir.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
+        if let Some(reason) = update_fence_admission_block(ctx.state) {
+            return Err(reason);
+        }
+        let Some(commit_guard) = ctx.try_begin_sync_commit(closing_block)? else {
+            return Ok(StartupActivationRetryOutcome::Cancelled);
+        };
+        if !ctx.coordinator.is_startup_activation_persist_blocked() {
+            (
+                commit_guard,
+                None,
+                Ok(StartupActivationRetryOutcome::NotBlocked),
+            )
+        } else {
+            let activation = crate::legacy_upgrade::activate_existing_install_at_startup(
+                &mut store,
+                data_dir.as_path(),
+                home,
+                ctx.ram_gb,
+                ctx.logical_cores,
+            );
+            if let Some(error) = activation.persist_error {
+                ctx.coordinator
+                    .block_for_startup_activation_persist_failure();
+                (commit_guard, None, Err(map_err(error)))
+            } else {
+                if let Some(error) = activation.cleanup_error {
+                    tracing::warn!(
+                        %error,
+                        "could not clear obsolete legacy compute question record during activation retry"
+                    );
+                }
+                let pending = activation.pending_model_verification;
+                ctx.coordinator
+                    .clear_startup_activation_persist_block_and_arm(pending);
+                let awake_wanted = store.config.as_ref().map(|config| {
+                    config.keep_awake_while_sharing == Some(true)
+                        && compute_contribution_enabled(config)
+                });
+                (
+                    commit_guard,
+                    awake_wanted,
+                    Ok(StartupActivationRetryOutcome::Recovered),
+                )
+            }
+        }
+    };
+    if let Some(wanted) = awake_wanted {
+        set_sharing_awake(closing_block().is_none() && wanted);
+    }
+    drop(commit_guard);
+    outcome
 }
 
 fn effective_launch_config_for_pending_verification_with(
@@ -2586,6 +2707,19 @@ impl ModelPrepContext<'_> {
     fn update_fence_gate(&self) -> UpdateFenceGate {
         update_fence_gate_for(self.state)
     }
+
+    fn try_begin_sync_commit(
+        &self,
+        closing_block: &(impl Fn() -> Option<String> + Sync),
+    ) -> Result<Option<OwnedOperationGuard>, String> {
+        let update_gate = self.update_fence_gate();
+        self.coordinator.try_begin_sync_commit(
+            self.cancel_watch,
+            &self.coord_cancel,
+            Some(&update_gate),
+            closing_block,
+        )
+    }
 }
 
 async fn reconcile_pending_model_verification_with<VerifyFn>(
@@ -2613,7 +2747,17 @@ where
     if ctx.is_cancelled() {
         return Ok(PendingVerificationDecision::Cancelled);
     }
-    let Some(snapshot) = ctx.state.store.lock().await.config.clone() else {
+    let snapshot = ctx.state.store.lock().await.config.clone();
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if let Some(reason) = update_fence_admission_block(ctx.state) {
+        return Err(reason);
+    }
+    if ctx.is_cancelled() {
+        return Ok(PendingVerificationDecision::Cancelled);
+    }
+    let Some(snapshot) = snapshot else {
         ctx.coordinator.clear_pending_if(&pending);
         return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
     };
@@ -2669,92 +2813,103 @@ where
         return Ok(PendingVerificationDecision::Cancelled);
     }
     require_settings_owner_with_closing(ctx.state, closing_block().is_some()).await?;
-    let mut store = ctx.state.store.lock().await;
-    if let Some(reason) = closing_block() {
-        return Err(reason);
-    }
-    if let Some(reason) = update_fence_admission_block(ctx.state) {
-        return Err(reason);
-    }
-    if ctx.is_cancelled() {
-        return Ok(PendingVerificationDecision::Cancelled);
-    }
-    let Some(latest) = store.config.as_ref().cloned() else {
-        ctx.coordinator.clear_pending_if(&pending);
-        return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
-    };
-    if !compute_contribution_enabled(&latest) || !node_config_eq(&snapshot, &latest) {
-        if !compute_contribution_enabled(&latest) {
-            ctx.coordinator.clear_pending_if(&pending);
+    let (commit_guard, decision) = {
+        let mut store = ctx.state.store.lock().await;
+        let data_dir = ctx.state.data_dir.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
         }
-        return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
-    }
-
-    match (&pending, outcome) {
-        (
-            crate::legacy_upgrade::PendingModelVerification::SavedSelection { .. },
-            ModelVerifyOutcome::Verified,
-        ) => {
-            ctx.coordinator.clear_pending_if(&pending);
-            Ok(PendingVerificationDecision::KeepVerifiedSelection(latest))
+        if let Some(reason) = update_fence_admission_block(ctx.state) {
+            return Err(reason);
         }
-        (
-            crate::legacy_upgrade::PendingModelVerification::SavedSelection { .. },
-            ModelVerifyOutcome::Invalid,
-        ) => {
-            let mut updated = latest;
-            updated.role = "observer".into();
-            updated.model_path = None;
-            updated.compute_consent = Some(true);
-            if updated.worker_threads.is_none() {
-                updated.worker_threads = Some(default_worker_threads(ctx.logical_cores));
+        let Some(commit_guard) = ctx.try_begin_sync_commit(closing_block)? else {
+            return Ok(PendingVerificationDecision::Cancelled);
+        };
+        let decision = match store.config.as_ref().cloned() {
+            None => {
+                ctx.coordinator.clear_pending_if(&pending);
+                Ok(PendingVerificationDecision::SkippedBecauseStateChanged)
             }
-            updated.compute_default_notice_pending = true;
-            preserve_authoritative_data_dir(&mut updated, store.config.as_ref());
-            let previous = store.config.replace(updated);
-            let dir = ctx.state.data_dir.lock().await.clone();
-            if let Err(error) = store.save_to(&dir) {
-                store.config = previous;
-                return Err(map_err(error));
+            Some(latest)
+                if !compute_contribution_enabled(&latest)
+                    || !node_config_eq(&snapshot, &latest) =>
+            {
+                if !compute_contribution_enabled(&latest) {
+                    ctx.coordinator.clear_pending_if(&pending);
+                }
+                Ok(PendingVerificationDecision::SkippedBecauseStateChanged)
             }
-            ctx.coordinator.clear_pending_if(&pending);
-            Ok(PendingVerificationDecision::FallbackToPinnedDownload)
-        }
-        (
-            crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
-                candidate_path,
+            Some(latest) => match (&pending, outcome) {
+                (
+                    crate::legacy_upgrade::PendingModelVerification::SavedSelection { .. },
+                    ModelVerifyOutcome::Verified,
+                ) => {
+                    ctx.coordinator.clear_pending_if(&pending);
+                    Ok(PendingVerificationDecision::KeepVerifiedSelection(latest))
+                }
+                (
+                    crate::legacy_upgrade::PendingModelVerification::SavedSelection { .. },
+                    ModelVerifyOutcome::Invalid,
+                ) => {
+                    let mut updated = latest;
+                    updated.role = "observer".into();
+                    updated.model_path = None;
+                    updated.compute_consent = Some(true);
+                    if updated.worker_threads.is_none() {
+                        updated.worker_threads = Some(default_worker_threads(ctx.logical_cores));
+                    }
+                    updated.compute_default_notice_pending = true;
+                    preserve_authoritative_data_dir(&mut updated, store.config.as_ref());
+                    let previous = store.config.replace(updated);
+                    if let Err(error) = store.save_to(data_dir.as_path()) {
+                        store.config = previous;
+                        Err(map_err(error))
+                    } else {
+                        ctx.coordinator.clear_pending_if(&pending);
+                        Ok(PendingVerificationDecision::FallbackToPinnedDownload)
+                    }
+                }
+                (
+                    crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
+                        candidate_path,
+                    },
+                    ModelVerifyOutcome::Verified,
+                ) => {
+                    let mut updated = latest;
+                    updated.role = "worker".into();
+                    updated.model_path = Some(candidate_path.to_string_lossy().into_owned());
+                    updated.compute_consent = Some(true);
+                    updated.compute_default_notice_pending = false;
+                    preserve_authoritative_data_dir(&mut updated, store.config.as_ref());
+                    let previous = store.config.replace(updated.clone());
+                    if let Err(error) = store.save_to(data_dir.as_path()) {
+                        store.config = previous;
+                        Err(map_err(error))
+                    } else {
+                        clear_legacy_question_best_effort(data_dir.as_path());
+                        ctx.coordinator.clear_pending_if(&pending);
+                        Ok(PendingVerificationDecision::RestoredLegacyCandidate(
+                            updated,
+                        ))
+                    }
+                }
+                (
+                    crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
+                        ..
+                    },
+                    ModelVerifyOutcome::Invalid,
+                ) => {
+                    clear_legacy_question_best_effort(data_dir.as_path());
+                    ctx.coordinator.clear_pending_if(&pending);
+                    Ok(PendingVerificationDecision::FallbackToPinnedDownload)
+                }
+                (_, ModelVerifyOutcome::Cancelled) => Ok(PendingVerificationDecision::Cancelled),
             },
-            ModelVerifyOutcome::Verified,
-        ) => {
-            let mut updated = latest;
-            updated.role = "worker".into();
-            updated.model_path = Some(candidate_path.to_string_lossy().into_owned());
-            updated.compute_consent = Some(true);
-            updated.compute_default_notice_pending = false;
-            preserve_authoritative_data_dir(&mut updated, store.config.as_ref());
-            let previous = store.config.replace(updated.clone());
-            let dir = ctx.state.data_dir.lock().await.clone();
-            if let Err(error) = store.save_to(&dir) {
-                store.config = previous;
-                return Err(map_err(error));
-            }
-            clear_legacy_question_best_effort(&dir);
-            ctx.coordinator.clear_pending_if(&pending);
-            Ok(PendingVerificationDecision::RestoredLegacyCandidate(
-                updated,
-            ))
-        }
-        (
-            crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate { .. },
-            ModelVerifyOutcome::Invalid,
-        ) => {
-            let dir = ctx.state.data_dir.lock().await.clone();
-            clear_legacy_question_best_effort(&dir);
-            ctx.coordinator.clear_pending_if(&pending);
-            Ok(PendingVerificationDecision::FallbackToPinnedDownload)
-        }
-        (_, ModelVerifyOutcome::Cancelled) => Ok(PendingVerificationDecision::Cancelled),
-    }
+        };
+        (commit_guard, decision)
+    };
+    drop(commit_guard);
+    decision
 }
 
 async fn reconcile_startup_model_prep_with<VerifyFn, FallbackFn, FallbackFut>(
@@ -2809,6 +2964,15 @@ where
         return Ok(StartupModelPrepOutcome::Cancelled);
     }
     let config_snapshot = current_config(ctx.state).await;
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if let Some(reason) = update_fence_admission_block(ctx.state) {
+        return Err(reason);
+    }
+    if ctx.is_cancelled() {
+        return Ok(StartupModelPrepOutcome::Cancelled);
+    }
     let tier = tier_for_ram_gb(ctx.ram_gb);
     match promotion_need(&config_snapshot, ctx.ram_gb) {
         PromotionNeed::NoConsent => return Err(COMPUTE_CONSENT_REQUIRED.to_string()),
@@ -2838,17 +3002,22 @@ where
     if ctx.is_cancelled() {
         return Ok(StartupModelPrepOutcome::Cancelled);
     }
-    let Some(promoted) = persist_promotion_if_still_consented_checked(
-        ctx.state,
-        closing_block().is_some(),
+    match persist_promotion_if_still_consented_checked(
+        ctx,
+        closing_block,
         Some(&config_snapshot),
         model_path,
     )
     .await?
-    else {
-        return Ok(StartupModelPrepOutcome::SkippedBecauseStateChanged);
-    };
-    Ok(StartupModelPrepOutcome::PromotedFromFallback(promoted))
+    {
+        PromotionPersistOutcome::Promoted(promoted) => {
+            Ok(StartupModelPrepOutcome::PromotedFromFallback(promoted))
+        }
+        PromotionPersistOutcome::SkippedBecauseStateChanged => {
+            Ok(StartupModelPrepOutcome::SkippedBecauseStateChanged)
+        }
+        PromotionPersistOutcome::Cancelled => Ok(StartupModelPrepOutcome::Cancelled),
+    }
 }
 
 async fn finalize_startup_model_prep_with<RestartFn, RestartFut>(
@@ -2963,30 +3132,18 @@ async fn promote_consented_install_once_with_gate(
     if let Some(reason) = update_fence_block(state).await {
         return Err(reason);
     }
+    let cancel_watch = state.startup_retry_cancel.subscribe();
+    let coord_cancel = global_model_verification().subscribe_cancel();
+    let fallback_coord_cancel = coord_cancel.clone();
+    let fallback_update_gate = update_fence_gate_for(state);
+    let closing_block = || launch_or_update_block_for_app(app, state);
     let (ram_gb, logical_cores) = tokio::task::spawn_blocking(|| {
         let hw = cached_hardware();
         (hw.ram_gb, hw.cpu_cores)
     })
     .await
     .map_err(map_err)?;
-    if global_model_verification().is_startup_activation_persist_blocked() {
-        retry_startup_activation_if_blocked_with(
-            state,
-            global_model_verification(),
-            &paths::home_dir(),
-            ram_gb,
-            logical_cores,
-            crate::app_shutdown::is_shutdown_active(app),
-        )
-        .await?;
-    }
     let tier = tier_for_ram_gb(ram_gb);
-    let cancel_watch = state.startup_retry_cancel.subscribe();
-    let coord_cancel = global_model_verification().subscribe_cancel();
-    let fallback_coord_cancel = coord_cancel.clone();
-    let update_gate = update_fence_gate_for(state);
-    let fallback_update_gate = update_gate.clone();
-    let closing_block = || launch_or_update_block_for_app(app, state);
     let ctx = ModelPrepContext {
         state,
         coordinator: global_model_verification(),
@@ -2995,6 +3152,15 @@ async fn promote_consented_install_once_with_gate(
         cancel_watch: &cancel_watch,
         coord_cancel,
     };
+    if ctx.coordinator.is_startup_activation_persist_blocked()
+        && matches!(
+            retry_startup_activation_if_blocked_with(&ctx, &paths::home_dir(), &closing_block)
+                .await?,
+            StartupActivationRetryOutcome::Cancelled
+        )
+    {
+        return Err(PROMOTION_INTERRUPTED.to_string());
+    }
     let prep = reconcile_startup_model_prep_with(
         &ctx,
         &closing_block,
@@ -3024,6 +3190,14 @@ async fn promote_consented_install_once_with_gate(
                 }
                 if enforce_background_gate {
                     let disk_space_needed = background_download_space_needed(tier).await;
+                    if let Some(reason) = closing_inner() {
+                        return Err(reason);
+                    }
+                    if cancel_watch.has_changed().unwrap_or(true)
+                        || coord_cancel.has_changed().unwrap_or(true)
+                    {
+                        return Ok(FallbackModelResult::Cancelled);
+                    }
                     if let Some(reason) = startup_promotion_skip_reason(
                         &cfg,
                         &crate::background_promotion::SystemConditions,
@@ -3176,51 +3350,116 @@ fn diagnostic_cached_model_metadata_probe(
     CachedModelProbe::Absent
 }
 
-async fn cached_model_verified_for_tier_owned(
-    app: &AppHandle,
-    state: &AppState,
+async fn cached_model_verified_for_tier_with<VerifyFn>(
+    ctx: &ModelPrepContext<'_>,
+    home: &Path,
     tier: &str,
-) -> CachedModelProbe {
-    let cancel_watch = state.startup_retry_cancel.subscribe();
-    let coord_cancel = global_model_verification().subscribe_cancel();
-    let update_gate = update_fence_gate_for(state);
-    let closing_block = || launch_or_update_block_for_app(app, state);
-    if closing_block().is_some() || update_fence_block(state).await.is_some() {
+    closing_block: &(impl Fn() -> Option<String> + Sync),
+    verify_candidate: VerifyFn,
+) -> CachedModelProbe
+where
+    VerifyFn: Fn(
+            PathBuf,
+            &'static ModelTierSpec,
+            &VerificationCancelHandle,
+        ) -> Result<ModelVerifyOutcome, String>
+        + Send
+        + Sync
+        + 'static,
+{
+    let update_gate = ctx.update_fence_gate();
+    if closing_block().is_some()
+        || ctx.is_cancelled()
+        || update_fence_admission_block(ctx.state).is_some()
+    {
         return CachedModelProbe::Aborted;
     }
+    if update_fence_block(ctx.state).await.is_some()
+        || closing_block().is_some()
+        || ctx.is_cancelled()
+    {
+        return CachedModelProbe::Aborted;
+    }
+    let verify_candidate = std::sync::Arc::new(verify_candidate);
     if let Some(crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
         candidate_path,
-    }) = global_model_verification().pending()
+    }) = ctx.coordinator.pending()
     {
-        match global_model_verification()
+        if let Some(spec) = tier_spec("standard") {
+            let verify_fn = std::sync::Arc::clone(&verify_candidate);
+            match ctx
+                .coordinator
+                .run_blocking_verification_with_cancel(
+                    ctx.cancel_watch,
+                    &ctx.coord_cancel,
+                    Some(&update_gate),
+                    closing_block,
+                    move |cancel| verify_fn(candidate_path, spec, cancel),
+                )
+                .await
+            {
+                Ok(ModelVerifyOutcome::Verified) => return CachedModelProbe::Available,
+                Ok(ModelVerifyOutcome::Invalid) => {}
+                Ok(ModelVerifyOutcome::Cancelled) | Err(_) => return CachedModelProbe::Aborted,
+            }
+        }
+    }
+    let Some(spec) = tier_spec(tier) else {
+        return CachedModelProbe::Absent;
+    };
+    for candidate in existing_model_candidates_for_tier(tier, home) {
+        if closing_block().is_some()
+            || ctx.is_cancelled()
+            || update_fence_admission_block(ctx.state).is_some()
+        {
+            return CachedModelProbe::Aborted;
+        }
+        let verify_fn = std::sync::Arc::clone(&verify_candidate);
+        match ctx
+            .coordinator
             .run_blocking_verification_with_cancel(
-                &cancel_watch,
-                &coord_cancel,
+                ctx.cancel_watch,
+                &ctx.coord_cancel,
                 Some(&update_gate),
-                &closing_block,
-                move |cancel| verify_pinned_standard_model_cancellable(candidate_path, cancel),
+                closing_block,
+                move |cancel| verify_fn(candidate, spec, cancel),
             )
             .await
         {
             Ok(ModelVerifyOutcome::Verified) => return CachedModelProbe::Available,
-            Ok(ModelVerifyOutcome::Invalid) => {}
+            Ok(ModelVerifyOutcome::Invalid) => continue,
             Ok(ModelVerifyOutcome::Cancelled) | Err(_) => return CachedModelProbe::Aborted,
         }
     }
-    match existing_model_for_tier_owned_with_cancel(
-        tier,
-        global_model_verification(),
-        &cancel_watch,
-        &coord_cancel,
-        Some(&update_gate),
-        &closing_block,
-    )
-    .await
+    if closing_block().is_some()
+        || ctx.is_cancelled()
+        || update_fence_admission_block(ctx.state).is_some()
     {
-        Ok(ExistingModelLookup::Found(_)) => CachedModelProbe::Available,
-        Ok(ExistingModelLookup::NotFound) => CachedModelProbe::Absent,
-        Ok(ExistingModelLookup::Cancelled) | Err(_) => CachedModelProbe::Aborted,
+        return CachedModelProbe::Aborted;
     }
+    CachedModelProbe::Absent
+}
+
+async fn cached_model_verified_for_tier_owned(
+    ctx: &ModelPrepContext<'_>,
+    home: &Path,
+    tier: &str,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
+) -> CachedModelProbe {
+    cached_model_verified_for_tier_with(ctx, home, tier, closing_block, |path, spec, cancel| {
+        match verify_model_file_cancellable(&path, spec, || cancel.is_cancelled()) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                tracing::warn!(
+                    path = %paths::display_with_home_redacted(&path),
+                    %error,
+                    "could not inspect cached model candidate; skipping"
+                );
+                Ok(ModelVerifyOutcome::Invalid)
+            }
+        }
+    })
+    .await
 }
 
 pub(crate) async fn promote_consented_install_on_startup(app: &AppHandle, state: &AppState) {
@@ -7881,7 +8120,6 @@ async fn background_download_space_needed(tier: &str) -> Option<u64> {
 
 #[derive(Clone, Copy, Debug)]
 struct BackgroundFactsState {
-    closing: bool,
     update_fenced: bool,
     running_as_observer: bool,
     diagnostic_only: bool,
@@ -7902,6 +8140,7 @@ async fn background_promotion_facts_with<CachedFn, CachedFut, DiskFn, DiskFut>(
     ctx: &ModelPrepContext<'_>,
     home: &Path,
     facts_state: BackgroundFactsState,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
     cached_model_probe_for: CachedFn,
     disk_space_needed_for: DiskFn,
 ) -> crate::background_promotion::PromotionFacts
@@ -7911,10 +8150,13 @@ where
     DiskFn: FnOnce(&'static str) -> DiskFut,
     DiskFut: std::future::Future<Output = Option<u64>>,
 {
-    if facts_state.closing
-        || facts_state.update_fenced
-        || update_fence_admission_block(ctx.state).is_some()
-    {
+    let should_monitor = || {
+        facts_state.update_fenced
+            || closing_block().is_some()
+            || ctx.is_cancelled()
+            || update_fence_admission_block(ctx.state).is_some()
+    };
+    if should_monitor() {
         return background_monitor_facts();
     }
     if ctx.coordinator.is_startup_activation_persist_blocked() {
@@ -7928,51 +8170,55 @@ where
                 disk_space_needed: None,
             };
         }
-        if let Err(error) = retry_startup_activation_if_blocked_with(
-            ctx.state,
-            ctx.coordinator,
-            home,
-            ctx.ram_gb,
-            ctx.logical_cores,
-            facts_state.closing,
-        )
-        .await
-        {
-            tracing::warn!(
-                %error,
-                "startup compute activation persistence still blocked; keeping promotion inactive"
-            );
-            return crate::background_promotion::PromotionFacts {
-                need: PromotionNeed::NoConsent,
-                model_unavailable: false,
-                model_fits: false,
-                running_as_observer: facts_state.running_as_observer,
-                cached_model_ready: false,
-                disk_space_needed: None,
-            };
+        match retry_startup_activation_if_blocked_with(ctx, home, closing_block).await {
+            Ok(StartupActivationRetryOutcome::Cancelled) => return background_monitor_facts(),
+            Ok(
+                StartupActivationRetryOutcome::NotBlocked
+                | StartupActivationRetryOutcome::Recovered,
+            ) => {}
+            Err(error) => {
+                if should_monitor() {
+                    return background_monitor_facts();
+                }
+                tracing::warn!(
+                    %error,
+                    "startup compute activation persistence still blocked; keeping promotion inactive"
+                );
+                return crate::background_promotion::PromotionFacts {
+                    need: PromotionNeed::NoConsent,
+                    model_unavailable: false,
+                    model_fits: false,
+                    running_as_observer: facts_state.running_as_observer,
+                    cached_model_ready: false,
+                    disk_space_needed: None,
+                };
+            }
         }
     }
-    if update_fence_admission_block(ctx.state).is_some() {
+    if should_monitor() {
         return background_monitor_facts();
     }
     let config = current_config(ctx.state).await;
+    if should_monitor() {
+        return background_monitor_facts();
+    }
     let need = promotion_need(&config, ctx.ram_gb);
     let tier = tier_for_ram_gb(ctx.ram_gb);
     let model_unavailable = need == PromotionNeed::Ready
         && crate::node_manager::configured_model_unavailable(&config).is_some();
     let wants_download = need == PromotionNeed::Promote || model_unavailable;
     let mut disk_space_needed = if wants_download {
-        if update_fence_admission_block(ctx.state).is_some() {
+        if should_monitor() {
             return background_monitor_facts();
         }
         disk_space_needed_for(tier).await
     } else {
         None
     };
+    if should_monitor() {
+        return background_monitor_facts();
+    }
     let cached_model_ready = if wants_download {
-        if update_fence_admission_block(ctx.state).is_some() {
-            return background_monitor_facts();
-        }
         match cached_model_probe_for(tier, disk_space_needed).await {
             CachedModelProbe::Available => {
                 disk_space_needed = None;
@@ -7984,7 +8230,7 @@ where
     } else {
         false
     };
-    if update_fence_admission_block(ctx.state).is_some() {
+    if should_monitor() {
         return background_monitor_facts();
     }
     crate::background_promotion::PromotionFacts {
@@ -8027,30 +8273,34 @@ impl BackgroundPromotionEnv<'_> {
 
 impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
     async fn facts(&self) -> crate::background_promotion::PromotionFacts {
+        let cancel_watch = self.state.startup_retry_cancel.subscribe();
+        let coord_cancel = global_model_verification().subscribe_cancel();
         let (ram_gb, logical_cores, running_as_observer, update_fenced) =
             self.snapshot_facts_inputs().await;
-        let cancel_watch = self.state.startup_retry_cancel.subscribe();
         let ctx = ModelPrepContext {
             state: self.state,
             coordinator: global_model_verification(),
             ram_gb,
             logical_cores,
             cancel_watch: &cancel_watch,
-            coord_cancel: global_model_verification().subscribe_cancel(),
+            coord_cancel,
         };
         let home = paths::home_dir();
-        let closing = crate::app_shutdown::is_shutdown_active(self.app);
+        let closing_block = || crate::app_shutdown::launch_block_for_app(self.app);
         let facts_state = BackgroundFactsState {
-            closing,
             update_fenced,
             running_as_observer,
             diagnostic_only: false,
         };
+        let ctx_ref = &ctx;
+        let home_ref = home.as_path();
+        let closing_ref = &closing_block;
         background_promotion_facts_with(
-            &ctx,
-            &home,
+            ctx_ref,
+            home_ref,
             facts_state,
-            |tier, disk_space_needed| async move {
+            closing_ref,
+            move |tier, disk_space_needed| async move {
                 let download_gated = disk_space_needed.is_some()
                     || crate::background_promotion::download_gate(
                         crate::background_promotion::Trigger::Background,
@@ -8058,7 +8308,7 @@ impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
                     )
                     .is_err();
                 if download_gated {
-                    cached_model_verified_for_tier_owned(self.app, self.state, tier).await
+                    cached_model_verified_for_tier_owned(ctx_ref, home_ref, tier, closing_ref).await
                 } else {
                     CachedModelProbe::Absent
                 }
@@ -8069,22 +8319,22 @@ impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
     }
 
     async fn diagnostic_facts(&self) -> crate::background_promotion::PromotionFacts {
+        let cancel_watch = self.state.startup_retry_cancel.subscribe();
+        let coord_cancel = global_model_verification().subscribe_cancel();
         let (ram_gb, logical_cores, running_as_observer, update_fenced) =
             self.snapshot_facts_inputs().await;
-        let cancel_watch = self.state.startup_retry_cancel.subscribe();
         let ctx = ModelPrepContext {
             state: self.state,
             coordinator: global_model_verification(),
             ram_gb,
             logical_cores,
             cancel_watch: &cancel_watch,
-            coord_cancel: global_model_verification().subscribe_cancel(),
+            coord_cancel,
         };
         let home = paths::home_dir();
         let home_for_probe = home.clone();
-        let closing = crate::app_shutdown::is_shutdown_active(self.app);
+        let closing_block = || crate::app_shutdown::launch_block_for_app(self.app);
         let facts_state = BackgroundFactsState {
-            closing,
             update_fenced,
             running_as_observer,
             diagnostic_only: true,
@@ -8093,6 +8343,7 @@ impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
             &ctx,
             &home,
             facts_state,
+            &closing_block,
             |tier, _disk_space_needed| async move {
                 let pending = global_model_verification().pending();
                 diagnostic_cached_model_metadata_probe(tier, &home_for_probe, pending.as_ref())
@@ -12448,11 +12699,11 @@ mod startup_model_verification_tests {
                 &ctx,
                 &home,
                 BackgroundFactsState {
-                    closing: false,
                     update_fenced: false,
                     running_as_observer: true,
                     diagnostic_only: false,
                 },
+                &|| None,
                 |_tier, _disk| async {
                     panic!("persist-blocked facts must not probe cached models")
                 },
@@ -12476,11 +12727,11 @@ mod startup_model_verification_tests {
                 &ctx,
                 &home,
                 BackgroundFactsState {
-                    closing: false,
                     update_fenced: false,
                     running_as_observer: true,
                     diagnostic_only: false,
                 },
+                &|| None,
                 |_tier, _disk| async { CachedModelProbe::Absent },
                 |_tier| async { None },
             )
@@ -12605,11 +12856,11 @@ mod startup_model_verification_tests {
                 &ctx,
                 &home,
                 BackgroundFactsState {
-                    closing: false,
                     update_fenced: false,
                     running_as_observer: true,
                     diagnostic_only: false,
                 },
+                &|| None,
                 |_tier, _disk| async { CachedModelProbe::Absent },
                 |_tier| async { None },
             )
@@ -12743,6 +12994,84 @@ mod startup_model_verification_tests {
         assert!(!promote_once_body.contains("reconcile_running_compute("));
         assert!(promote_once_body.contains("finalize_startup_model_prep_with("));
         assert!(promote_once_body.contains("download_model_owned("));
+
+        let persist_start = commands_rs
+            .find("async fn persist_promotion_if_still_consented_checked(")
+            .expect("persist_promotion_if_still_consented_checked");
+        let persist_end = commands_rs
+            .find("async fn persist_promotion_if_still_consented(")
+            .expect("persist_promotion_if_still_consented");
+        let persist_body = &commands_rs[persist_start..persist_end];
+        let persist_data_dir = persist_body.find("data_dir.lock().await").unwrap();
+        let persist_commit = persist_body.find("try_begin_sync_commit(").unwrap();
+        let persist_replace = persist_body.find("store.config.replace(").unwrap();
+        let persist_drop = persist_body.find("drop(commit_guard);").unwrap();
+        assert!(persist_data_dir < persist_commit);
+        assert!(persist_commit < persist_replace);
+        assert!(persist_replace < persist_drop);
+
+        let pending_start = commands_rs
+            .find("async fn reconcile_pending_model_verification_with<")
+            .expect("reconcile_pending_model_verification_with");
+        let pending_end = commands_rs
+            .find("async fn reconcile_startup_model_prep_with<")
+            .expect("reconcile_startup_model_prep_with");
+        let pending_body = &commands_rs[pending_start..pending_end];
+        let pending_data_dir = pending_body.find("data_dir.lock().await").unwrap();
+        let pending_commit = pending_body.find("try_begin_sync_commit(").unwrap();
+        let pending_replace = pending_body.find("store.config.replace(").unwrap();
+        let pending_drop = pending_body.find("drop(commit_guard);").unwrap();
+        assert!(pending_data_dir < pending_commit);
+        assert!(pending_commit < pending_replace);
+        assert!(pending_replace < pending_drop);
+
+        let retry_start = commands_rs
+            .find("async fn retry_startup_activation_if_blocked_with_awake(")
+            .expect("retry_startup_activation_if_blocked_with_awake");
+        let retry_end = commands_rs
+            .find("fn effective_launch_config_for_pending_verification_with(")
+            .expect("effective_launch_config_for_pending_verification_with");
+        let retry_body = &commands_rs[retry_start..retry_end];
+        let retry_data_dir = retry_body.find("data_dir.lock().await").unwrap();
+        let retry_commit = retry_body.find("try_begin_sync_commit(").unwrap();
+        let retry_activate = retry_body
+            .find("activate_existing_install_at_startup(")
+            .unwrap();
+        let retry_awake = retry_body.find("set_sharing_awake(").unwrap();
+        let retry_drop = retry_body.find("drop(commit_guard);").unwrap();
+        assert!(retry_data_dir < retry_commit);
+        assert!(retry_commit < retry_activate);
+        assert!(retry_activate < retry_awake);
+        assert!(retry_awake < retry_drop);
+        assert!(retry_body.contains("closing_block().is_none()"));
+
+        let cached_start = commands_rs
+            .find("async fn cached_model_verified_for_tier_with<")
+            .expect("cached_model_verified_for_tier_with");
+        let cached_end = commands_rs
+            .find("pub(crate) async fn promote_consented_install_on_startup(")
+            .expect("promote_consented_install_on_startup");
+        let cached_body = &commands_rs[cached_start..cached_end];
+        assert!(!cached_body.contains("startup_retry_cancel.subscribe()"));
+        assert!(!cached_body.contains("subscribe_cancel()"));
+
+        let facts_state_start = commands_rs
+            .find("struct BackgroundFactsState {")
+            .expect("BackgroundFactsState");
+        let facts_state_end = commands_rs
+            .find("fn background_monitor_facts()")
+            .expect("background_monitor_facts");
+        assert!(!commands_rs[facts_state_start..facts_state_end].contains("closing:"));
+
+        let env_start = commands_rs
+            .find("impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {")
+            .expect("BackgroundPromotionEnv TickEnv impl");
+        let env_end = commands_rs
+            .find("fn verify_model_for_download(")
+            .expect("verify_model_for_download");
+        let env_body = &commands_rs[env_start..env_end];
+        assert!(env_body.contains("cached_model_verified_for_tier_owned(ctx_ref,"));
+        assert!(!env_body.contains("is_shutdown_active("));
     }
 
     #[tokio::test]
@@ -13444,16 +13773,9 @@ mod startup_model_verification_tests {
             assert_eq!(prep_err, expected_fence);
 
             coordinator.block_for_startup_activation_persist_failure();
-            let retry_err = retry_startup_activation_if_blocked_with(
-                &state,
-                &coordinator,
-                &home,
-                32,
-                16,
-                false,
-            )
-            .await
-            .unwrap_err();
+            let retry_err = retry_startup_activation_if_blocked_with(&ctx, &home, &|| None)
+                .await
+                .unwrap_err();
             assert_eq!(retry_err, expected_fence);
             assert!(coordinator.is_startup_activation_persist_blocked());
 
@@ -13461,11 +13783,11 @@ mod startup_model_verification_tests {
                 &ctx,
                 &home,
                 BackgroundFactsState {
-                    closing: false,
                     update_fenced: true,
                     running_as_observer: true,
                     diagnostic_only: false,
                 },
+                &|| None,
                 |_tier, _disk| async { panic!("update-fenced facts must not probe cached models") },
                 |_tier| async { panic!("update-fenced facts must not probe disk space") },
             )
@@ -13691,15 +14013,9 @@ mod startup_model_verification_tests {
             let retry_coord = Arc::clone(&coordinator);
             let retry_home = home.clone();
             let queued_retry = tokio::spawn(async move {
-                retry_startup_activation_if_blocked_with(
-                    &retry_state,
-                    &retry_coord,
-                    &retry_home,
-                    32,
-                    16,
-                    false,
-                )
-                .await
+                let cancel_watch = retry_state.startup_retry_cancel.subscribe();
+                let ctx = prep_ctx(&retry_state, &retry_coord, &cancel_watch);
+                retry_startup_activation_if_blocked_with(&ctx, &retry_home, &|| None).await
             });
 
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -13723,7 +14039,7 @@ mod startup_model_verification_tests {
             drop(store_guard);
 
             let retried = queued_retry.await.unwrap().unwrap();
-            assert!(!retried);
+            assert_eq!(retried, StartupActivationRetryOutcome::NotBlocked);
             assert!(!coordinator.is_startup_activation_persist_blocked());
             assert!(
                 coordinator.pending().is_none(),
@@ -13802,11 +14118,11 @@ mod startup_model_verification_tests {
             &ctx,
             &home,
             BackgroundFactsState {
-                closing: false,
                 update_fenced: false,
                 running_as_observer: true,
                 diagnostic_only: true,
             },
+            &|| None,
             |_tier, _disk| async {
                 panic!("diagnostic persist-blocked probe must not check cache")
             },
@@ -13841,11 +14157,11 @@ mod startup_model_verification_tests {
             &ctx,
             &home,
             BackgroundFactsState {
-                closing: false,
                 update_fenced: false,
                 running_as_observer: true,
                 diagnostic_only: false,
             },
+            &|| None,
             |_tier, _disk| async { CachedModelProbe::Aborted },
             |_tier| async { Some(4_000_000_000) },
         )
@@ -14124,11 +14440,11 @@ mod startup_model_verification_tests {
                     &fresh_ctx,
                     &home,
                     BackgroundFactsState {
-                        closing: false,
                         update_fenced: false,
                         running_as_observer: true,
                         diagnostic_only: false,
                     },
+                    &|| None,
                     |_tier, _disk| async {
                         panic!("live update fence must suppress cached model probe even on stale snapshot")
                     },
@@ -14147,8 +14463,8 @@ mod startup_model_verification_tests {
             let persist_err = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 persist_promotion_if_still_consented_checked(
-                    &state,
-                    false,
+                    &fresh_ctx,
+                    &|| None,
                     None,
                     "/blocked/standard.gguf".into(),
                 ),
@@ -14381,6 +14697,627 @@ mod startup_model_verification_tests {
             assert_eq!(download_err, PROMOTION_INTERRUPTED);
             release_server.notify_one();
             server.await.unwrap();
+        }
+    }
+
+    async fn poll_once_pending<F: std::future::Future + Unpin>(fut: &mut F) {
+        std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *fut).poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(_) => {
+                panic!("future completed unexpectedly before barrier released")
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn persist_promotion_and_pending_reconcile_recheck_live_cancel_and_closing_after_store_and_data_dir_locks(
+    ) {
+        #[derive(Clone, Copy)]
+        enum Interrupt {
+            CoordinatorDrain,
+            StartupRetryCancel,
+            Shutdown,
+        }
+
+        let question_payload =
+            br#"{"previousRole":"worker","previousModelPath":"~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf"}"#;
+
+        for hold_data_dir in [false, true] {
+            for interrupt in [
+                Interrupt::CoordinatorDrain,
+                Interrupt::StartupRetryCancel,
+                Interrupt::Shutdown,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let app_data = root.path().join("app-data");
+                let initial_config = NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                };
+                let store = Store {
+                    identity: Some(test_identity()),
+                    config: Some(initial_config.clone()),
+                    ..Store::default()
+                };
+                store.save_to(&app_data).unwrap();
+                std::fs::write(app_data.join(QUESTION_FILE), question_payload).unwrap();
+                let store_bytes_before = std::fs::read(app_data.join("store.json")).unwrap();
+                let question_bytes_before = std::fs::read(app_data.join(QUESTION_FILE)).unwrap();
+
+                let state = state_with_store(&app_data, store);
+                let coordinator = ModelVerificationCoordinator::new();
+                let cancel_watch = state.startup_retry_cancel.subscribe();
+                let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+                let shutdown = AppShutdown::new();
+                let closing_block = || shutdown.status_error();
+
+                let fallback_entered = Arc::new(Notify::new());
+                let fallback_release = Arc::new(Notify::new());
+                let mut fut = Box::pin(reconcile_startup_model_prep_with(
+                    &ctx,
+                    &closing_block,
+                    |_path, _cancel| panic!("no pending verification expected"),
+                    |_cfg| {
+                        let entered = Arc::clone(&fallback_entered);
+                        let release = Arc::clone(&fallback_release);
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            Ok(FallbackModelResult::Ready(
+                                "/downloaded/standard.gguf".into(),
+                            ))
+                        }
+                    },
+                ));
+
+                tokio::select! {
+                    res = &mut fut => panic!("fallback must wait on barrier, got {res:?}"),
+                    _ = fallback_entered.notified() => {}
+                }
+
+                let (store_guard, data_dir_guard) = if hold_data_dir {
+                    (None, Some(state.data_dir.lock().await))
+                } else {
+                    (Some(state.store.lock().await), None)
+                };
+                fallback_release.notify_one();
+                poll_once_pending(&mut fut).await;
+                if hold_data_dir {
+                    assert!(
+                        state.store.try_lock().is_err(),
+                        "persist path must hold state.store while blocked on state.data_dir"
+                    );
+                }
+
+                match interrupt {
+                    Interrupt::CoordinatorDrain => coordinator.cancel_active_and_drain().await,
+                    Interrupt::StartupRetryCancel => state.cancel_startup_retry(),
+                    Interrupt::Shutdown => {
+                        let _ = shutdown.begin_shutdown(0);
+                    }
+                }
+
+                drop(store_guard);
+                drop(data_dir_guard);
+                let result = fut.await;
+                match interrupt {
+                    Interrupt::Shutdown => assert_eq!(result.unwrap_err(), APP_CLOSING_ERROR),
+                    Interrupt::CoordinatorDrain | Interrupt::StartupRetryCancel => {
+                        assert!(matches!(
+                            result.unwrap(),
+                            StartupModelPrepOutcome::Cancelled
+                        ));
+                    }
+                }
+                assert_eq!(coordinator.active_operation_count(), 0);
+                assert!(node_config_eq(
+                    state.store.lock().await.config.as_ref().unwrap(),
+                    &initial_config
+                ));
+                assert_eq!(
+                    std::fs::read(app_data.join("store.json")).unwrap(),
+                    store_bytes_before
+                );
+                assert_eq!(
+                    std::fs::read(app_data.join(QUESTION_FILE)).unwrap(),
+                    question_bytes_before
+                );
+            }
+        }
+
+        for saved_selection_invalid in [false, true] {
+            for hold_data_dir in [false, true] {
+                for interrupt in [
+                    Interrupt::CoordinatorDrain,
+                    Interrupt::StartupRetryCancel,
+                    Interrupt::Shutdown,
+                ] {
+                    let root = tempfile::tempdir().unwrap();
+                    let app_data = root.path().join("app-data");
+                    let candidate = root.path().join("models").join("candidate.gguf");
+                    std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+                    std::fs::write(&candidate, b"pending-reconcile-fixture").unwrap();
+                    let candidate_str = candidate.to_string_lossy().into_owned();
+
+                    let initial_config = if saved_selection_invalid {
+                        NodeConfig {
+                            role: "worker".into(),
+                            model_path: Some(candidate_str.clone()),
+                            compute_consent: Some(true),
+                            ..NodeConfig::default()
+                        }
+                    } else {
+                        NodeConfig {
+                            role: "observer".into(),
+                            model_path: None,
+                            compute_consent: Some(true),
+                            ..NodeConfig::default()
+                        }
+                    };
+                    let store = Store {
+                        identity: Some(test_identity()),
+                        config: Some(initial_config.clone()),
+                        ..Store::default()
+                    };
+                    store.save_to(&app_data).unwrap();
+                    std::fs::write(app_data.join(QUESTION_FILE), question_payload).unwrap();
+                    let store_bytes_before = std::fs::read(app_data.join("store.json")).unwrap();
+                    let question_bytes_before =
+                        std::fs::read(app_data.join(QUESTION_FILE)).unwrap();
+
+                    let state = state_with_store(&app_data, store);
+                    let coordinator = ModelVerificationCoordinator::new();
+                    let (pending, verify_outcome) = if saved_selection_invalid {
+                        (
+                            PendingModelVerification::SavedSelection {
+                                configured_model_path: candidate_str,
+                                resolved_path: candidate,
+                            },
+                            ModelVerifyOutcome::Invalid,
+                        )
+                    } else {
+                        (
+                            PendingModelVerification::LegacyQuestionCandidate {
+                                candidate_path: candidate,
+                            },
+                            ModelVerifyOutcome::Verified,
+                        )
+                    };
+                    coordinator.arm_pending(Some(pending));
+
+                    let cancel_watch = state.startup_retry_cancel.subscribe();
+                    let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+                    let shutdown = AppShutdown::new();
+                    let closing_block = || shutdown.status_error();
+
+                    let entered = Arc::new(Notify::new());
+                    let entered_ref = Arc::clone(&entered);
+                    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                    let mut fut = Box::pin(reconcile_pending_model_verification_with(
+                        &ctx,
+                        &closing_block,
+                        move |_path, _cancel| {
+                            entered_ref.notify_one();
+                            release_rx.recv().unwrap();
+                            Ok(verify_outcome)
+                        },
+                    ));
+
+                    tokio::select! {
+                        res = &mut fut => panic!("verification must wait on barrier, got {res:?}"),
+                        _ = entered.notified() => {}
+                    }
+
+                    let (store_guard, data_dir_guard) = if hold_data_dir {
+                        (None, Some(state.data_dir.lock().await))
+                    } else {
+                        (Some(state.store.lock().await), None)
+                    };
+                    release_tx.send(()).unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        loop {
+                            poll_once_pending(&mut fut).await;
+                            let parked = if hold_data_dir {
+                                state.store.try_lock().is_err()
+                            } else {
+                                coordinator.active_task.try_lock().is_ok()
+                            };
+                            if parked {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("pending reconciliation must advance past verification onto held lock");
+
+                    match interrupt {
+                        Interrupt::CoordinatorDrain => coordinator.cancel_active_and_drain().await,
+                        Interrupt::StartupRetryCancel => state.cancel_startup_retry(),
+                        Interrupt::Shutdown => {
+                            let _ = shutdown.begin_shutdown(0);
+                        }
+                    }
+
+                    drop(store_guard);
+                    drop(data_dir_guard);
+                    let result = fut.await;
+                    match interrupt {
+                        Interrupt::Shutdown => assert_eq!(result.unwrap_err(), APP_CLOSING_ERROR),
+                        Interrupt::CoordinatorDrain | Interrupt::StartupRetryCancel => {
+                            assert!(matches!(
+                                result.unwrap(),
+                                PendingVerificationDecision::Cancelled
+                            ));
+                        }
+                    }
+                    assert!(coordinator.pending().is_some());
+                    assert_eq!(coordinator.active_operation_count(), 0);
+                    assert!(node_config_eq(
+                        state.store.lock().await.config.as_ref().unwrap(),
+                        &initial_config
+                    ));
+                    assert_eq!(
+                        std::fs::read(app_data.join("store.json")).unwrap(),
+                        store_bytes_before
+                    );
+                    assert_eq!(
+                        std::fs::read(app_data.join(QUESTION_FILE)).unwrap(),
+                        question_bytes_before
+                    );
+                }
+            }
+        }
+
+        let coordinator = ModelVerificationCoordinator::new();
+        let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+        let coord_cancel_1 = coordinator.subscribe_cancel();
+        let coord_cancel_2 = coordinator.subscribe_cancel();
+        let commit_guard = coordinator
+            .try_begin_sync_commit(&cancel_watch, &coord_cancel_1, None, &|| None)
+            .unwrap()
+            .expect("active commit guard");
+        assert_eq!(coordinator.active_operation_count(), 1);
+
+        let mut drain = Box::pin(coordinator.cancel_active_and_drain());
+        poll_once_pending(&mut drain).await;
+        assert!(coord_cancel_1.has_changed().unwrap());
+        assert!(coordinator
+            .try_begin_sync_commit(&cancel_watch, &coord_cancel_2, None, &|| None)
+            .unwrap()
+            .is_none());
+
+        drop(commit_guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), drain)
+            .await
+            .expect("drain must complete once active sync commit guard drops");
+        assert_eq!(coordinator.active_operation_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn background_facts_cancellation_during_disk_probe_monitors_without_entering_verification_and_cached_probe_retains_flight_receivers(
+    ) {
+        #[derive(Clone, Copy)]
+        enum Interrupt {
+            CoordinatorDrain,
+            StartupRetryCancel,
+            Shutdown,
+            UpdateFence,
+        }
+
+        for interrupt in [
+            Interrupt::CoordinatorDrain,
+            Interrupt::StartupRetryCancel,
+            Interrupt::Shutdown,
+            Interrupt::UpdateFence,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let model = home.join(".arc").join("models").join("standard.gguf");
+            std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+            std::fs::write(&model, b"cached-candidate-bytes").unwrap();
+
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.arm_pending(Some(PendingModelVerification::LegacyQuestionCandidate {
+                candidate_path: model,
+            }));
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+            let shutdown = AppShutdown::new();
+            let closing_block = || shutdown.status_error();
+
+            let disk_entered = Arc::new(Notify::new());
+            let disk_release = Arc::new(Notify::new());
+            let probe_calls = Arc::new(AtomicUsize::new(0));
+            let verifier_calls = Arc::new(AtomicUsize::new(0));
+            let ctx_ref = &ctx;
+            let home_ref = home.as_path();
+            let closing_ref = &closing_block;
+            let probe_calls_ref = Arc::clone(&probe_calls);
+            let verifier_calls_ref = Arc::clone(&verifier_calls);
+            let disk_entered_ref = Arc::clone(&disk_entered);
+            let disk_release_ref = Arc::clone(&disk_release);
+
+            let mut fut = Box::pin(background_promotion_facts_with(
+                ctx_ref,
+                home_ref,
+                BackgroundFactsState {
+                    update_fenced: false,
+                    running_as_observer: true,
+                    diagnostic_only: false,
+                },
+                closing_ref,
+                move |tier, _disk_space_needed| async move {
+                    probe_calls_ref.fetch_add(1, Ordering::SeqCst);
+                    cached_model_verified_for_tier_with(
+                        ctx_ref,
+                        home_ref,
+                        tier,
+                        closing_ref,
+                        move |_path, _spec, _cancel| {
+                            verifier_calls_ref.fetch_add(1, Ordering::SeqCst);
+                            Ok(ModelVerifyOutcome::Verified)
+                        },
+                    )
+                    .await
+                },
+                move |_tier| async move {
+                    disk_entered_ref.notify_one();
+                    disk_release_ref.notified().await;
+                    Some(4_000_000_000)
+                },
+            ));
+
+            tokio::select! {
+                facts = &mut fut => panic!("disk probe must wait on barrier, got {facts:?}"),
+                _ = disk_entered.notified() => {}
+            }
+
+            match interrupt {
+                Interrupt::CoordinatorDrain => coordinator.cancel_active_and_drain().await,
+                Interrupt::StartupRetryCancel => state.cancel_startup_retry(),
+                Interrupt::Shutdown => {
+                    let _ = shutdown.begin_shutdown(0);
+                }
+                Interrupt::UpdateFence => {
+                    update_fence_gate_for(&state)
+                        .sync_reason(Some(crate::node_manager::UPDATE_HOLDS_NODE.to_string()));
+                }
+            }
+
+            disk_release.notify_one();
+            let facts = fut.await;
+            assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(verifier_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(coordinator.active_count(), 0);
+            assert_eq!(facts.need, PromotionNeed::Ready);
+            assert!(!facts.model_unavailable);
+            assert!(!facts.running_as_observer);
+            assert!(!facts.cached_model_ready);
+            assert_eq!(facts.disk_space_needed, None);
+            assert_eq!(plan_tick(facts, &MainsUnmetered), TickPlan::Monitor);
+
+            let direct_verifier_calls = Arc::new(AtomicUsize::new(0));
+            let direct_calls_ref = Arc::clone(&direct_verifier_calls);
+            let direct_probe = cached_model_verified_for_tier_with(
+                &ctx,
+                &home,
+                "standard",
+                &closing_block,
+                move |_path, _spec, _cancel| {
+                    direct_calls_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(ModelVerifyOutcome::Verified)
+                },
+            )
+            .await;
+            assert_eq!(direct_probe, CachedModelProbe::Aborted);
+            assert_eq!(direct_verifier_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(coordinator.active_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_startup_activation_retry_preserves_failure_fence_and_never_enables_sharing_awake_on_live_closing_or_cancel(
+    ) {
+        #[derive(Clone, Copy)]
+        enum Interrupt {
+            Shutdown,
+            CoordinatorDrain,
+            StartupRetryCancel,
+        }
+
+        let question_payload =
+            br#"{"previousRole":"worker","previousModelPath":"~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf"}"#;
+
+        for hold_data_dir in [false, true] {
+            for interrupt in [
+                Interrupt::Shutdown,
+                Interrupt::CoordinatorDrain,
+                Interrupt::StartupRetryCancel,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let home = root.path().join("home");
+                let app_data = root.path().join("app-data");
+                let initial_config = NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: None,
+                    keep_awake_while_sharing: Some(true),
+                    ..NodeConfig::default()
+                };
+                let store = Store {
+                    identity: Some(test_identity()),
+                    config: Some(initial_config.clone()),
+                    ..Store::default()
+                };
+                store.save_to(&app_data).unwrap();
+                std::fs::write(app_data.join(QUESTION_FILE), question_payload).unwrap();
+                let store_bytes_before = std::fs::read(app_data.join("store.json")).unwrap();
+                let question_bytes_before = std::fs::read(app_data.join(QUESTION_FILE)).unwrap();
+
+                let state = state_with_store(&app_data, store);
+                let coordinator = ModelVerificationCoordinator::new();
+                coordinator.block_for_startup_activation_persist_failure();
+                let cancel_watch = state.startup_retry_cancel.subscribe();
+                let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+                let shutdown = AppShutdown::new();
+                let closing_block = || shutdown.status_error();
+
+                let awake_calls = Arc::new(AtomicUsize::new(0));
+                let awake_enabled = Arc::new(AtomicBool::new(false));
+                let awake_calls_ref = Arc::clone(&awake_calls);
+                let awake_enabled_ref = Arc::clone(&awake_enabled);
+
+                let (store_guard, data_dir_guard) = if hold_data_dir {
+                    (None, Some(state.data_dir.lock().await))
+                } else {
+                    (Some(state.store.lock().await), None)
+                };
+
+                let mut fut = Box::pin(retry_startup_activation_if_blocked_with_awake(
+                    &ctx,
+                    &home,
+                    &closing_block,
+                    move |enabled| {
+                        awake_calls_ref.fetch_add(1, Ordering::SeqCst);
+                        if enabled {
+                            awake_enabled_ref.store(true, Ordering::SeqCst);
+                        }
+                    },
+                ));
+                poll_once_pending(&mut fut).await;
+                if hold_data_dir {
+                    assert!(
+                        state.store.try_lock().is_err(),
+                        "activation retry must hold state.store while blocked on state.data_dir"
+                    );
+                }
+
+                match interrupt {
+                    Interrupt::Shutdown => {
+                        let _ = shutdown.begin_shutdown(0);
+                    }
+                    Interrupt::CoordinatorDrain => coordinator.cancel_active_and_drain().await,
+                    Interrupt::StartupRetryCancel => state.cancel_startup_retry(),
+                }
+
+                drop(store_guard);
+                drop(data_dir_guard);
+                let result = fut.await;
+                match interrupt {
+                    Interrupt::Shutdown => assert_eq!(result.unwrap_err(), APP_CLOSING_ERROR),
+                    Interrupt::CoordinatorDrain | Interrupt::StartupRetryCancel => {
+                        assert_eq!(result.unwrap(), StartupActivationRetryOutcome::Cancelled);
+                    }
+                }
+                assert!(coordinator.is_startup_activation_persist_blocked());
+                assert!(coordinator.pending().is_none());
+                assert_eq!(coordinator.active_operation_count(), 0);
+                assert_eq!(awake_calls.load(Ordering::SeqCst), 0);
+                assert!(!awake_enabled.load(Ordering::SeqCst));
+                assert!(node_config_eq(
+                    state.store.lock().await.config.as_ref().unwrap(),
+                    &initial_config
+                ));
+                assert_eq!(
+                    std::fs::read(app_data.join("store.json")).unwrap(),
+                    store_bytes_before
+                );
+                assert_eq!(
+                    std::fs::read(app_data.join(QUESTION_FILE)).unwrap(),
+                    question_bytes_before
+                );
+            }
+
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let initial_config = NodeConfig {
+                role: "observer".into(),
+                model_path: None,
+                compute_consent: None,
+                keep_awake_while_sharing: Some(true),
+                ..NodeConfig::default()
+            };
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(initial_config.clone()),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            std::fs::write(app_data.join(QUESTION_FILE), question_payload).unwrap();
+            let store_bytes_before = std::fs::read(app_data.join("store.json")).unwrap();
+            let question_bytes_before = std::fs::read(app_data.join(QUESTION_FILE)).unwrap();
+
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.block_for_startup_activation_persist_failure();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+            let shutdown = AppShutdown::new();
+            let closing_block = || shutdown.status_error();
+
+            let (store_guard, data_dir_guard) = if hold_data_dir {
+                (None, Some(state.data_dir.lock().await))
+            } else {
+                (Some(state.store.lock().await), None)
+            };
+            let mut fut = Box::pin(background_promotion_facts_with(
+                &ctx,
+                &home,
+                BackgroundFactsState {
+                    update_fenced: false,
+                    running_as_observer: true,
+                    diagnostic_only: false,
+                },
+                &closing_block,
+                |_tier, _disk| async {
+                    panic!("closing persist-blocked facts must not probe cached models")
+                },
+                |_tier| async { panic!("closing persist-blocked facts must not probe disk space") },
+            ));
+            poll_once_pending(&mut fut).await;
+            if hold_data_dir {
+                assert!(
+                    state.store.try_lock().is_err(),
+                    "background retry must hold state.store while blocked on state.data_dir"
+                );
+            }
+            let _ = shutdown.begin_shutdown(0);
+            drop(store_guard);
+            drop(data_dir_guard);
+
+            let facts = fut.await;
+            assert_eq!(plan_tick(facts, &MainsUnmetered), TickPlan::Monitor);
+            assert!(coordinator.is_startup_activation_persist_blocked());
+            assert!(node_config_eq(
+                state.store.lock().await.config.as_ref().unwrap(),
+                &initial_config
+            ));
+            assert_eq!(
+                std::fs::read(app_data.join("store.json")).unwrap(),
+                store_bytes_before
+            );
+            assert_eq!(
+                std::fs::read(app_data.join(QUESTION_FILE)).unwrap(),
+                question_bytes_before
+            );
         }
     }
 }

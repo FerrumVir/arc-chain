@@ -4484,6 +4484,7 @@ fn probe_binary_help_tokens(
     )
 }
 
+#[cfg(any(windows, test))]
 pub fn binary_supports_flag(binary: &Path, flag: &str) -> bool {
     probe_binary_help_tokens(binary)
         .map(|tokens| tokens.contains(flag))
