@@ -13286,6 +13286,18 @@ mod startup_model_verification_tests {
             .unwrap_err();
             assert_eq!(persist_err, STARTUP_ACTIVATION_PERSIST_BLOCKED);
 
+            let managed_data = root.path().canonicalize().unwrap().join("data-v3");
+            arc_crypto::secret_file::secure_private_directory_tree(&managed_data).unwrap();
+            let managed_data = managed_data.to_string_lossy().into_owned();
+            update_stored_config(&state, |config| config.data_dir = managed_data.clone())
+                .await
+                .unwrap();
+            state
+                .node
+                .lock()
+                .await
+                .configure_managed_data_dir(&managed_data)
+                .unwrap();
             coordinator.arm_pending(None);
             prepare_update_relaunch_with_shutdown_and_coordinator(
                 &state,
