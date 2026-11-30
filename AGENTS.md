@@ -578,6 +578,29 @@ when local resource limits prohibit compilation.
   discovered during clean shutdown withholds the desktop shutdown receipt after
   the WAL barrier. Chain participants stop this worker path without stopping
   consensus. Partial workers do not use these whole-job certificates.
+- Verified community reward settlement in `crates/arc-node/src/rpc.rs`
+  reconciles against local committed `StateDB` state before journaling,
+  retrying, releasing early answers, reporting live-mempool pending status,
+  or counting unpaid capacity. Indexed same-job `0x25` receipts remain
+  authoritative (ahead of live mempool entries, without emitting conflict
+  warnings on normal mining); when no same-job receipt is indexed,
+  authoritative same-domain committed v3 or shape-validated legacy job,
+  worker-certificate, and recovery-probe markers (`balance == 0`,
+  `staked_balance == 0`, `nonce == 1`, non-zero `code_hash`) classify as
+  terminal unsubmitted conflicts (`reward_certificate_already_paid`,
+  `reward_recovery_probe_already_paid`, or
+  `reward_job_already_paid_receipt_unavailable` with `submitted: false`,
+  `confirmed: false`, `retry_running: false`, and `prior_job_id` when
+  present) without claiming the current job was newly rewarded. Terminally
+  conflicted entries are pruned from memory and the durable settlement
+  journal (including on restart replay and post-schedule submit
+  reconciliation), excluded from unpaid budget and high-water capacity, and
+  never respawn retries from status or idempotent replay paths (with
+  `recovery_probe_status_response` remaining lock-free); ordinary dust
+  accounts at legacy marker addresses cannot forge payment, non-v3 occupied
+  legacy marker addresses remain refused without claiming payment, and
+  transient approval, network, or index/journal corruption checks preserve
+  existing retry and fail-closed behavior.
 - Whole-model public jobs retain the two-permit compute limit described at
   `8949910b` (`rpc.rs:179`). The partial pipeline above has separate admission.
 - A whole-model worker job is not split. One stake-0 worker runs every layer
@@ -658,7 +681,8 @@ request-success evidence.
 
 ## Releases and versions
 
-The separate legacy bridge candidate is unpublished v0.7.15 and pins the
+The separate legacy bridge v0.7.15 was published and promoted to global Latest
+on 30 Nov 2026 at merge `0f99b4651cb0a1d02245ee53eb83b59db9afc997`. It pins the
 immutable, owner-signed v0.8.29 node release at
 `380d83ca34a433da9775ff427afc8311229a21d4`. `pins/active.json` was regenerated
 from the published release with `pin-release.py --tag v0.8.29 --write`.
@@ -668,11 +692,12 @@ Automatic handoff runs derive
 `desktop_tag` from `pins/active.json`, and any explicit `desktop_tag` or
 `latest.json` mismatch against `pins/active.json` fails closed before
 fetch/build/signature checks and again at handoff assembly. GitHub's published
-global Latest remains v0.7.14 until the candidate's repin, legacy acceptance,
-handoff, and non-Latest published-asset canary qualify. Modern v0.8 releases
-(including v0.8.29) must remain non-Latest; v0.7 desktop Settings checks will
-see v0.8.29 only after qualified v0.7.15 carrying the v0.8.29 `latest.json` is
-promoted to global Latest. The headless acceptance runs both a fresh v0.7
+global Latest is v0.7.15 after native acceptance run `46483144826`, signed
+handoff run `46483148204`, and non-Latest published-asset canary `46490743797`
+passed. Modern v0.8 releases (including v0.8.29) must remain non-Latest;
+v0.7 desktop Settings checks now discover v0.8.29 through the bridge's
+`latest.json`. Publication does not establish installed-node uptake or live
+shard coverage. The headless acceptance runs both a fresh v0.7
 install and an existing immutable v0.7.14 bridge; the latter checks that the
 update from v0.8.13 to the pinned v0.8.29 node release preserves the bridge
 identity, data directory, WAL prefix, genesis
@@ -682,10 +707,10 @@ and qualifies an explicitly opted-in worker against the old 30-second health
 deadline on a remote runner with enough memory. Desktop acceptance exercises
 the same bridge-to-bridge rollback after its normal child-kill lifecycle on
 Linux, Windows and the opt-in macOS leg. These are release qualification gates,
-not evidence that operator machines have adopted the candidate. Legacy
+not evidence that operator machines have adopted the bridge. Legacy
 headless updaters pull on their existing schedule; v0.7 desktop app updates
 still require their local update check. Neither path supplies remote control
-or proves a count of active operators. The unpublished automatic-activation candidate treats absent compute consent as
+or proves a count of active operators. The published v0.7.15 bridge treats absent compute consent as
 enrolled and preserves an explicit saved opt-out. Eligible enrolled headless and
 desktop installations reuse or download the pinned canonical model while an
 observer serves health, then drain that observer before activating compute.

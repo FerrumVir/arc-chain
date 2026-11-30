@@ -911,26 +911,13 @@ mod unix_probe {
         finalize_teardown_outcome(cause, process_teardown, pipe_teardown)
     }
 
-    pub(super) fn run_unix(
-        program: &Path,
-        args: &[&str],
+    fn run_spawned_unix_probe(
+        mut supervised: SupervisedUnixChild,
+        mut pipes: UnixProbePipes,
         timeout: Duration,
         max_stdout_bytes: usize,
-        teardown_wait_timeout: Duration,
-        teardown_reader_timeout: Duration,
+        timeouts: TeardownTimeouts,
     ) -> Result<BoundedProbeOutput, BoundedProbeError> {
-        let (mut supervised, stdout, sentinel_read) =
-            SupervisedUnixChild::spawn(program, args, teardown_wait_timeout)?;
-        let timeouts = TeardownTimeouts {
-            wait: teardown_wait_timeout,
-            reader: teardown_reader_timeout,
-        };
-        let mut pipes = UnixProbePipes {
-            stdout,
-            stdout_eof: false,
-            sentinel_read,
-            sentinel_eof: false,
-        };
         let mut stdout_buf = Vec::new();
         let mut child_exited = false;
         let started = Instant::now();
@@ -1069,6 +1056,131 @@ mod unix_probe {
             } else {
                 thread::sleep(wait);
             }
+        }
+    }
+
+    pub(super) fn run_unix(
+        program: &Path,
+        args: &[&str],
+        timeout: Duration,
+        max_stdout_bytes: usize,
+        teardown_wait_timeout: Duration,
+        teardown_reader_timeout: Duration,
+    ) -> Result<BoundedProbeOutput, BoundedProbeError> {
+        let (supervised, stdout, sentinel_read) =
+            SupervisedUnixChild::spawn(program, args, teardown_wait_timeout)?;
+        let timeouts = TeardownTimeouts {
+            wait: teardown_wait_timeout,
+            reader: teardown_reader_timeout,
+        };
+        let pipes = UnixProbePipes {
+            stdout,
+            stdout_eof: false,
+            sentinel_read,
+            sentinel_eof: false,
+        };
+        run_spawned_unix_probe(supervised, pipes, timeout, max_stdout_bytes, timeouts)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_positive_pid_file(path: &Path) -> Option<libc::pid_t> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            .filter(|pid| *pid > 0)
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(super) struct ReadyProbeLimits {
+        pub(super) ready_timeout: Duration,
+        pub(super) timeout: Duration,
+        pub(super) max_stdout_bytes: usize,
+        pub(super) teardown_wait_timeout: Duration,
+        pub(super) teardown_reader_timeout: Duration,
+    }
+
+    #[cfg(test)]
+    pub(super) struct ReadyProbeOutcome {
+        pub(super) ready_at: Option<Instant>,
+        pub(super) result: Result<BoundedProbeOutput, BoundedProbeError>,
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_unix_after_ready_file(
+        program: &Path,
+        args: &[&str],
+        ready_file: &Path,
+        limits: ReadyProbeLimits,
+    ) -> ReadyProbeOutcome {
+        let (mut supervised, stdout, sentinel_read) =
+            match SupervisedUnixChild::spawn(program, args, limits.teardown_wait_timeout) {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    return ReadyProbeOutcome {
+                        ready_at: None,
+                        result: Err(error),
+                    };
+                }
+            };
+        let timeouts = TeardownTimeouts {
+            wait: limits.teardown_wait_timeout,
+            reader: limits.teardown_reader_timeout,
+        };
+        let mut pipes = UnixProbePipes {
+            stdout,
+            stdout_eof: false,
+            sentinel_read,
+            sentinel_eof: false,
+        };
+        let ready_deadline = Instant::now() + limits.ready_timeout;
+        let ready_cause = loop {
+            if read_positive_pid_file(ready_file).is_some() {
+                let ready_at = Instant::now();
+                let result = run_spawned_unix_probe(
+                    supervised,
+                    pipes,
+                    limits.timeout,
+                    limits.max_stdout_bytes,
+                    timeouts,
+                );
+                return ReadyProbeOutcome {
+                    ready_at: Some(ready_at),
+                    result,
+                };
+            }
+            match supervised.has_exited_without_reap() {
+                Ok(true) => {
+                    if read_positive_pid_file(ready_file).is_some() {
+                        continue;
+                    }
+                    break BoundedProbeError::Wait(io::Error::other(format!(
+                        "probe fixture exited before publishing ready file {}",
+                        ready_file.display()
+                    )));
+                }
+                Ok(false) => {}
+                Err(error) => break BoundedProbeError::Wait(error),
+            }
+            let now = Instant::now();
+            if now >= ready_deadline {
+                if read_positive_pid_file(ready_file).is_some() {
+                    continue;
+                }
+                break BoundedProbeError::Wait(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "probe fixture did not publish ready file {} within {} ms",
+                        ready_file.display(),
+                        limits.ready_timeout.as_millis()
+                    ),
+                ));
+            }
+            thread::sleep(POLL_INTERVAL.min(ready_deadline.saturating_duration_since(now)));
+        };
+        ReadyProbeOutcome {
+            ready_at: None,
+            result: abort_unix_probe(&mut supervised, &mut pipes, ready_cause, timeouts),
         }
     }
     #[cfg(all(test, target_os = "macos"))]
@@ -2231,15 +2343,54 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    struct KillPidOnDrop(Option<libc::pid_t>);
+    struct KillPidFileOnDrop {
+        path: std::path::PathBuf,
+        known_pid: Option<libc::pid_t>,
+        disarmed: bool,
+    }
 
     #[cfg(unix)]
-    impl Drop for KillPidOnDrop {
-        fn drop(&mut self) {
-            if let Some(pid) = self.0.take().filter(|pid| *pid > 0) {
+    impl KillPidFileOnDrop {
+        fn new(path: std::path::PathBuf) -> Self {
+            Self {
+                path,
+                known_pid: None,
+                disarmed: false,
+            }
+        }
+
+        fn record_pid(&mut self, pid: libc::pid_t) {
+            if pid > 0 {
+                self.known_pid = Some(pid);
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.disarmed = true;
+            self.known_pid = None;
+        }
+
+        fn terminate_now(&mut self) -> Option<libc::pid_t> {
+            self.disarmed = true;
+            let pid = self
+                .known_pid
+                .take()
+                .or_else(|| unix_probe::read_positive_pid_file(&self.path))
+                .filter(|pid| *pid > 0);
+            if let Some(pid) = pid {
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
                 }
+            }
+            pid
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for KillPidFileOnDrop {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let _ = self.terminate_now();
             }
         }
     }
@@ -2577,32 +2728,78 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_escaped_holder_script(
+        dir: &Path,
+        name: &str,
+        pid_file: &Path,
+        close_stdout: bool,
+        pre_setsid_delay_ms: u64,
+    ) -> std::path::PathBuf {
+        let tmp_pid_file = pid_file.with_extension("pid.tmp");
+        let delay_line = if pre_setsid_delay_ms > 0 {
+            format!(
+                "time.sleep({}.{:03})\n",
+                pre_setsid_delay_ms / 1000,
+                pre_setsid_delay_ms % 1000
+            )
+        } else {
+            String::new()
+        };
+        let close_stdout_line = if close_stdout {
+            "    os.close(1)\n"
+        } else {
+            ""
+        };
+        let body = format!(
+            "#!/usr/bin/env python3\nimport os, time\n{delay_line}r, w = os.pipe()\npid = os.fork()\nif pid == 0:\n    os.close(r)\n    os.setsid()\n{close_stdout_line}    with open({tmp:?}, 'w') as f:\n        f.write(f'{{os.getpid()}}\\n')\n    os.replace({tmp:?}, {pid:?})\n    os.write(w, b'1')\n    os.close(w)\n    time.sleep(10)\n    os._exit(0)\nos.close(w)\nos.read(r, 1)\nos.close(r)\nos.write(1, b'--no-community --no-model-autodiscovery\\n')\nos._exit(0)\n",
+            tmp = tmp_pid_file.to_string_lossy(),
+            pid = pid_file.to_string_lossy()
+        );
+        write_unix_script(dir, name, &body)
+    }
+
+    #[cfg(unix)]
+    fn expect_published_pid(path: &Path, outcome: &unix_probe::ReadyProbeOutcome) -> libc::pid_t {
+        unix_probe::read_positive_pid_file(path).unwrap_or_else(|| {
+            panic!(
+                "expected published descendant PID file {} (ready={}, probe_result={:?})",
+                path.display(),
+                outcome.ready_at.is_some(),
+                outcome.result
+            )
+        })
+    }
+
+    #[cfg(unix)]
     #[test]
     fn escaped_pipe_holder_returns_cleanup_error_without_signaling_unowned_pgid() {
         let dir = tempfile::tempdir().unwrap();
 
         let hold_pid_file = dir.path().join("escaped-hold.pid");
-        let hold_script = write_unix_script(
-            dir.path(),
-            "escaped-hold.py",
-            &format!(
-                "#!/usr/bin/env python3\nimport os, time\nr, w = os.pipe()\npid = os.fork()\nif pid == 0:\n    os.close(r)\n    os.setsid()\n    with open({:?}, 'w') as f:\n        f.write(f'{{os.getpid()}}\\n')\n    os.write(w, b'1')\n    os.close(w)\n    time.sleep(10)\n    os._exit(0)\nos.close(w)\nos.read(r, 1)\nos.close(r)\nos.write(1, b'--no-community --no-model-autodiscovery\\n')\nos._exit(0)\n",
-                hold_pid_file.to_string_lossy()
-            ),
-        );
+        let mut cleanup_hold = KillPidFileOnDrop::new(hold_pid_file.clone());
+        let hold_script =
+            write_escaped_holder_script(dir.path(), "escaped-hold.py", &hold_pid_file, false, 0);
 
-        let started = Instant::now();
-        let hold_result = run_bounded_stdout_command_with_teardown_timeouts(
+        let hold_outcome = unix_probe::run_unix_after_ready_file(
             &hold_script,
             &["--help"],
-            Duration::from_millis(200),
-            DEFAULT_PROBE_MAX_STDOUT_BYTES,
-            Duration::from_millis(200),
-            Duration::from_millis(200),
+            &hold_pid_file,
+            unix_probe::ReadyProbeLimits {
+                ready_timeout: Duration::from_secs(5),
+                timeout: Duration::from_millis(200),
+                max_stdout_bytes: DEFAULT_PROBE_MAX_STDOUT_BYTES,
+                teardown_wait_timeout: Duration::from_millis(200),
+                teardown_reader_timeout: Duration::from_millis(200),
+            },
         );
-        let escaped_hold_pid = wait_for_pid_file(&hold_pid_file);
-        let cleanup_hold = KillPidOnDrop(Some(escaped_hold_pid));
-        let hold_err = hold_result.expect_err("escaped stdout holder must fail closed");
+        let escaped_hold_pid = expect_published_pid(&hold_pid_file, &hold_outcome);
+        cleanup_hold.record_pid(escaped_hold_pid);
+        let hold_ready_at = hold_outcome
+            .ready_at
+            .expect("escaped stdout holder fixture must publish its ready PID file");
+        let hold_err = hold_outcome
+            .result
+            .expect_err("escaped stdout holder must fail closed");
         assert!(
             matches!(hold_err, BoundedProbeError::Cleanup(_)),
             "unexpected error: {hold_err}"
@@ -2613,36 +2810,43 @@ mod tests {
             "{hold_text}"
         );
         assert!(hold_text.contains("timed out"), "{hold_text}");
-        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(
+            hold_ready_at.elapsed() < Duration::from_secs(2),
+            "post-ready teardown took too long: {:?}",
+            hold_ready_at.elapsed()
+        );
         assert!(
             !unix_pid_is_esrch(escaped_hold_pid),
             "probe must not signal an escaped unowned process group"
         );
-        drop(cleanup_hold);
+        assert_eq!(cleanup_hold.terminate_now(), Some(escaped_hold_pid));
         assert_unix_pid_exited(escaped_hold_pid);
 
         let closed_pid_file = dir.path().join("escaped-closed.pid");
-        let closed_script = write_unix_script(
-            dir.path(),
-            "escaped-closed.py",
-            &format!(
-                "#!/usr/bin/env python3\nimport os, time\nr, w = os.pipe()\npid = os.fork()\nif pid == 0:\n    os.close(r)\n    os.setsid()\n    os.close(1)\n    with open({:?}, 'w') as f:\n        f.write(f'{{os.getpid()}}\\n')\n    os.write(w, b'1')\n    os.close(w)\n    time.sleep(10)\n    os._exit(0)\nos.close(w)\nos.read(r, 1)\nos.close(r)\nos.write(1, b'--no-community --no-model-autodiscovery\\n')\nos._exit(0)\n",
-                closed_pid_file.to_string_lossy()
-            ),
-        );
+        let mut cleanup_closed = KillPidFileOnDrop::new(closed_pid_file.clone());
+        let closed_script =
+            write_escaped_holder_script(dir.path(), "escaped-closed.py", &closed_pid_file, true, 0);
 
-        let closed_started = Instant::now();
-        let closed_result = run_bounded_stdout_command_with_teardown_timeouts(
+        let closed_outcome = unix_probe::run_unix_after_ready_file(
             &closed_script,
             &["--help"],
-            Duration::from_secs(3),
-            DEFAULT_PROBE_MAX_STDOUT_BYTES,
-            Duration::from_millis(200),
-            Duration::from_millis(200),
+            &closed_pid_file,
+            unix_probe::ReadyProbeLimits {
+                ready_timeout: Duration::from_secs(5),
+                timeout: Duration::from_secs(3),
+                max_stdout_bytes: DEFAULT_PROBE_MAX_STDOUT_BYTES,
+                teardown_wait_timeout: Duration::from_millis(200),
+                teardown_reader_timeout: Duration::from_millis(200),
+            },
         );
-        let escaped_closed_pid = wait_for_pid_file(&closed_pid_file);
-        let cleanup_closed = KillPidOnDrop(Some(escaped_closed_pid));
-        let closed_err = closed_result.expect_err("escaped closed-stdout child must fail closed");
+        let escaped_closed_pid = expect_published_pid(&closed_pid_file, &closed_outcome);
+        cleanup_closed.record_pid(escaped_closed_pid);
+        let closed_ready_at = closed_outcome
+            .ready_at
+            .expect("escaped closed-stdout holder fixture must publish its ready PID file");
+        let closed_err = closed_outcome
+            .result
+            .expect_err("escaped closed-stdout child must fail closed");
         assert!(
             matches!(closed_err, BoundedProbeError::Cleanup(_)),
             "unexpected error: {closed_err}"
@@ -2652,9 +2856,213 @@ mod tests {
             closed_text.contains("drain probe process group after exit"),
             "{closed_text}"
         );
-        assert!(closed_started.elapsed() < Duration::from_secs(4));
-        drop(cleanup_closed);
+        assert!(
+            closed_ready_at.elapsed() < Duration::from_secs(2),
+            "post-ready teardown took too long: {:?}",
+            closed_ready_at.elapsed()
+        );
+        assert!(
+            !unix_pid_is_esrch(escaped_closed_pid),
+            "probe must not signal an escaped unowned process group"
+        );
+        assert_eq!(cleanup_closed.terminate_now(), Some(escaped_closed_pid));
         assert_unix_pid_exited(escaped_closed_pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_pipe_holder_with_pre_readiness_delay_exceeding_timeout_still_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("delayed-escaped-hold.pid");
+        let mut cleanup = KillPidFileOnDrop::new(pid_file.clone());
+        let script = write_escaped_holder_script(
+            dir.path(),
+            "delayed-escaped-hold.py",
+            &pid_file,
+            false,
+            350,
+        );
+
+        let started = Instant::now();
+        let outcome = unix_probe::run_unix_after_ready_file(
+            &script,
+            &["--help"],
+            &pid_file,
+            unix_probe::ReadyProbeLimits {
+                ready_timeout: Duration::from_secs(5),
+                timeout: Duration::from_millis(200),
+                max_stdout_bytes: DEFAULT_PROBE_MAX_STDOUT_BYTES,
+                teardown_wait_timeout: Duration::from_millis(200),
+                teardown_reader_timeout: Duration::from_millis(200),
+            },
+        );
+        let escaped_pid = expect_published_pid(&pid_file, &outcome);
+        cleanup.record_pid(escaped_pid);
+        let ready_at = outcome
+            .ready_at
+            .expect("delayed escaped holder fixture must publish its ready PID file");
+        assert!(
+            ready_at.duration_since(started) >= Duration::from_millis(350),
+            "fixture must delay readiness beyond the 200 ms probe timeout"
+        );
+        let err = outcome
+            .result
+            .expect_err("delayed escaped stdout holder must fail closed");
+        assert!(
+            matches!(err, BoundedProbeError::Cleanup(_)),
+            "unexpected error: {err}"
+        );
+        let delayed_text = err.to_string();
+        assert!(
+            delayed_text.contains("verify probe pipe holders exited"),
+            "{delayed_text}"
+        );
+        assert!(delayed_text.contains("timed out"), "{delayed_text}");
+        assert!(
+            ready_at.elapsed() < Duration::from_secs(2),
+            "post-ready teardown took too long: {:?}",
+            ready_at.elapsed()
+        );
+        assert!(
+            !unix_pid_is_esrch(escaped_pid),
+            "probe must not signal an escaped unowned process group"
+        );
+        assert_eq!(cleanup.terminate_now(), Some(escaped_pid));
+        assert_unix_pid_exited(escaped_pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_probe_times_out_slow_startup_before_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("slow-startup-escape.pid");
+        let _cleanup = KillPidFileOnDrop::new(pid_file.clone());
+        let script = write_escaped_holder_script(
+            dir.path(),
+            "slow-startup-escape.py",
+            &pid_file,
+            false,
+            5_000,
+        );
+
+        let started = Instant::now();
+        let err = run_bounded_stdout_command_with_teardown_timeouts(
+            &script,
+            &["--help"],
+            Duration::from_millis(150),
+            DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .expect_err("slow startup past probe timeout must time out cleanly");
+        assert!(
+            matches!(err, BoundedProbeError::Timeout(_)),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "startup timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !pid_file.exists(),
+            "timed-out startup must be terminated before publishing an escaped PID"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ready_barrier_drains_owned_subprocess_when_fixture_crashes_or_stalls_before_ready() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing_ready_file = dir.path().join("crash-missing.pid");
+        let owned_pid_file = dir.path().join("crash-owned.pid");
+        let owned_tmp_file = dir.path().join("crash-owned.pid.tmp");
+        let mut owned_cleanup = KillPidFileOnDrop::new(owned_pid_file.clone());
+        let crash_script = write_unix_script(
+            dir.path(),
+            "crash-before-ready.sh",
+            &format!(
+                "#!/bin/sh\nsleep 60 &\nprintf '%s\\n' \"$!\" > \"{}\"\nmv \"{}\" \"{}\"\nexit 1\n",
+                owned_tmp_file.display(),
+                owned_tmp_file.display(),
+                owned_pid_file.display()
+            ),
+        );
+
+        let crash_started = Instant::now();
+        let crash_outcome = unix_probe::run_unix_after_ready_file(
+            &crash_script,
+            &["--help"],
+            &missing_ready_file,
+            unix_probe::ReadyProbeLimits {
+                ready_timeout: Duration::from_secs(5),
+                timeout: Duration::from_millis(200),
+                max_stdout_bytes: DEFAULT_PROBE_MAX_STDOUT_BYTES,
+                teardown_wait_timeout: Duration::from_millis(200),
+                teardown_reader_timeout: Duration::from_millis(200),
+            },
+        );
+        assert!(crash_outcome.ready_at.is_none());
+        let crash_err = crash_outcome
+            .result
+            .expect_err("fixture crashing before readiness must fail closed");
+        assert!(
+            matches!(crash_err, BoundedProbeError::Wait(_)),
+            "unexpected error: {crash_err}"
+        );
+        assert!(
+            crash_err
+                .to_string()
+                .contains("exited before publishing ready file"),
+            "{crash_err}"
+        );
+        assert!(
+            crash_started.elapsed() < Duration::from_secs(3),
+            "crashed fixture must fail fast without waiting for ready timeout: {:?}",
+            crash_started.elapsed()
+        );
+        let owned_pid = unix_probe::read_positive_pid_file(&owned_pid_file)
+            .expect("crashing fixture must record its owned descendant PID before exiting");
+        assert_unix_pid_exited(owned_pid);
+        owned_cleanup.disarm();
+
+        let stalled_ready_file = dir.path().join("stalled-missing.pid");
+        let stalled_script =
+            write_unix_script(dir.path(), "stall-before-ready.sh", "#!/bin/sh\nsleep 60\n");
+
+        let stalled_started = Instant::now();
+        let stalled_outcome = unix_probe::run_unix_after_ready_file(
+            &stalled_script,
+            &["--help"],
+            &stalled_ready_file,
+            unix_probe::ReadyProbeLimits {
+                ready_timeout: Duration::from_millis(100),
+                timeout: Duration::from_millis(200),
+                max_stdout_bytes: DEFAULT_PROBE_MAX_STDOUT_BYTES,
+                teardown_wait_timeout: Duration::from_millis(200),
+                teardown_reader_timeout: Duration::from_millis(200),
+            },
+        );
+        assert!(stalled_outcome.ready_at.is_none());
+        let stalled_err = stalled_outcome
+            .result
+            .expect_err("fixture stalling past ready timeout must fail closed");
+        assert!(
+            matches!(stalled_err, BoundedProbeError::Wait(_)),
+            "unexpected error: {stalled_err}"
+        );
+        assert!(
+            stalled_err
+                .to_string()
+                .contains("did not publish ready file"),
+            "{stalled_err}"
+        );
+        assert!(
+            stalled_started.elapsed() < Duration::from_secs(2),
+            "stalled fixture teardown took too long: {:?}",
+            stalled_started.elapsed()
+        );
     }
 
     #[cfg(windows)]

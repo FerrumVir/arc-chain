@@ -18,6 +18,31 @@ All notable changes to ARC Chain are tracked here. This project follows
 >   which was merged to main only on 2026-06-16 (f6bee03).
 > - **Nothing on the live network runs v0.7.11.**
 
+## v0.8.30 - Release-preparation snapshot (2026-11-30)
+
+> **Candidate note:** This entry records the v0.8.30 release-preparation
+> snapshot. It does not claim publication, deployment, completed fleet
+> recovery, or 100 active operators.
+
+- Verified whole-worker reward settlement reconciles against authoritative
+  same-domain committed job, worker-certificate, and recovery-probe markers
+  (both v3 reserved markers and shape-checked legacy markers while rejecting
+  ordinary dust accounts and mismatched recovery domains).
+- When a worker certificate or recovery probe was already rewarded under a
+  prior job, the coordinator stops futile background settlement retries,
+  prunes the durable settlement journal so restart replay does not revive the
+  retry loop, releases unpaid and high-water settlement capacity, and reports
+  clearly that the current job was not newly rewarded without fabricating a
+  mined receipt from a marker.
+- Actual indexed same-job `0x25` mined receipts keep precedence over marker
+  conflicts, while live-mempool pending reward claims reconcile against
+  authoritative committed markers across work submission, idempotent replay,
+  recovery-probe status, reward-receipt, and reward-job lookups.
+- Corrupt reward indexes and settlement journals continue to fail closed,
+  ordinary transient settlement retries and shutdown cancellation remain
+  preserved, and no protocol, wire, signing, quorum, or reward-issuance rules
+  changed.
+
 ## v0.8.29 - Release-preparation snapshot (2026-11-29)
 
 > **Candidate note:** This entry records the v0.8.29 release-preparation
