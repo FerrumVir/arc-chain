@@ -686,7 +686,9 @@ test.describe("Keep-running lifecycle (auto-start + tray + auto-update)", () => 
     expect(supervisedBegin).toBeGreaterThanOrEqual(0);
     expect(supervisedEnd).toBeGreaterThan(supervisedBegin);
     const supervised = appShutdown.slice(supervisedBegin, supervisedEnd);
-    expect(supervised).toContain("match tokio::spawn(stop_managed_node).await");
+    expect(supervised).toMatch(
+      /let result\s*=\s*tokio::spawn\(stop_managed_node\)\.await;\s*disable_sharing_awake\(\);\s*match result\s*\{/,
+    );
     expect(supervised).toMatch(/if shutdown\.complete_drain_success\(ticket\)\s*\{\s*exit_app\(ticket\.exit_code\);/);
     const failure = supervised.slice(supervised.indexOf("Ok(Err(stop_error)) =>"));
     expect(failure).toContain("shutdown.complete_drain_failure");
