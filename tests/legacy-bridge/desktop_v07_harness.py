@@ -266,10 +266,25 @@ def wait_health(
     raise AssertionError(f"nothing answered /health on 127.0.0.1:{port} within {seconds}s")
 
 
+def collect_descendant_pids(root_pid: int, pairs: list[tuple[int, int]]) -> set[int]:
+    children_by_parent: dict[int, list[int]] = {}
+    for child_pid, parent_pid in pairs:
+        children_by_parent.setdefault(parent_pid, []).append(child_pid)
+    matched = {root_pid}
+    queue = [root_pid]
+    while queue:
+        current = queue.pop(0)
+        for child_pid in children_by_parent.get(current, ()):
+            if child_pid not in matched:
+                matched.add(child_pid)
+                queue.append(child_pid)
+    return matched
+
+
 def process_tree(pid: int) -> list[dict[str, object]]:
     if WINDOWS:
         script = (
-            f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -eq {pid} -or $_.ParentProcessId -eq {pid} }} "
+            "Get-CimInstance Win32_Process "
             "| Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
         )
         raw = subprocess.run(
@@ -277,20 +292,63 @@ def process_tree(pid: int) -> list[dict[str, object]]:
         ).stdout.strip()
         rows = json.loads(raw) if raw else []
         rows = rows if isinstance(rows, list) else [rows]
+        pairs = [
+            (int(row["ProcessId"]), int(row["ParentProcessId"]))
+            for row in rows
+            if row.get("ProcessId") is not None and row.get("ParentProcessId") is not None
+        ]
+        matched = collect_descendant_pids(pid, pairs)
         return [
             {"pid": row["ProcessId"], "exe": row["ExecutablePath"], "cmdline": row["CommandLine"] or ""}
             for row in rows
+            if row.get("ProcessId") is not None and int(row["ProcessId"]) in matched
         ]
     if sys.platform == "darwin":
-        def ps(field: str) -> str:
-            return subprocess.run(
-                ["ps", "-o", f"{field}=", "-p", str(pid)], capture_output=True, text=True, check=True
+        lines = subprocess.run(
+            ["ps", "-eo", "pid=,ppid="], capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+        pairs: list[tuple[int, int]] = []
+        for line in lines:
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                pairs.append((int(parts[0]), int(parts[1])))
+        matched = collect_descendant_pids(pid, pairs)
+        rows: list[dict[str, object]] = []
+        for row_pid in sorted(matched):
+            comm = subprocess.run(
+                ["ps", "-o", "comm=", "-p", str(row_pid)], capture_output=True, text=True
             ).stdout.strip()
-
-        return [{"pid": pid, "exe": ps("comm"), "cmdline": ps("command")}]
-    exe = os.readlink(f"/proc/{pid}/exe")
-    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
-    return [{"pid": pid, "exe": exe, "cmdline": cmdline}]
+            command = subprocess.run(
+                ["ps", "-o", "command=", "-p", str(row_pid)], capture_output=True, text=True
+            ).stdout.strip()
+            if comm or command:
+                rows.append({"pid": row_pid, "exe": comm, "cmdline": command})
+        return rows
+    pairs = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        row_pid = int(entry.name)
+        try:
+            status_text = (entry / "status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in status_text.splitlines():
+            if line.startswith("PPid:"):
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    pairs.append((row_pid, int(parts[1])))
+                break
+    matched = collect_descendant_pids(pid, pairs)
+    rows = []
+    for row_pid in sorted(matched):
+        try:
+            exe = os.readlink(f"/proc/{row_pid}/exe")
+            cmdline = Path(f"/proc/{row_pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        rows.append({"pid": row_pid, "exe": exe, "cmdline": cmdline})
+    return rows
 
 
 def node_process(pid: int, node_binary: Path) -> dict[str, object]:
@@ -325,9 +383,13 @@ def assert_no_seed(paths: list[Path], extra: str) -> list[str]:
         for path in [root] if root.is_file() else root.rglob("*"):
             if not path.is_file():
                 continue
+            if path.parent.name == "models" and (
+                path.suffix == ".gguf" or path.name.endswith(".gguf.partial")
+            ):
+                continue
             try:
                 payload = path.read_bytes()
-            except PermissionError:
+            except (PermissionError, FileNotFoundError):
                 unreadable.append(str(path))
                 continue
             if needle in payload:
@@ -390,20 +452,30 @@ def verify_running_bridge_node(
     return health, info, running
 
 
+def stop_and_verify_tree_exit(
+    node: DesktopNode,
+    tracked_pids: list[int],
+    timeout_seconds: float = 30.0,
+) -> None:
+    unique_pids = list(dict.fromkeys(tracked_pids))
+    node.stop()
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        still_alive = [tracked for tracked in unique_pids if pid_alive(tracked)]
+        if not still_alive:
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    raise AssertionError(f"stopping the desktop's child left node pid(s) {still_alive} running")
+
+
 def stop_and_verify_child_exit(
     node: DesktopNode,
     running_pid: int,
     timeout_seconds: float = 30.0,
 ) -> None:
-    node.stop()
-    deadline = time.monotonic() + timeout_seconds
-    while True:
-        if not pid_alive(running_pid):
-            return
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.25)
-    raise AssertionError(f"stopping the desktop's child left node pid {running_pid} running")
+    stop_and_verify_tree_exit(node, [running_pid], timeout_seconds=timeout_seconds)
 
 
 def previous_bridge_payload(asset: str, evidence: Path) -> tuple[str, str, bytes]:
@@ -542,20 +614,34 @@ def run(args: argparse.Namespace) -> None:
         report["health"], report["node_info"] = health, info
         report["node_process"] = {k: v for k, v in running.items() if k != "cmdline"}
         cmdline = str(running["cmdline"])
-        for required in ("--stake 0", "--min-stake 0", "--community-mode" if privacy_safe else "--no-community"):
+        for required in ("--stake 0", "--min-stake 0"):
             assert required in cmdline, f"{required} missing from {cmdline}"
-        if privacy_safe:
-            assert "--no-community" not in cmdline, f"--no-community in {cmdline}"
-            assert cmdline.count("--community-rpc-url") == len(pins["community_rpc_origins"]), cmdline
-        for forbidden in ("--validator-seed", "--model", "--shard-range", "--insecure-dev-validator-seed"):
+        for forbidden in ("--validator-seed", "--shard-range", "--insecure-dev-validator-seed"):
             assert forbidden not in cmdline, f"{forbidden} in {cmdline}"
+        promoted_shard = "--community-shard-worker" in cmdline
+        if promoted_shard:
+            assert privacy_safe, "non-privacy-safe pin must never activate compute"
+            for required in ("--threads 1", "--model"):
+                assert required in cmdline, f"{required} missing from {cmdline}"
+            for forbidden in ("--full-integer-worker", "--community-mode", "--community-rpc-url", "--no-community"):
+                assert forbidden not in cmdline, f"{forbidden} in {cmdline}"
+        else:
+            expected_mode = "--community-mode" if privacy_safe else "--no-community"
+            assert expected_mode in cmdline, f"{expected_mode} missing from {cmdline}"
+            assert "--model" not in cmdline, f"--model in observer cmdline: {cmdline}"
+            if privacy_safe:
+                assert "--no-community" not in cmdline, f"--no-community in {cmdline}"
+                assert cmdline.count("--community-rpc-url") == len(pins["community_rpc_origins"]), cmdline
         states = list(bridge_root.glob("nodes/desktop-*/bridge-state.json"))
         assert len(states) == 1, states
         state = json.loads(states[0].read_text(encoding="utf-8"))
         report["bridge_state"] = state
         assert state["legacy_kind"] == "desktop" and state["stake"] == 0
         assert state["community_registration"] is privacy_safe, state
-        assert state["compute"].startswith("off: the updated ARC desktop app asks")
+        if promoted_shard:
+            assert state["compute"].startswith("on (partial shard, "), state
+        else:
+            assert state["compute"].startswith("off:"), state
         assert state["node_address"] == str(info["validator"]).removeprefix("0x")
         if previous_state_path is not None:
             assert states[0] == previous_state_path, "upgrade replaced the bridge context"
@@ -581,7 +667,9 @@ def run(args: argparse.Namespace) -> None:
         assert not bridge_outputs, f"bridge outputs could not be scanned: {bridge_outputs}"
 
         print("== stop and start again: the launcher is fetched again, the verified cache is reused")
-        stop_and_verify_child_exit(node, int(running["pid"]))
+        assert node.process is not None
+        first_tree_pids = [int(row["pid"]) for row in process_tree(node.process.pid)] + [int(running["pid"])]
+        stop_and_verify_tree_exit(node, first_tree_pids)
         if original_identity is None:
             original_identity = bridge_identity(states[0])
             original_wal = read_wal_snapshot(Path(original_identity["data"]))
@@ -609,10 +697,51 @@ def run(args: argparse.Namespace) -> None:
         assert f"reusing the verified {node_tag} release cache" in bridge_log
         after_restart = snapshot_tree.snapshot(arc, True)
         assert after_restart == before, "the v0.7 data changed across a restart"
-        stop_and_verify_child_exit(node, int(restart_running["pid"]))
+        assert node.process is not None
+        restart_tree_pids = [int(row["pid"]) for row in process_tree(node.process.pid)] + [int(restart_running["pid"])]
+        stop_and_verify_tree_exit(node, restart_tree_pids)
         assert bridge_identity(states[0]) == original_identity, "restart changed the bridge identity or genesis"
         assert preserved_data.read_bytes() == b"preserve existing bridge data\n"
         assert_wal_prefix_retained(Path(original_identity["data"]), original_wal, "candidate restart")
+
+        print("== explicit desktop compute opt-out stays observer without launching model preparation")
+        opt_out = subprocess.run(
+            [str(managed_binary_path(home)), "--legacy-bridge-compute", "off"],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, HOME=str(home)),
+            creationflags=creation_flags() if WINDOWS else 0,
+            check=True,
+        )
+        assert "Compute contribution is off" in opt_out.stdout, opt_out.stdout
+        consent_path = states[0].parent / "compute-consent"
+        assert consent_path.read_text(encoding="utf-8").strip() == "no"
+        start_node(node, github.base, "0.7.11", config)
+        _, opt_out_info, opt_out_running = verify_running_bridge_node(
+            node,
+            node_binary,
+            pinned_node_sha,
+            node_version,
+            120,
+            expected_address=original_identity["address"],
+        )
+        assert node.process is not None
+        opt_out_tree = process_tree(node.process.pid)
+        assert not any("--legacy-bridge-prepare-model" in str(row["cmdline"]) for row in opt_out_tree), opt_out_tree
+        opt_out_cmdline = str(opt_out_running["cmdline"])
+        assert "--model" not in opt_out_cmdline, opt_out_cmdline
+        assert "--community-shard-worker" not in opt_out_cmdline, opt_out_cmdline
+        opt_out_state = json.loads(states[0].read_text(encoding="utf-8"))
+        if privacy_safe:
+            assert opt_out_state["compute"] == "off: the operator turned compute contribution off", opt_out_state
+        else:
+            assert opt_out_state["compute"].startswith("off:"), opt_out_state
+        report["opt_out_node_info"] = opt_out_info
+        stop_and_verify_tree_exit(
+            node,
+            [int(row["pid"]) for row in opt_out_tree] + [int(opt_out_running["pid"])],
+        )
+        assert consent_path.read_text(encoding="utf-8").strip() == "no"
 
         if scenario == "previous-bridge":
             print("== the previous node reopens upgraded data after the desktop kills its child")

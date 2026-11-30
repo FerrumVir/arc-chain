@@ -36,7 +36,7 @@ macOS or Windows-version floor.
 
 ## Linux and macOS
 
-For the published v0.8.28 release, download the installer from the
+For the published v0.8.29 release, download the installer from the
 owner-created protected source tag and pin the same version when running it.
 Keeping download and execution separate makes network errors visible and
 lets you inspect the script first.
@@ -45,24 +45,25 @@ The v0.8.x release is intentionally not GitHub's global `latest` while legacy
 v0.7 updaters remain deployed. Those unsigned updaters are not a migration
 path. This release uses `desktop-update-existing-validators-v1`, while
 validators remain on v0.8.26.
-The v0.8.28 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
+The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 An exact protected tag and verified installer do not reconstruct those inputs.
 
-Installs whose released v0.7 updater still runs unattended can instead be
-moved only by a separately qualified, owner-published legacy bridge release
-with the required cutover and retirement evidence; v0.8.28 does not supply it. It starts the pinned,
-signature-verified v0.8 node at stake 0 in a fresh data directory and never
-writes v0.7 data. See [LEGACY-BRIDGE.md](LEGACY-BRIDGE.md).
+Installs whose released v0.7 updater still runs unattended can instead use a
+separately qualified, owner-published legacy bridge release. The bridge uses
+its separate preserved-data path; it does not authorize the installer to
+migrate old chain state. It starts the pinned, signature-verified v0.8 node
+at stake 0 in a fresh data directory and leaves v0.7 data preserved. See
+[LEGACY-BRIDGE.md](LEGACY-BRIDGE.md).
 
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.28/install.sh
-ARC_INSTALL_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.29/install.sh
+ARC_INSTALL_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.28
+bash install.sh --version 0.8.29
 ```
 
 The branch above uses `sha256sum` on Linux and the standard `shasum` fallback
@@ -96,21 +97,21 @@ Choose one setup after verifying the installer. These are alternatives.
 Install a Linux user service under `~/.arc`:
 
 ```bash
-bash install.sh --version 0.8.28
+bash install.sh --version 0.8.29
 ```
 
 Install a Linux system service under `/var/lib/arc-chain`. The invoking `sudo`
 user owns the node identity and data; a direct root login uses root:
 
 ```bash
-sudo bash install.sh --version 0.8.28 --system-service
+sudo bash install.sh --version 0.8.29 --system-service
 ```
 
 Choose a custom installation directory, data directory, and ports:
 
 ```bash
 bash install.sh \
-  --version 0.8.28 \
+  --version 0.8.29 \
   --install-dir "$HOME/.arc-custom" \
   --data-dir "$HOME/arc-chain-data" \
   --port 19090 \
@@ -120,52 +121,57 @@ bash install.sh \
 Install files without starting a service or scheduling updates:
 
 ```bash
-bash install.sh --version 0.8.28 --no-service --no-auto-update
+bash install.sh --version 0.8.29 --no-service --no-auto-update
+```
+
+Keep the node explicitly in guarded observer-only mode (persists compute off and passes `--no-model-autodiscovery`):
+
+```bash
+bash install.sh --version 0.8.29 --observer-only
 ```
 
 Provide a verified model and let automatic mode choose the worker role:
 
 ```bash
-bash install.sh --version 0.8.28 --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.29 --model /absolute/path/to/model.gguf
 ```
 
 Keep whole-model execution explicitly:
 
 ```bash
-bash install.sh --version 0.8.28 --worker-mode full --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.29 --worker-mode full --model /absolute/path/to/model.gguf
 ```
 
 Require partial-shard qualification before changing an existing service:
 
 ```bash
-bash install.sh --version 0.8.28 --worker-mode shard --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.29 --worker-mode shard --model /absolute/path/to/model.gguf
 ```
 
-In published v0.8.28, the default node without `--model` is `--stake 0 --community-mode`,
-with the EVM RPC disabled (`resolved_worker_mode=observer`). It registers as a
-community observer/router without a model and cannot execute local model
-inference; passing `--worker-mode full` or `--worker-mode shard` without
-`--model` is rejected. Installing a model does not guarantee jobs or rewards;
-assignment and reward policy are network behavior, not an installer promise.
-In the current source-tree installer (unpublished v0.8.29 follow-up), observer
-installs require an authenticated release at or above v0.8.29 (which carries
-`--no-model-autodiscovery`) before changing files or services, render
-`--community-mode --no-model-autodiscovery` alongside the six
-`--community-rpc-url` relay origins so default-path GGUFs are not
-auto-discovered, scrub inherited `ARC_COMMUNITY_RPC_URLS` and `ARC_MODEL_URL`
-in `run-arc-node` across all modes, keep pinned older releases working with
-`--model`, and reconcile pre-guard observer or pre-scrub `full`/`shard` runners
-on same-version `--update-only`.
+In published v0.8.29, omitting `--model` enrolls eligible installations in
+compute by default: the installer verifies a reusable canonical artifact or
+prepares the pinned canonical model before replacing the running service, then
+runs memory and six-layer partial-shard admission. `--observer-only`
+persistently disables compute (`resolved_worker_mode=observer`);
+`--enable-compute` reenables automatic preparation. Explicit `--model`
+selections remain separate from the automatically managed model, and passing
+`--worker-mode full` or `--worker-mode shard` without `--model` is rejected.
+A failed automatic preparation or admission stays in guarded observer mode and
+is retried by later updater runs, without falling back to whole-model
+execution. Stopped and disabled services retain their prior state.
 
-The unpublished v0.8.29 installer also changes the default without `--model`:
-eligible installations prepare the pinned canonical model automatically and
-qualify for partial-shard execution before replacing the running service.
-`--observer-only` persistently disables compute; `--enable-compute` reenables
-automatic preparation. Explicit model selections remain separate from the
-automatically managed model. A failed automatic preparation or admission stays
-observer and is retried by later updater runs, without falling back to
-whole-model execution. Stopped and disabled services retain their prior state.
-This describes source under qualification, not a published fleet rollout.
+Observer installs (`--observer-only` or observer fallback) enforce an
+authenticated release at or above v0.8.29 (which carries
+`--no-model-autodiscovery`) before changing files or services, launch with
+`--stake 0 --community-mode --no-model-autodiscovery` and the EVM RPC disabled
+alongside the six `--community-rpc-url` relay origins so default-path GGUFs
+are not auto-discovered, scrub inherited `ARC_COMMUNITY_RPC_URLS` and
+`ARC_MODEL_URL` in `run-arc-node` across all modes, keep pinned older releases
+working with `--model`, and reconcile pre-guard observer or pre-scrub
+`full`/`shard` runners on same-version `--update-only`. Installing a model
+does not guarantee jobs or rewards; assignment and reward policy are network
+behavior, not an installer promise. Release qualification and publication do
+not prove live fleet adoption, unbounded scaling, or 100 active operators.
 
 With `--model`, `--worker-mode` (`ARC_WORKER_MODE`) accepts `auto`, `shard`, or
 `full` and defaults to `auto`. The installer writes `worker-policy.conf` with
@@ -245,8 +251,11 @@ missing validator approval quorum. Absence means consensus rejects reward tx
 
 #### Download and verify the exact worker model
 
-The desktop app downloads and verifies this artifact automatically. A headless
-operator must stage the same bytes explicitly. The supported artifact is
+Both the desktop app and default-enrolled v0.8.29 headless installs prepare and
+verify this artifact automatically when eligible. A headless operator choosing
+an explicit `--model` path (for example `--worker-mode full`,
+`--worker-mode shard`, or an offline/pre-staged host) stages and verifies the
+same bytes explicitly. The supported artifact is
 `llama-2-7b-chat.Q4_K_M.gguf`, exactly 4,081,004,224 bytes, with SHA-256
 `08a5566d61d7cb6b420c3e4387a39e0078e1f2fe5f055f3a03887385304d4bfa`.
 The hash, not the filename or download host, is the trust boundary.
@@ -263,7 +272,7 @@ printf '%s  %s\n' \
   08a5566d61d7cb6b420c3e4387a39e0078e1f2fe5f055f3a03887385304d4bfa \
   "$HOME/.arc-models/llama2-7b.gguf" | sha256sum -c -
 
-bash install.sh --version 0.8.28 \
+bash install.sh --version 0.8.29 \
   --model "$HOME/.arc-models/llama2-7b.gguf"
 ```
 
@@ -402,7 +411,7 @@ fresh data directory it writes `genesis.network-hash`. Startup fails closed if
 an existing WAL has no marker or if the stored hash differs from the selected
 genesis. A reachable HTTP process is not permission to bypass that check.
 
-Do not point v0.8.28 at a v0.7.11-or-earlier data directory. For a stake-zero
+Do not point v0.8.29 at a v0.7.11-or-earlier data directory. For a stake-zero
 observer, stop the old service, back up its identity and data for forensics, and
 install with a fresh data directory (for example a new `--data-dir` path). Do
 not copy the old WAL into it. A validator may move state only through the
@@ -519,14 +528,14 @@ needed to diagnose a failed recovery.
 
 | Symptom | Safe check and action |
 |---|---|
-| `sudo authorization failed` | Install as the login user with `bash install.sh --version 0.8.28 --user-service`, or deliberately use `sudo bash install.sh --version 0.8.28 --system-service`. Do not mix the two scopes. |
+| `sudo authorization failed` | Install as the login user with `bash install.sh --version 0.8.29 --user-service`, or deliberately use `sudo bash install.sh --version 0.8.29 --system-service`. Do not mix the two scopes. |
 | `No systemd user manager is reachable` over SSH | Use the explicit system service command above, or install with `--no-service` and run the printed command under your own supervisor. `sudo loginctl enable-linger "$USER"` is an optional administrator decision for a user service that must start before login. |
 | Model file is unreadable | As the account that will run the node, use `test -r /absolute/path/to/model.gguf`. Move the model to a directory that account can traverse or correct only the specific file/directory ownership; do not make the model or identity world-writable. |
 | Port is already in use | On Linux inspect `ss -ltnp` for RPC and `ss -lunp` for P2P, then choose unused explicit values with `--port` and `--p2p-port`. Do not kill an unidentified process. |
 | Service starts but health is `degraded` | Read the matching user/system journal above, confirm peers and the selected genesis/checkpoint, and run `bash scripts/arc-diagnose.sh` from a reviewed checkout. `degraded` is not fixed by exposing RPC publicly or reusing an old WAL. |
 | Update says no existing installation | Run the updater from the same install scope and exact install directory recorded in `install.conf`. Installs created with `--no-service` or `--no-auto-update` intentionally have no retained `arc-installer`; download, verify, and rerun `install.sh` manually. |
 | Legacy adoption rejects a service or PID | Do not rename or weaken files to bypass the check. Confirm that the service is the unmodified v0.7 default, that both `arc-updater` units are present or absent together, that `node.pid` still names the live ARC process, and that `~/.arc` plus its ancestors are not symlinks or group/world writable. Stop and preserve an unrecognized custom layout for manual review. |
-| Installer reports an incomplete release or checksum/signature failure | Stop. Confirm the exact v0.8.28 release contains every required platform asset and signed manifest. Never fall back to a desktop package, a moving URL, or an unsigned older binary. |
+| Installer reports an incomplete release or checksum/signature failure | Stop. Confirm the exact v0.8.29 release contains every required platform asset and signed manifest. Never fall back to a desktop package, a moving URL, or an unsigned older binary. |
 
 For a support report, share the operating system/architecture, release version,
 service scope, redacted journal error, local `/health` response, and the output
@@ -568,17 +577,19 @@ Linux system service:
 sudo /var/lib/arc-chain/bin/arc-installer --update-only --install-dir /var/lib/arc-chain --system-service
 ```
 
-Those commands intentionally do not pin v0.8.28: update mode resolves the
+Those commands intentionally do not pin v0.8.29: update mode resolves the
 newest complete release and refuses any downgrade. When the resolved release
 matches the installed version, `--update-only` checks `worker-policy.conf`: if
 the policy revision, running installer SHA-256, configured mode, model path, and
 `run-arc-node` launcher already match—and any `auto` whole-model fallback still
 does not qualify for partial shards—it exits as a no-op (`Already up to date`).
-When `worker-policy.conf` is missing or stale, or when an `auto` whole-model
-fallback now passes host-memory and offline `--check-only` qualification,
-same-version `--update-only` verifies the signed release manifest and reconciles
-the launcher policy in place (promoting `auto` from `full` to `shard` when
-eligible). On an older installation whose scheduled `arc-installer` predates
+When `worker-policy.conf` is missing or stale, when pending automatic canonical
+model preparation or a pre-guard observer/pre-scrub runner needs
+reconciliation, or when an `auto` whole-model fallback now passes host-memory
+and offline `--check-only` qualification, same-version `--update-only` verifies
+the signed release manifest and reconciles the launcher policy in place
+(promoting `auto` from `full` to `shard` when eligible). On an older
+installation whose scheduled `arc-installer` predates
 `worker-policy.conf`, the first scheduled update upgrades `arc-node` and
 replaces `arc-installer` with the signed new installer, and the next scheduled
 cycle (or manual `--update-only` run) reconciles the worker policy. `arc-installer`
@@ -590,10 +601,10 @@ a freshly downloaded and SHA-256-verified `install.sh`.
 Pinning is deterministic and never means “nearest available version”:
 
 ```bash
-bash install.sh --version 0.8.28
+bash install.sh --version 0.8.29
 ```
 
-If `v0.8.28` lacks any required asset or checksum, installation fails with the
+If `v0.8.29` lacks any required asset or checksum, installation fails with the
 missing filename. If a newer version is already installed, the command refuses
 to downgrade it.
 
@@ -606,7 +617,7 @@ the same release and the allowed-signers file from the protected source tag:
 - `arc-cli-windows-x86_64.exe`
 - `SHA256SUMS`
 - `SHA256SUMS.sig`
-- `release/arc-release-allowed-signers` from tag `v0.8.28`
+- `release/arc-release-allowed-signers` from tag `v0.8.29`
 
 Windows OpenSSH 8.1 or newer is required; `ssh -V` prints the installed
 version. First use that client to authenticate the exact manifest, then compare

@@ -211,28 +211,71 @@ pub fn verify_and_record_model(
     write_atomic(&layout.model_record(), &serde_json::to_vec_pretty(&record)?)
 }
 
-pub fn decide(layout: &Layout, invocation: &LegacyInvocation, pins: &Pins) -> Result<Compute> {
-    if invocation.kind == LegacyKind::Desktop {
-        return Ok(Compute::Off(
-            "the updated ARC desktop app asks whether this computer keeps contributing compute"
-                .to_string(),
-        ));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeEnrollment {
+    DefaultEnrolled,
+    ExplicitOptIn,
+    ExplicitOptOut,
+}
+
+pub fn enrollment(layout: &Layout) -> Result<ComputeEnrollment> {
+    match read_consent(layout)? {
+        None => Ok(ComputeEnrollment::DefaultEnrolled),
+        Some(true) => Ok(ComputeEnrollment::ExplicitOptIn),
+        Some(false) => Ok(ComputeEnrollment::ExplicitOptOut),
     }
+}
+
+pub fn candidate_model_paths(
+    layout: &Layout,
+    invocation: &LegacyInvocation,
+    pins: &Pins,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Some(model) = &invocation.model {
+        push_unique(model.clone());
+    }
+    push_unique(layout.model_destination(&pins.model.file_name));
+    push_unique(layout.root.join("models").join(&pins.model.file_name));
+    push_unique(layout.root.join("models").join("standard.gguf"));
+    push_unique(layout.root.join(&pins.model.file_name));
+    candidates
+}
+
+pub fn should_auto_prepare(layout: &Layout, pins: &Pins, compute: &Compute) -> Result<bool> {
+    if !pins.node_release.worker_names_privacy_safe || compute.is_on() {
+        return Ok(false);
+    }
+    Ok(enrollment(layout)? != ComputeEnrollment::ExplicitOptOut)
+}
+
+pub fn decide(layout: &Layout, invocation: &LegacyInvocation, pins: &Pins) -> Result<Compute> {
+    let _ = invocation;
     if !pins.node_release.worker_names_privacy_safe {
         return Ok(Compute::Off(format!(
             "arc-node {} would publish this computer's hostname when it registers, so community registration and compute stay off until a bridge release pins a privacy-safe build",
             pins.node_release.version
         )));
     }
-    match read_consent(layout)? {
-        None => Ok(Compute::Off("no compute consent has been recorded".to_string())),
-        Some(false) => Ok(Compute::Off(
+    match enrollment(layout)? {
+        ComputeEnrollment::ExplicitOptOut => Ok(Compute::Off(
             "the operator turned compute contribution off".to_string(),
         )),
-        Some(true) => match verified_model(layout, pins)? {
+        ComputeEnrollment::ExplicitOptIn => match verified_model(layout, pins)? {
             Some(model) => Ok(Compute::On(model)),
             None => Ok(Compute::Off(
-                "consent is recorded but no verified model is; run --legacy-bridge-compute on again".to_string(),
+                "consent is recorded and pinned model preparation is pending".to_string(),
+            )),
+        },
+        ComputeEnrollment::DefaultEnrolled => match verified_model(layout, pins)? {
+            Some(model) => Ok(Compute::On(model)),
+            None => Ok(Compute::Off(
+                "automatic compute activation is pending pinned model preparation".to_string(),
             )),
         },
     }
@@ -244,20 +287,48 @@ pub fn next_step(
     pins: &Pins,
     compute: &Compute,
 ) -> String {
-    match (invocation.kind, compute) {
-        (LegacyKind::Desktop, _) => {
-            "Open ARC Node, then Settings > Check for updates > Install, and answer \"Keep contributing compute?\".".to_string()
-        }
-        (LegacyKind::Headless, Compute::On(_)) => format!(
+    if !pins.node_release.worker_names_privacy_safe {
+        return match invocation.kind {
+            LegacyKind::Desktop => {
+                "Nothing to do now: the next bridge release enables community registration, or update ARC Node via Settings > Check for updates > Install."
+                    .to_string()
+            }
+            LegacyKind::Headless => {
+                "Nothing to do now: the next bridge release enables community registration and automatic compute activation."
+                    .to_string()
+            }
+        };
+    }
+    match (
+        invocation.kind,
+        compute,
+        read_consent(layout).ok().flatten(),
+    ) {
+        (LegacyKind::Desktop, Compute::On(_), _) => format!(
+            "Compute is on. To stop contributing: {} --legacy-bridge-compute off (or update ARC Node via Settings > Check for updates > Install), then restart the node.",
+            layout.launcher.display()
+        ),
+        (LegacyKind::Headless, Compute::On(_), _) => format!(
             "Compute is on. To stop contributing: {} --legacy-bridge-compute off, then restart the node.",
             layout.launcher.display()
         ),
-        (LegacyKind::Headless, Compute::Off(_)) if !pins.node_release.worker_names_privacy_safe => {
-            "Nothing to do now: the next bridge release enables community registration, and then you can opt in to compute.".to_string()
-        }
-        (LegacyKind::Headless, Compute::Off(_)) => {
+        (LegacyKind::Desktop, Compute::Off(_), Some(false)) => {
             let model = match &invocation.model {
-                Some(model) => format!(" --model {}", model.display().to_string().trim_matches('"')),
+                Some(model) => {
+                    format!(" --model {}", model.display().to_string().trim_matches('"'))
+                }
+                None => " --download-model".to_string(),
+            };
+            format!(
+                "Compute is off. To contribute compute: {} --legacy-bridge-compute on{model}, then restart the node, or update ARC Node via Settings > Check for updates > Install.",
+                layout.launcher.display()
+            )
+        }
+        (LegacyKind::Headless, Compute::Off(_), Some(false)) => {
+            let model = match &invocation.model {
+                Some(model) => {
+                    format!(" --model {}", model.display().to_string().trim_matches('"'))
+                }
                 None => " --download-model".to_string(),
             };
             format!(
@@ -265,6 +336,14 @@ pub fn next_step(
                 layout.launcher.display()
             )
         }
+        (LegacyKind::Desktop, Compute::Off(_), _) => format!(
+            "Automatic compute activation prepares the pinned model while serving as an observer. To opt out: {} --legacy-bridge-compute off, then restart the node. You can also update ARC Node via Settings > Check for updates > Install.",
+            layout.launcher.display()
+        ),
+        (LegacyKind::Headless, Compute::Off(_), _) => format!(
+            "Automatic compute activation prepares the pinned model while serving as an observer. To opt out: {} --legacy-bridge-compute off, then restart the node.",
+            layout.launcher.display()
+        ),
     }
 }
 
@@ -311,18 +390,41 @@ mod tests {
     }
 
     #[test]
-    fn desktop_never_turns_compute_on() {
-        let temp = TempDir::new("consent-desktop");
-        let (layout, mut invocation) = headless(&temp, None);
+    fn default_enrolled_desktop_and_headless_activate_with_verified_model_and_honor_opt_out() {
+        let temp = TempDir::new("consent-default-enrolled");
+        let model_body = b"pretend these are the exact pinned model bytes".to_vec();
+        let model = temp.path().join("llama.gguf");
+        fs::write(&model, &model_body).unwrap();
+        let (layout, mut invocation) = headless(&temp, Some(model.clone()));
         invocation.kind = LegacyKind::Desktop;
-        let pins = privacy_safe_pins(b"model");
-        write_consent(&layout, true).unwrap();
-        assert!(!decide(&layout, &invocation, &pins).unwrap().is_on());
+        let pins = privacy_safe_pins(&model_body);
+
+        let before_model = decide(&layout, &invocation, &pins).unwrap();
+        assert!(!before_model.is_on());
+        assert!(should_auto_prepare(&layout, &pins, &before_model).unwrap());
+        assert_eq!(
+            enrollment(&layout).unwrap(),
+            ComputeEnrollment::DefaultEnrolled
+        );
+
+        verify_and_record_model(&layout, &pins, &model, |_| {}).unwrap();
+        let activated = decide(&layout, &invocation, &pins).unwrap();
+        assert!(activated.is_on());
+        assert!(!should_auto_prepare(&layout, &pins, &activated).unwrap());
+        assert!(
+            !layout.consent_file().exists(),
+            "default enrollment must keep missing consent distinguishable from explicit yes"
+        );
+
+        write_consent(&layout, false).unwrap();
+        let opted_out = decide(&layout, &invocation, &pins).unwrap();
+        assert!(!opted_out.is_on());
+        assert!(!should_auto_prepare(&layout, &pins, &opted_out).unwrap());
     }
 
     #[cfg(unix)]
     #[test]
-    fn headless_compute_needs_consent_a_verified_model_and_a_privacy_safe_pin() {
+    fn headless_compute_activates_by_default_with_verified_model_and_honors_opt_out() {
         let temp = TempDir::new("consent-headless");
         let model_body = b"pretend these are the exact pinned model bytes".to_vec();
         let model = temp.path().join("llama.gguf");
@@ -330,28 +432,54 @@ mod tests {
         let (layout, invocation) = headless(&temp, Some(model.clone()));
         let pins = privacy_safe_pins(&model_body);
 
-        assert!(
-            !decide(&layout, &invocation, &pins).unwrap().is_on(),
-            "no consent yet"
-        );
-        write_consent(&layout, true).unwrap();
-        assert!(
-            !decide(&layout, &invocation, &pins).unwrap().is_on(),
-            "no verified model yet"
-        );
+        let pending = decide(&layout, &invocation, &pins).unwrap();
+        assert!(!pending.is_on(), "no verified model yet");
+        assert!(should_auto_prepare(&layout, &pins, &pending).unwrap());
+
         verify_and_record_model(&layout, &pins, &model, |_| {}).unwrap();
         assert!(decide(&layout, &invocation, &pins).unwrap().is_on());
 
         let mut unsafe_pins = pins.clone();
         unsafe_pins.node_release.worker_names_privacy_safe = false;
-        assert!(!decide(&layout, &invocation, &unsafe_pins).unwrap().is_on());
+        let unsafe_compute = decide(&layout, &invocation, &unsafe_pins).unwrap();
+        assert!(!unsafe_compute.is_on());
+        assert!(!should_auto_prepare(&layout, &unsafe_pins, &unsafe_compute).unwrap());
 
         write_consent(&layout, false).unwrap();
-        assert!(!decide(&layout, &invocation, &pins).unwrap().is_on());
+        let opted_out = decide(&layout, &invocation, &pins).unwrap();
+        assert!(!opted_out.is_on());
+        assert!(!should_auto_prepare(&layout, &pins, &opted_out).unwrap());
+
         write_consent(&layout, true).unwrap();
+        assert!(decide(&layout, &invocation, &pins).unwrap().is_on());
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&model, b"other bytes with a different length").unwrap();
-        assert!(!decide(&layout, &invocation, &pins).unwrap().is_on());
+        let modified = decide(&layout, &invocation, &pins).unwrap();
+        assert!(!modified.is_on());
+        assert!(should_auto_prepare(&layout, &pins, &modified).unwrap());
+    }
+
+    #[test]
+    fn candidate_model_paths_prefers_invocation_then_bridge_and_legacy_models() {
+        let temp = TempDir::new("consent-candidates");
+        let explicit = temp.path().join("explicit.gguf");
+        let (layout, invocation) = headless(&temp, Some(explicit.clone()));
+        let pins = privacy_safe_pins(b"model");
+        let candidates = candidate_model_paths(&layout, &invocation, &pins);
+        assert_eq!(candidates[0], explicit);
+        assert_eq!(
+            candidates[1],
+            layout.model_destination(&pins.model.file_name)
+        );
+        assert_eq!(
+            candidates[2],
+            layout.root.join("models").join(&pins.model.file_name)
+        );
+        assert_eq!(
+            candidates[3],
+            layout.root.join("models").join("standard.gguf")
+        );
+        assert_eq!(candidates[4], layout.root.join(&pins.model.file_name));
     }
 
     #[cfg(unix)]
@@ -481,21 +609,23 @@ mod tests {
             }
 
             let pins = privacy_safe_pins(&model_body);
-            write_consent(&layout, true).unwrap();
             assert!(
                 !decide(&layout, &invocation, &pins).unwrap().is_on(),
                 "{name}"
             );
             verify_and_record_model(&layout, &pins, &model, |_| {}).unwrap();
             let compute = decide(&layout, &invocation, &pins).unwrap();
-            assert_eq!(compute.is_on(), kind == LegacyKind::Headless, "{name}");
-            if compute.is_on() {
-                let args = launch_args(&layout, &invocation, &pins, &compute);
-                assert!(
-                    args.contains(&"--full-integer-worker".to_string()),
-                    "{name}"
-                );
-            }
+            assert!(compute.is_on(), "{name}");
+            let args = launch_args(&layout, &invocation, &pins, &compute);
+            assert!(
+                args.contains(&"--full-integer-worker".to_string()),
+                "{name}"
+            );
+            write_consent(&layout, true).unwrap();
+            assert!(
+                decide(&layout, &invocation, &pins).unwrap().is_on(),
+                "{name}"
+            );
             write_consent(&layout, false).unwrap();
             assert!(
                 !decide(&layout, &invocation, &pins).unwrap().is_on(),
@@ -516,6 +646,10 @@ mod tests {
         }
         let mut pins = Pins::embedded().unwrap();
         pins.node_release.worker_names_privacy_safe = true;
+        let enrolled_hint = next_step(&layout, &invocation, &pins, &Compute::Off("none".into()));
+        let opt_out_command = format!("{} --legacy-bridge-compute off,", layout.launcher.display());
+        assert!(enrolled_hint.contains(&opt_out_command), "{enrolled_hint}");
+        write_consent(&layout, false).unwrap();
         let hint = next_step(&layout, &invocation, &pins, &Compute::Off("none".into()));
         let command = format!(
             "{} --legacy-bridge-compute on --model /home/ops/.arc/model.gguf,",

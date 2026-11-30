@@ -74,7 +74,7 @@ Windows version only after a release-blocking runtime test covers it.
 ### Linux (Ubuntu / Debian)
 
 Use the normalized desktop asset name from the
-[v0.8.28 release](https://github.com/FerrumVir/arc-chain/releases/tag/v0.8.28):
+[v0.8.29 release](https://github.com/FerrumVir/arc-chain/releases/tag/v0.8.29):
 
 ```bash
 sudo apt install ./arc-desktop-linux-x86_64.deb
@@ -121,7 +121,7 @@ environment, or logs. The phrase is excluded from frontend `localStorage` and
 is never sent to a server by the identity flow. The app-data directory and
 store are owner-validated through open handles (`0700`/`0600` on Unix; a
 protected current-user/SYSTEM/Administrators DACL on Windows), and writes are
-atomic/no-follow. v0.8.28 does not yet use an OS keychain. Save a separate
+atomic/no-follow. v0.8.29 does not yet use an OS keychain. Save a separate
 offline backup: ARC Node has no “forgot password” recovery.
 
 Click **Continue**.
@@ -149,13 +149,12 @@ You can change either answer later: **Settings → Contribute compute** turns it
 on or off (off stops ARC jobs and frees that memory), and **Settings → Compute
 contribution** sets how many cores jobs may use. Click **Continue**.
 
-A computer that finished setup before this default, has compute off, and meets
-the same memory requirement is asked once, the first time ARC opens after the
-update, in these words with **Turn on** and **Not now**. **Turn on** does what
-leaving the switch on here does: it stores a quarter of the cores unless you
-already chose a count, then downloads the model in the background. **Not now**
-changes nothing. It is never asked again, and a new install is not asked after
-setup.
+In v0.8.29, an existing eligible installation that has no saved compute opt-out
+is enrolled automatically at startup without the earlier upgrade opt-in dialog:
+it verifies or prepares the pinned canonical model in the background and selects
+partial-shard worker mode when host memory and offline admission qualify. An
+explicit saved opt-out remains off, a manually stopped node stays stopped, and
+you can change the choice at any time in **Settings → Contribute compute**.
 
 ### Screen 4: Launch
 

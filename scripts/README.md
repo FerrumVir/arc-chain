@@ -25,7 +25,7 @@ recovery candidate does not mean that candidate has been released.
 
 | Script | When to use |
 |--------|-------------|
-| [`install-community-node.sh`](install-community-node.sh) | **Joining the network headlessly.** Compatibility entry point for the root [`install.sh`](../install.sh). It installs checksummed `arc-node` + `arc-cli` assets and exact-tag seeds/genesis, a stake-0 service, and an optional verified updater. Repository tag protection remains an owner-controlled release prerequisite. It does **not** download a model; without `--model` it stays observer/router-only, and with `--model /absolute/path.gguf` `--worker-mode` defaults to `auto` (qualifying partial shards on eligible hosts or falling back to whole-model mode, while explicit `full` persists and explicit `shard` fails before stopping an existing service; partial-shard rewards remain disabled). |
+| [`install-community-node.sh`](install-community-node.sh) | **Joining the network headlessly.** Compatibility entry point for the root [`install.sh`](../install.sh). It installs checksummed `arc-node` + `arc-cli` assets and exact-tag seeds/genesis, a stake-0 service, and an optional verified updater. Repository tag protection remains an owner-controlled release prerequisite. Without `--model`, eligible v0.8.29 hosts enroll by default in bounded canonical model preparation and partial-shard admission (staying in guarded `--no-model-autodiscovery` observer mode without whole-model fallback if ineligible or preparation fails; `--observer-only` persists compute off and `--enable-compute` reenables automatic preparation). With an explicit `--model /absolute/path.gguf`, `--worker-mode` defaults to `auto` (qualifying partial shards on eligible hosts or falling back to whole-model mode, while explicit `full` persists and explicit `shard` fails before stopping an existing service; partial-shard rewards remain disabled). |
 | [`arc-demo.sh`](arc-demo.sh) | **Inspecting a controlled coordinator.** Requires explicit `ARC_COORDINATOR`; prints its response/trace and distinguishes cache matches from recomputation without claiming public-fleet health. |
 | [`arc-verify.sh`](arc-verify.sh) | **Comparing a past inference claim.** Requires explicit `ARC_COORDINATOR`; compares reported commitments and labels cache vs recomputation. This is not exact-artifact or payment proof by itself. |
 | [`arc-bench.sh`](arc-bench.sh) | **Testing one controlled endpoint.** Requires explicit `ARC_COORDINATOR`; runs 5 (or 10) prompts and emits a dated endpoint-specific report, not a public-fleet determinism claim. |
@@ -77,33 +77,41 @@ asset, and verifies all downloads with that release's `SHA256SUMS`. It does not
 walk backward through old tags: an incomplete release fails closed.
 
 Public v0.7.10 and v0.7.11 were desktop-only releases. The protected v0.8.0
-tag has no published assets; v0.8.28 is the current published update under
+tag has no published assets; v0.8.29 is the current published update under
 `desktop-update-existing-validators-v1`, while validators remain on v0.8.26. The
 commands below are release-shape examples, not a claim that GitHub's current
 `latest` release can install every platform today.
 
-The v0.8.28 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
+The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.28/install.sh
-ARC_INSTALL_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.29/install.sh
+ARC_INSTALL_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.28
+bash install.sh --version 0.8.29
 ```
 
-Without `--model`, the managed service launches observer/router mode with
-`--stake 0 --min-stake 0 --community-mode`. With `--model`, `--worker-mode`
+Without `--model`, eligible v0.8.29 hosts enroll in compute by default: the
+installer prepares the pinned canonical model and runs six-layer partial-shard
+admission before replacing the service, staying in guarded observer mode
+(`--stake 0 --min-stake 0 --community-mode --no-model-autodiscovery`) without
+falling back to whole-model execution when ineligible or when preparation fails.
+`--observer-only` persists compute off, `--enable-compute` reenables automatic
+preparation, and `run-arc-node` scrubs inherited `ARC_COMMUNITY_RPC_URLS` and
+`ARC_MODEL_URL` across all modes. With an explicit `--model`, `--worker-mode`
 defaults to `auto` (selecting `--community-shard-worker` when nominal 16 GB RAM,
 available memory, and six-layer offline `--check-only` admission qualify, or
 falling back to `--full-integer-worker`), while `--worker-mode full` persists
 whole-model mode and `--worker-mode shard` refuses failed admission before
 stopping an existing service. Same-version `--update-only` reconciles missing
-or stale `worker-policy.conf` and can promote `auto` fallbacks, unchanged
-policy is a no-op, downgrades remain refused, older scheduled installers update
+or stale `worker-policy.conf`, retries pending model preparation, reconciles
+pre-guard observer or pre-scrub runners, and can promote `auto` fallbacks;
+unchanged policy is a no-op, downgrades remain refused, stopped or disabled
+services retain their prior state, older scheduled installers update
 `arc-installer` first and reconcile on the next cycle, and `--no-service` or
 `--no-auto-update` installs require manually rerunning a verified `install.sh`.
 Keep `--stake 0`: a community node does not enter the validator set. The
@@ -192,14 +200,14 @@ ARC_COORDINATOR=http://127.0.0.1:9944 bash scripts/arc-verify.sh --latest
 
 **I want to join the network as a community node:**
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.28/install.sh
-ARC_INSTALL_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.29/install.sh
+ARC_INSTALL_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.28
+bash install.sh --version 0.8.29
 ```
 
 **I want to reproduce the factual benchmark:**

@@ -20,8 +20,9 @@ use std::time::Instant;
 use anyhow::Result;
 use serde::Deserialize;
 
+#[cfg(test)]
 use crate::argv::LegacyKind;
-use crate::consent::{self, Compute, WorkerModePreference};
+use crate::consent::{self, Compute, ComputeEnrollment, WorkerModePreference};
 use crate::exit;
 #[cfg(any(unix, windows))]
 use crate::launch;
@@ -1927,6 +1928,7 @@ fn ensure_regular_model_file(model: &Path) -> Result<()> {
 
 #[derive(Debug)]
 enum ShardQualificationError {
+    InsufficientMemory(String),
     NotQualified(String),
     FatalCleanup(TeardownFailure),
 }
@@ -1934,10 +1936,32 @@ enum ShardQualificationError {
 impl From<MemoryProbeError> for ShardQualificationError {
     fn from(error: MemoryProbeError) -> Self {
         match error {
-            MemoryProbeError::Unavailable(reason) => Self::NotQualified(reason),
+            MemoryProbeError::Unavailable(reason) => Self::InsufficientMemory(reason),
             MemoryProbeError::FatalCleanup(teardown) => Self::FatalCleanup(teardown),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoFallbackPolicy {
+    ObserverOnIneligible,
+    FullWorkerWhenMemoryQualified,
+}
+
+impl AutoFallbackPolicy {
+    pub(crate) fn for_enrollment(enrollment: ComputeEnrollment) -> Self {
+        match enrollment {
+            ComputeEnrollment::DefaultEnrolled | ComputeEnrollment::ExplicitOptOut => {
+                Self::ObserverOnIneligible
+            }
+            ComputeEnrollment::ExplicitOptIn => Self::FullWorkerWhenMemoryQualified,
+        }
+    }
+}
+
+pub(crate) fn preflight_host_memory() -> std::result::Result<u64, MemoryProbeError> {
+    let memory = measure_host_memory()?;
+    qualify_host_memory(memory).map_err(MemoryProbeError::Unavailable)
 }
 
 struct PreflightTarget<'a> {
@@ -1974,8 +1998,8 @@ fn try_qualify_shard(
     };
 
     let preflight_memory = measure_memory()?;
-    let preflight_budget =
-        qualify_host_memory(preflight_memory).map_err(ShardQualificationError::NotQualified)?;
+    let preflight_budget = qualify_host_memory(preflight_memory)
+        .map_err(ShardQualificationError::InsufficientMemory)?;
 
     let required_layers = pin
         .required_admitted_layers
@@ -2016,9 +2040,9 @@ fn try_qualify_shard(
 
     let launch_memory = measure_memory()?;
     let launch_budget =
-        qualify_host_memory(launch_memory).map_err(ShardQualificationError::NotQualified)?;
+        qualify_host_memory(launch_memory).map_err(ShardQualificationError::InsufficientMemory)?;
     if launch_budget < preflight_budget {
-        return Err(ShardQualificationError::NotQualified(format!(
+        return Err(ShardQualificationError::InsufficientMemory(format!(
             "available host memory budget dropped from {preflight_budget} to {launch_budget} bytes after preflight"
         )));
     }
@@ -2031,7 +2055,7 @@ fn try_qualify_shard(
     })
 }
 
-fn fatal_cleanup_launch_refusal(teardown: TeardownFailure) -> anyhow::Error {
+pub(crate) fn fatal_cleanup_launch_refusal(teardown: TeardownFailure) -> anyhow::Error {
     anyhow::Error::new(teardown)
         .context("refusing node launch: preflight process or reader cleanup failed")
 }
@@ -2046,15 +2070,11 @@ pub fn resolve_worker_role(
     let Compute::On(model) = compute else {
         return Ok(WorkerLaunchRole::from_compute(compute));
     };
-    if layout.kind == LegacyKind::Desktop {
-        return Ok(WorkerLaunchRole::Observer(
-            "the updated ARC desktop app asks whether this computer keeps contributing compute"
-                .to_string(),
-        ));
-    }
+    let enrollment = consent::enrollment(layout)?;
     let mode = consent::read_worker_mode(layout)?;
-    resolve_worker_role_with(
+    resolve_worker_role_with_policy(
         mode,
+        AutoFallbackPolicy::for_enrollment(enrollment),
         pins,
         node_binary,
         model,
@@ -2064,6 +2084,7 @@ pub fn resolve_worker_role(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_worker_role_with(
     mode: WorkerModePreference,
     pins: &Pins,
@@ -2073,8 +2094,32 @@ pub(crate) fn resolve_worker_role_with(
     preflight_timeout: Duration,
     measure_memory: impl FnMut() -> std::result::Result<HostMemory, MemoryProbeError>,
 ) -> Result<WorkerLaunchRole> {
-    resolve_worker_role_with_runner(
+    resolve_worker_role_with_policy(
         mode,
+        AutoFallbackPolicy::FullWorkerWhenMemoryQualified,
+        pins,
+        node_binary,
+        model,
+        log,
+        preflight_timeout,
+        measure_memory,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_worker_role_with_policy(
+    mode: WorkerModePreference,
+    fallback: AutoFallbackPolicy,
+    pins: &Pins,
+    node_binary: &Path,
+    model: &Path,
+    log: &mut Log,
+    preflight_timeout: Duration,
+    measure_memory: impl FnMut() -> std::result::Result<HostMemory, MemoryProbeError>,
+) -> Result<WorkerLaunchRole> {
+    resolve_worker_role_with_policy_and_runner(
+        mode,
+        fallback,
         PreflightTarget {
             pins,
             node_binary,
@@ -2087,8 +2132,33 @@ pub(crate) fn resolve_worker_role_with(
     )
 }
 
+#[cfg(test)]
 fn resolve_worker_role_with_runner(
     mode: WorkerModePreference,
+    target: PreflightTarget<'_>,
+    log: &mut Log,
+    measure_memory: impl FnMut() -> std::result::Result<HostMemory, MemoryProbeError>,
+    run_command: impl FnOnce(
+        &Path,
+        &[OsString],
+        Duration,
+        usize,
+        usize,
+    ) -> std::result::Result<BoundedOutput, BoundedCommandError>,
+) -> Result<WorkerLaunchRole> {
+    resolve_worker_role_with_policy_and_runner(
+        mode,
+        AutoFallbackPolicy::FullWorkerWhenMemoryQualified,
+        target,
+        log,
+        measure_memory,
+        run_command,
+    )
+}
+
+fn resolve_worker_role_with_policy_and_runner(
+    mode: WorkerModePreference,
+    fallback: AutoFallbackPolicy,
     target: PreflightTarget<'_>,
     log: &mut Log,
     measure_memory: impl FnMut() -> std::result::Result<HostMemory, MemoryProbeError>,
@@ -2110,15 +2180,33 @@ fn resolve_worker_role_with_runner(
             let model = target.model.to_path_buf();
             match try_qualify_shard(target, measure_memory, run_command) {
                 Ok(role) => Ok(role),
-                Err(ShardQualificationError::NotQualified(reason)) => {
+                Err(ShardQualificationError::InsufficientMemory(reason)) => {
                     log.warn(&format!(
-                        "partial-shard worker qualification fell back to full integer worker: {reason}"
+                        "partial-shard worker memory check did not qualify ({reason}); staying observer without unsafe full-worker fallback"
                     ));
-                    Ok(WorkerLaunchRole::FullIntegerWorker {
-                        model,
-                        fallback_reason: Some(reason),
-                    })
+                    Ok(WorkerLaunchRole::Observer(format!(
+                        "host memory did not qualify for partial-shard compute ({reason}); running as observer"
+                    )))
                 }
+                Err(ShardQualificationError::NotQualified(reason)) => match fallback {
+                    AutoFallbackPolicy::ObserverOnIneligible => {
+                        log.warn(&format!(
+                            "partial-shard worker qualification did not pass ({reason}); staying observer"
+                        ));
+                        Ok(WorkerLaunchRole::Observer(format!(
+                            "partial-shard worker qualification did not pass ({reason}); running as observer"
+                        )))
+                    }
+                    AutoFallbackPolicy::FullWorkerWhenMemoryQualified => {
+                        log.warn(&format!(
+                            "partial-shard worker qualification fell back to full integer worker: {reason}"
+                        ));
+                        Ok(WorkerLaunchRole::FullIntegerWorker {
+                            model,
+                            fallback_reason: Some(reason),
+                        })
+                    }
+                },
                 Err(ShardQualificationError::FatalCleanup(teardown)) => {
                     Err(fatal_cleanup_launch_refusal(teardown))
                 }
@@ -2127,7 +2215,10 @@ fn resolve_worker_role_with_runner(
         WorkerModePreference::Shard => {
             match try_qualify_shard(target, measure_memory, run_command) {
                 Ok(role) => Ok(role),
-                Err(ShardQualificationError::NotQualified(reason)) => Err(exit::refused(format!(
+                Err(
+                    ShardQualificationError::InsufficientMemory(reason)
+                    | ShardQualificationError::NotQualified(reason),
+                ) => Err(exit::refused(format!(
                     "explicit shard worker mode refused: {reason}"
                 ))),
                 Err(ShardQualificationError::FatalCleanup(teardown)) => {
@@ -3801,13 +3892,10 @@ Pages inactive: 2000.
             |_, _, _, _, _| panic!("runner must not execute when memory probe fails"),
         )
         .unwrap();
-        assert!(matches!(
-            auto_fallback,
-            WorkerLaunchRole::FullIntegerWorker {
-                fallback_reason: Some(_),
-                ..
-            }
-        ));
+        assert!(
+            matches!(auto_fallback, WorkerLaunchRole::Observer(_)),
+            "unavailable memory probe must stay observer instead of forcing unsafe full-worker fallback: {auto_fallback:?}"
+        );
 
         let shard_refused = resolve_worker_role_with_runner(
             WorkerModePreference::Shard,
@@ -4166,14 +4254,8 @@ Pages inactive: 2000.
                             measure_host_memory,
                         )
                         .map_err(|err| format!("auto mode failed: {err}"))?;
-                        if !matches!(
-                            auto_role,
-                            WorkerLaunchRole::FullIntegerWorker {
-                                fallback_reason: Some(_),
-                                ..
-                            }
-                        ) {
-                            return Err(format!("auto mode did not fall back: {auto_role:?}"));
+                        if !matches!(auto_role, WorkerLaunchRole::Observer(_)) {
+                            return Err(format!("auto mode did not stay observer: {auto_role:?}"));
                         }
                         let shard_err = resolve_worker_role_with(
                             WorkerModePreference::Shard,
@@ -4370,7 +4452,7 @@ Pages inactive: 2000.
         }
 
         #[test]
-        fn windows_post_preflight_memory_drop_falls_back_in_auto_and_refuses_in_shard() {
+        fn windows_post_preflight_memory_drop_stays_observer_in_auto_and_refuses_in_shard() {
             let temp = TempDir::new("win-shard-drop");
             let model = temp.path().join("model.gguf");
             fs::write(&model, b"regular-model").unwrap();
@@ -4409,13 +4491,10 @@ Pages inactive: 2000.
                 || Ok(auto_readings.next().unwrap()),
             )
             .unwrap();
-            assert!(matches!(
-                auto_role,
-                WorkerLaunchRole::FullIntegerWorker {
-                    fallback_reason: Some(_),
-                    ..
-                }
-            ));
+            assert!(
+                matches!(auto_role, WorkerLaunchRole::Observer(_)),
+                "low-memory drop must stay observer instead of forcing unsafe full-worker fallback: {auto_role:?}"
+            );
 
             let mut shard_readings = [
                 HostMemory {
@@ -4564,13 +4643,10 @@ Pages inactive: 2000.
                 fail_probe,
             )
             .unwrap();
-            assert!(matches!(
-                auto_probe_fallback,
-                WorkerLaunchRole::FullIntegerWorker {
-                    fallback_reason: Some(_),
-                    ..
-                }
-            ));
+            assert!(
+                matches!(auto_probe_fallback, WorkerLaunchRole::Observer(_)),
+                "memory probe failure must stay observer instead of forcing unsafe full-worker fallback: {auto_probe_fallback:?}"
+            );
             assert!(!sentinel.exists());
 
             let shard_probe_err = resolve_worker_role_with(
@@ -5171,7 +5247,7 @@ Pages inactive: 2000.
         }
 
         #[test]
-        fn post_preflight_memory_drop_falls_back_in_auto_and_refuses_in_shard() {
+        fn post_preflight_memory_drop_stays_observer_in_auto_and_refuses_in_shard() {
             let temp = TempDir::new("shard-preflight-drop");
             let model = temp.path().join("model.gguf");
             fs::write(&model, b"regular-model").unwrap();
@@ -5205,13 +5281,10 @@ Pages inactive: 2000.
                 || Ok(auto_readings.next().unwrap()),
             )
             .unwrap();
-            assert!(matches!(
-                auto_role,
-                WorkerLaunchRole::FullIntegerWorker {
-                    fallback_reason: Some(_),
-                    ..
-                }
-            ));
+            assert!(
+                matches!(auto_role, WorkerLaunchRole::Observer(_)),
+                "low-memory drop must stay observer instead of forcing unsafe full-worker fallback: {auto_role:?}"
+            );
 
             let mut shard_readings = [
                 HostMemory {
@@ -5235,6 +5308,97 @@ Pages inactive: 2000.
             )
             .unwrap_err();
             assert_eq!(exit::code_for(&shard_err), exit::EX_CONFIG);
+        }
+
+        #[test]
+        fn default_enrolled_auto_stays_observer_without_unsafe_full_fallback() {
+            let temp = TempDir::new("shard-default-enrolled-observer");
+            let model = temp.path().join("model.gguf");
+            fs::write(&model, b"regular-model").unwrap();
+            let pins = pins_with_shard();
+            let failing_script = temp.path().join("failing-node");
+            write_script(&failing_script, "#!/bin/sh\nexit 1\n");
+            let mut log = Log::stderr_only();
+
+            let low_mem_role = resolve_worker_role_with_policy(
+                WorkerModePreference::Auto,
+                AutoFallbackPolicy::ObserverOnIneligible,
+                &pins,
+                &failing_script,
+                &model,
+                &mut log,
+                Duration::from_secs(5),
+                || {
+                    Ok(HostMemory {
+                        visible_bytes: 8 * GIB,
+                        available_bytes: 4 * GIB,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(matches!(low_mem_role, WorkerLaunchRole::Observer(_)));
+
+            let failed_header_role = resolve_worker_role_with_policy(
+                WorkerModePreference::Auto,
+                AutoFallbackPolicy::ObserverOnIneligible,
+                &pins,
+                &failing_script,
+                &model,
+                &mut log,
+                Duration::from_secs(5),
+                || {
+                    Ok(HostMemory {
+                        visible_bytes: 16 * GIB,
+                        available_bytes: 8 * GIB,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(matches!(failed_header_role, WorkerLaunchRole::Observer(_)));
+
+            let mut no_shard_pins = pins.clone();
+            no_shard_pins.shard_worker = None;
+            let no_pin_role = resolve_worker_role_with_policy(
+                WorkerModePreference::Auto,
+                AutoFallbackPolicy::ObserverOnIneligible,
+                &no_shard_pins,
+                &failing_script,
+                &model,
+                &mut log,
+                Duration::from_secs(5),
+                || {
+                    Ok(HostMemory {
+                        visible_bytes: 16 * GIB,
+                        available_bytes: 8 * GIB,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(matches!(no_pin_role, WorkerLaunchRole::Observer(_)));
+
+            let explicit_full = resolve_worker_role_with_policy(
+                WorkerModePreference::Full,
+                AutoFallbackPolicy::ObserverOnIneligible,
+                &pins,
+                &failing_script,
+                &model,
+                &mut log,
+                Duration::from_secs(5),
+                || {
+                    Ok(HostMemory {
+                        visible_bytes: 8 * GIB,
+                        available_bytes: 4 * GIB,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                explicit_full,
+                WorkerLaunchRole::FullIntegerWorker {
+                    model: model.clone(),
+                    fallback_reason: None,
+                }
+            );
         }
 
         #[test]

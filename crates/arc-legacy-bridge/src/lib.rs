@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod argv;
+pub mod auto_activate;
 pub mod consent;
 pub mod exit;
 pub mod fetch;
@@ -12,6 +13,7 @@ pub mod pins;
 pub mod release;
 pub mod run;
 pub mod shard_policy;
+pub mod shutdown_control;
 pub mod sshsig;
 pub mod state;
 

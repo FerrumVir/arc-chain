@@ -19,6 +19,14 @@ pub const HOME_MODEL_AUTODISCOVERY: &[&str] = &[
 ];
 pub const ABSOLUTE_MODEL_AUTODISCOVERY: &[&str] =
     &["/opt/arc/llama2-7b.gguf", "/var/lib/arc/llama2-7b.gguf"];
+pub const OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION: (u64, u64, u64) = (0, 8, 29);
+
+pub fn supports_observer_no_model_autodiscovery(pins: &Pins) -> bool {
+    crate::pins::version_at_least(
+        &pins.node_release.version,
+        OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION,
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -29,6 +37,21 @@ pub struct LaunchPlan {
     pub community: bool,
     pub shard_worker: bool,
     pub compute_model: Option<PathBuf>,
+    pub observer_no_model_autodiscovery: bool,
+}
+
+impl LaunchPlan {
+    pub fn with_desktop_shutdown_token_file(mut self, token_file: &Path) -> Self {
+        self.args.push("--desktop-shutdown-token-file".into());
+        self.args.push(token_file.as_os_str().to_os_string());
+        self
+    }
+
+    pub fn with_desktop_lifecycle_nonce(mut self, lifecycle_nonce_hex: &str) -> Self {
+        self.args.push("--desktop-lifecycle-nonce".into());
+        self.args.push(lifecycle_nonce_hex.into());
+        self
+    }
 }
 
 pub fn plan(
@@ -71,8 +94,13 @@ pub fn plan_for_role(
         layout.keyfile().into_os_string(),
     ];
     let mut shard_worker = false;
+    let mut observer_no_model_autodiscovery = false;
     let compute_model = if !community {
         args.push("--no-community".into());
+        if supports_observer_no_model_autodiscovery(pins) {
+            args.push("--no-model-autodiscovery".into());
+            observer_no_model_autodiscovery = true;
+        }
         None
     } else {
         match role {
@@ -81,6 +109,10 @@ pub fn plan_for_role(
                 for origin in &pins.community_rpc_origins {
                     args.push("--community-rpc-url".into());
                     args.push(origin.into());
+                }
+                if supports_observer_no_model_autodiscovery(pins) {
+                    args.push("--no-model-autodiscovery".into());
+                    observer_no_model_autodiscovery = true;
                 }
                 None
             }
@@ -129,11 +161,12 @@ pub fn plan_for_role(
         community,
         shard_worker,
         compute_model,
+        observer_no_model_autodiscovery,
     }
 }
 
 pub fn check_autodiscovery(plan: &LaunchPlan) -> Result<()> {
-    if plan.compute_model.is_some() {
+    if plan.compute_model.is_some() || plan.observer_no_model_autodiscovery {
         return Ok(());
     }
     let mut hazards: Vec<PathBuf> = Vec::new();
@@ -155,7 +188,7 @@ pub fn check_autodiscovery(plan: &LaunchPlan) -> Result<()> {
     }
 }
 
-fn command_for(plan: &LaunchPlan) -> Command {
+pub(crate) fn command_for(plan: &LaunchPlan) -> Command {
     let mut command = Command::new(&plan.program);
     command
         .args(&plan.args)
@@ -641,7 +674,8 @@ mod tests {
     fn model_autodiscovery_paths_block_a_compute_off_start() {
         let temp = TempDir::new("launch-discovery");
         let (layout, invocation, release) = fixture(&temp);
-        let pins = Pins::embedded().unwrap();
+        let mut pins = Pins::embedded().unwrap();
+        pins.node_release.version = "0.8.28".to_string();
         let plan = plan(
             &layout,
             &invocation,
@@ -649,6 +683,8 @@ mod tests {
             &release,
             &Compute::Off("off".to_string()),
         );
+        assert!(!plan.observer_no_model_autodiscovery);
+        assert!(!strings(&plan).contains(&"--no-model-autodiscovery".to_string()));
         check_autodiscovery(&plan).unwrap();
         std::fs::create_dir_all(plan.home.join(".arc-models")).unwrap();
         std::fs::write(plan.home.join(".arc-models").join("llama2-7b.gguf"), b"x").unwrap();
@@ -659,6 +695,59 @@ mod tests {
         assert!(is_autodiscovery_path(
             &plan.home.join(".arc-models").join("llama2-7b.gguf")
         ));
+    }
+
+    #[test]
+    fn observer_no_model_autodiscovery_is_gated_by_node_version() {
+        let temp = TempDir::new("launch-no-autodiscovery-gate");
+        let (layout, invocation, release) = fixture(&temp);
+        let mut pins_28 = Pins::embedded().unwrap();
+        pins_28.node_release.version = "0.8.28".to_string();
+        pins_28.node_release.worker_names_privacy_safe = true;
+        assert!(!supports_observer_no_model_autodiscovery(&pins_28));
+
+        let mut pins_29 = pins_28.clone();
+        pins_29.node_release.version = "0.8.29".to_string();
+        assert!(supports_observer_no_model_autodiscovery(&pins_29));
+
+        let observer_29 = plan(
+            &layout,
+            &invocation,
+            &pins_29,
+            &release,
+            &Compute::Off("off".to_string()),
+        );
+        assert!(observer_29.observer_no_model_autodiscovery);
+        assert!(strings(&observer_29).contains(&"--no-model-autodiscovery".to_string()));
+        std::fs::create_dir_all(observer_29.home.join(".arc-models")).unwrap();
+        std::fs::write(
+            observer_29.home.join(".arc-models").join("llama2-7b.gguf"),
+            b"x",
+        )
+        .unwrap();
+        check_autodiscovery(&observer_29).unwrap();
+
+        let mut unsafe_29 = pins_29.clone();
+        unsafe_29.node_release.worker_names_privacy_safe = false;
+        let read_only_29 = plan(
+            &layout,
+            &invocation,
+            &unsafe_29,
+            &release,
+            &Compute::Off("off".to_string()),
+        );
+        assert!(read_only_29.observer_no_model_autodiscovery);
+        assert!(strings(&read_only_29).contains(&"--no-model-autodiscovery".to_string()));
+
+        let worker_29 = plan(
+            &layout,
+            &invocation,
+            &pins_29,
+            &release,
+            &Compute::On(PathBuf::from("/models/llama.gguf")),
+        );
+        assert!(!worker_29.observer_no_model_autodiscovery);
+        assert!(!strings(&worker_29).contains(&"--no-model-autodiscovery".to_string()));
     }
 
     #[test]
@@ -743,6 +832,37 @@ mod tests {
         assert!(args.contains(&"--no-community".to_string()));
         assert!(!args.contains(&"--community-shard-worker".to_string()));
         assert!(!args.contains(&"--model".to_string()));
+    }
+
+    #[test]
+    fn with_desktop_shutdown_token_file_appends_exact_flag_and_path() {
+        let temp = TempDir::new("launch-shutdown-token");
+        let (layout, invocation, release) = fixture(&temp);
+        let mut pins = Pins::embedded().unwrap();
+        pins.node_release.worker_names_privacy_safe = true;
+        let token_file = layout.data_dir().join(".arc-desktop-control").join("token");
+        let base = plan(
+            &layout,
+            &invocation,
+            &pins,
+            &release,
+            &Compute::Off("preparing".to_string()),
+        );
+        assert!(!strings(&base).contains(&"--desktop-shutdown-token-file".to_string()));
+        assert!(!strings(&base).contains(&"--desktop-lifecycle-nonce".to_string()));
+        let nonce_hex = "ab".repeat(32);
+        let armed = base
+            .with_desktop_shutdown_token_file(&token_file)
+            .with_desktop_lifecycle_nonce(&nonce_hex);
+        let args = strings(&armed);
+        assert_eq!(
+            value_after(&args, "--desktop-shutdown-token-file").map(PathBuf::from),
+            Some(token_file)
+        );
+        assert_eq!(
+            value_after(&args, "--desktop-lifecycle-nonce").as_deref(),
+            Some(nonce_hex.as_str())
+        );
     }
 
     #[cfg(windows)]
