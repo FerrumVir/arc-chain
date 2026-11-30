@@ -1,5 +1,9 @@
+mod app_shutdown;
+#[cfg(test)]
+mod app_shutdown_regressions;
 mod auto_update;
 mod background_promotion;
+mod bounded_probe;
 mod commands;
 mod desktop_instance;
 mod hardware;
@@ -256,16 +260,23 @@ async fn record_previous_install_notice(state: &AppState, notice: types::Previou
     }
 }
 
-async fn reconcile_previous_managed_node(
-    handle: &tauri::AppHandle,
+pub(crate) async fn reconcile_previous_managed_node_before_recovery(
     state: &AppState,
     start_config: &types::NodeConfig,
     app_data_absent_at_launch: bool,
     legacy_migration_block: Option<String>,
     legacy_windows_stop: Option<(types::DataMigrationNotice, Zeroizing<String>)>,
-) -> Result<(), String> {
+    resolve_legacy_resources: impl FnOnce() -> node_manager::TestnetResources,
+    closing_block: impl Fn() -> Option<String>,
+) -> Result<bool, String> {
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
     let set_aside_before_reconciliation = {
         let mut node = state.node.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
         set_aside_previous_install_data(
             &mut node,
             &start_config.data_dir,
@@ -276,13 +287,19 @@ async fn reconcile_previous_managed_node(
     if let Some(notice) = set_aside_before_reconciliation.as_ref() {
         record_previous_install_notice(state, notice.clone()).await;
     }
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
 
     let mut managed_recovery_required = false;
     let mut set_aside_after_drain = None;
     let mut repoint = Ok(());
     {
-        let legacy_resources = commands::resolve_testnet_resources(handle);
+        let legacy_resources = resolve_legacy_resources();
         let mut node = state.node.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
         if let Err(error) = node.configure_managed_data_dir(&start_config.data_dir) {
             tracing::error!(
                 %error,
@@ -339,6 +356,9 @@ async fn reconcile_previous_managed_node(
                 )));
             }
         }
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
         if set_aside_before_reconciliation.is_none() {
             set_aside_after_drain = set_aside_previous_install_data(
                 &mut node,
@@ -359,6 +379,36 @@ async fn reconcile_previous_managed_node(
         return Err(format!(
             "managed-node startup reconciliation failed: {error}"
         ));
+    }
+
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+
+    Ok(managed_recovery_required)
+}
+
+async fn reconcile_previous_managed_node(
+    handle: &tauri::AppHandle,
+    state: &AppState,
+    start_config: &types::NodeConfig,
+    app_data_absent_at_launch: bool,
+    legacy_migration_block: Option<String>,
+    legacy_windows_stop: Option<(types::DataMigrationNotice, Zeroizing<String>)>,
+) -> Result<(), String> {
+    let managed_recovery_required = reconcile_previous_managed_node_before_recovery(
+        state,
+        start_config,
+        app_data_absent_at_launch,
+        legacy_migration_block,
+        legacy_windows_stop,
+        || commands::resolve_testnet_resources(handle),
+        || app_shutdown::launch_block_for_app(handle),
+    )
+    .await?;
+
+    if let Some(reason) = app_shutdown::launch_block_for_app(handle) {
+        return Err(reason);
     }
 
     if managed_recovery_required {
@@ -481,6 +531,7 @@ pub fn run() {
             ),
         )
         .manage(state)
+        .manage(app_shutdown::AppShutdown::new())
         .setup(move |app| {
             if desktop_instance::show_startup_failure(app.handle()) {
                 return Ok(());
@@ -535,15 +586,11 @@ pub fn run() {
                 }
                 _ => Ok(None),
             };
-            let config_uses_v07_layout = loaded_store.config.as_ref().is_some_and(|config| {
-                legacy_upgrade::config_uses_v07_layout(config, &paths::home_dir())
-            });
             let migration_result = match legacy_process_data_dir {
                 Ok(Some(path)) => loaded_store.protect_running_legacy_v07_data_at(&path),
                 Ok(None) => loaded_store.protect_legacy_v07_data(),
                 Err(error) => Err(error),
             };
-            let migration_created_notice = matches!(migration_result, Ok(Some(_)));
             let (
                 migration_allows_autostart,
                 migration_failure_reason,
@@ -586,43 +633,62 @@ pub fn run() {
                     )
                 }
             };
-            let startup_hold = legacy_upgrade::hold_at_startup(
-                &mut loaded_store,
-                &resolved,
-                &paths::home_dir(),
-                migration_created_notice,
-                config_uses_v07_layout,
-                legacy_upgrade::now_unix_ms(),
-            );
-            if startup_hold.hold.held {
-                tracing::warn!(
-                    "upgraded from v0.7: compute contribution is held until the user answers the first-launch question"
-                );
-            }
-            if let Some(error) = startup_hold.hold.record_error {
-                tracing::error!(%error, "could not record the v0.7 upgrade compute question; the node is held as an observer anyway");
-            }
-            if let Some(error) = startup_hold.persist_error {
-                tracing::error!(%error, "could not persist the held observer config");
-            }
             if let Err(error) =
                 auto_update::apply_unattended_install_default(&mut loaded_store, &resolved)
             {
                 tracing::error!(%error, "could not persist the unattended-update default");
             }
-            if !startup_hold.hold.held && loaded_store.identity.is_some() && loaded_store.config.is_some() {
+            let mut startup_activation_persisted = true;
+            if migration_allows_autostart {
                 let (ram_gb, cpu_cores) = hardware::compute_capacity();
-                let before = loaded_store.config.clone();
-                if commands::apply_compute_default(&mut loaded_store, ram_gb, cpu_cores, false) {
-                    if let Err(error) = loaded_store.save_to(&resolved) {
-                        loaded_store.config = before;
-                        tracing::error!(%error, "could not persist sharing default; leaving the previous choice intact");
+                let activation = legacy_upgrade::activate_existing_install_at_startup(
+                    &mut loaded_store,
+                    &resolved,
+                    &paths::home_dir(),
+                    ram_gb,
+                    cpu_cores,
+                );
+                if let Some(error) = activation.persist_error {
+                    startup_activation_persisted = false;
+                    commands::block_startup_activation_persist_failure();
+                    tracing::error!(
+                        %error,
+                        "could not persist automatic compute activation; leaving the previous choice intact"
+                    );
+                } else {
+                    let has_pending_verification =
+                        activation.pending_model_verification.is_some();
+                    commands::arm_startup_model_verification(
+                        activation.pending_model_verification,
+                    );
+                    if activation.changed
+                        || activation.cleared_legacy_question
+                        || has_pending_verification
+                    {
+                        tracing::info!(
+                            compute_enabled = activation.compute_enabled,
+                            changed = activation.changed,
+                            has_pending_verification,
+                            cleared_legacy_question = activation.cleared_legacy_question,
+                            "applied startup compute activation for existing installation"
+                        );
                     }
                 }
+                if let Some(error) = activation.cleanup_error {
+                    tracing::warn!(
+                        %error,
+                        "could not clear obsolete legacy compute question record"
+                    );
+                }
+            } else {
+                commands::arm_startup_model_verification(None);
             }
             if let Some(config) = &loaded_store.config {
-                sharing_awake::set_enabled(config.keep_awake_while_sharing == Some(true)
-                    && commands::compute_contribution_enabled(config));
+                sharing_awake::set_enabled(
+                    startup_activation_persisted
+                        && config.keep_awake_while_sharing == Some(true)
+                        && commands::compute_contribution_enabled(config),
+                );
             }
             let autostart_desired = loaded_store
                 .config
@@ -684,6 +750,9 @@ pub fn run() {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
+                    if app_shutdown::is_shutdown_active(&supervisor_handle) {
+                        break;
+                    }
                     let Some(state) = supervisor_handle.try_state::<AppState>() else {
                         break;
                     };
@@ -691,6 +760,9 @@ pub fn run() {
                         .is_some_and(|config| config.auto_start);
                     let fenced = state.data_migration_error.lock().await.is_some();
                     let mut node = state.node.lock().await;
+                    if app_shutdown::is_shutdown_active(&supervisor_handle) {
+                        break;
+                    }
                     node.set_crash_autostart_enabled(auto_start && !fenced);
                     node.supervise_managed_node().await;
                 }
@@ -714,6 +786,9 @@ pub fn run() {
                 start_config.auto_start && has_identity && migration_allows_autostart;
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                if app_shutdown::is_shutdown_active(&handle) {
+                    return;
+                }
                 let Some(state) = handle.try_state::<AppState>() else {
                     return;
                 };
@@ -772,6 +847,7 @@ pub fn run() {
                 let other_desktop = matches!(*fence, Some(start_fence::StartFence::OtherDesktop));
                 let startup_guard = if reconciled
                     && should_start
+                    && !app_shutdown::is_shutdown_active(&handle)
                     && autostart_allowed(auto_start, has_identity, fence.is_some())
                 {
                     state.arm_startup_retry()
@@ -787,7 +863,7 @@ pub fn run() {
                         desktop_instance::show_main(&app);
                     });
                 }
-                if !reconciled {
+                if !reconciled || app_shutdown::is_shutdown_active(&handle) {
                     return;
                 }
 
@@ -822,6 +898,9 @@ pub fn run() {
                             break;
                         }
                     }
+                    if app_shutdown::is_shutdown_active(&handle) {
+                        break;
+                    }
                     let (auto_start, has_identity) = {
                         let store = state.store.lock().await;
                         (
@@ -854,7 +933,10 @@ pub fn run() {
                         startup_retry::AttemptOutcome::Completed(Ok(())) => {
                             drop(startup_guard);
                             tracing::info!("auto-started arc-node on launch");
-                            commands::promote_consented_install_on_startup(&handle, &state).await;
+                            if !commands::is_startup_activation_persist_blocked() {
+                                commands::promote_consented_install_on_startup(&handle, &state)
+                                    .await;
+                            }
                             break;
                         }
                         startup_retry::AttemptOutcome::Completed(Err(error))
@@ -930,25 +1012,15 @@ pub fn run() {
                         .try_state::<AppState>()
                         .map(|s| s.has_tray.load(std::sync::atomic::Ordering::SeqCst))
                         .unwrap_or(false);
-                    if tray_present {
-                        let _ = window.hide();
-                        api.prevent_close();
-                    } else {
-                        api.prevent_close();
-                        desktop_instance::begin_closing(window.app_handle());
-                        sharing_awake::set_enabled(false);
-                        let handle = window.app_handle().clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Some(state) = handle.try_state::<AppState>() {
-                                state.cancel_startup_retry();
-                                if !state.another_desktop_owns_node().await {
-                                    let mut node = state.node.lock().await;
-                                    let _ = node.stop().await;
-                                }
-                            }
-                            crate::sharing_awake::set_enabled(false);
-                            handle.exit(0);
-                        });
+                    match app_shutdown::decide_main_window_close(tray_present) {
+                        app_shutdown::WindowCloseAction::HideToTray => {
+                            let _ = window.hide();
+                            api.prevent_close();
+                        }
+                        app_shutdown::WindowCloseAction::RequestAppShutdown => {
+                            api.prevent_close();
+                            app_shutdown::request_shutdown(window.app_handle(), 0);
+                        }
                     }
                 }
             }
@@ -965,8 +1037,6 @@ pub fn run() {
             commands::dismiss_data_migration_notice,
             commands::load_previous_install_notice,
             commands::dismiss_previous_install_notice,
-            legacy_upgrade::load_legacy_compute_question,
-            legacy_upgrade::answer_legacy_compute_question,
             commands::claim_compute_prompt,
             commands::acknowledge_compute_notice,
             commands::set_keep_awake_while_sharing,
@@ -1036,17 +1106,26 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building ARC desktop")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Ready) {
+        .run(|app, event| match event {
+            tauri::RunEvent::Ready => {
                 desktop_instance::finish_startup(app);
             }
             #[cfg(target_os = "macos")]
-            if matches!(event, tauri::RunEvent::Reopen { .. }) {
+            tauri::RunEvent::Reopen { .. } => {
                 desktop_instance::show_main(app);
             }
-            if matches!(event, tauri::RunEvent::Exit) {
+            tauri::RunEvent::ExitRequested { code, api, .. } => {
+                if matches!(
+                    app_shutdown::on_exit_requested(app, code),
+                    app_shutdown::ExitRequestedAction::PreventExit
+                ) {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
                 sharing_awake::set_enabled(false);
             }
+            _ => {}
         });
 }
 

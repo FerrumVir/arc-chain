@@ -5,7 +5,6 @@ import type {
   BinaryStatus,
   BlockTxs,
   DataMigrationNotice,
-  LegacyComputeQuestion,
   Earnings,
   EarningsProjection,
   FaucetResult,
@@ -2068,14 +2067,11 @@ async function liveInvoke<T>(cmd: string, args?: unknown): Promise<T> {
             : null,
       } as T;
     }
-    case "load_legacy_compute_question":
-      return null as T;
     case "claim_compute_prompt":
       return false as T;
     case "set_compute_contribution":
     case "promote_consented_install":
     case "set_prevent_sleep_during_jobs":
-    case "answer_legacy_compute_question":
     case "accept_compute_prompt":
       throw new Error(
         "Compute contribution can only be changed in the ARC desktop app, which owns the node.",
@@ -2868,21 +2864,6 @@ async function mockInvoke<T>(cmd: string, args?: unknown): Promise<T> {
         preventSleepDuringJobs: config.preventSleepDuringJobs === true,
       } as T;
     }
-    case "load_legacy_compute_question":
-      return null as T;
-    case "answer_legacy_compute_question": {
-      const { contribute } = args as { contribute: boolean };
-      const config = mockConfig ?? DEFAULT_NODE_CONFIG;
-      mockConfig = contribute
-        ? {
-            ...config,
-            computeConsent: true,
-            role: "worker",
-            modelPath: config.modelPath ?? "/mock/.arc/models/standard.gguf",
-          }
-        : { ...config, computeConsent: false, role: "observer" };
-      return mockConfig as T;
-    }
     case "claim_compute_prompt": {
       return (mockConfig?.computeDefaultNoticePending === true
         && mockConfig.computeConsent === true
@@ -3146,10 +3127,6 @@ export const api = {
     invoke<PreviousInstallNotice | null>("load_previous_install_notice"),
   dismissPreviousInstallNotice: () =>
     invoke<void>("dismiss_previous_install_notice"),
-  loadLegacyComputeQuestion: () =>
-    invoke<LegacyComputeQuestion | null>("load_legacy_compute_question"),
-  answerLegacyComputeQuestion: (contribute: boolean) =>
-    invoke<NodeConfig>("answer_legacy_compute_question", { contribute }),
   claimComputePrompt: () => invoke<boolean>("claim_compute_prompt"),
   acknowledgeComputeNotice: () => invoke<void>("acknowledge_compute_notice"),
   setKeepAwakeWhileSharing: (enabled: boolean) => invoke<NodeConfig>("set_keep_awake_while_sharing", { enabled }),

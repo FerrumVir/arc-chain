@@ -71,7 +71,7 @@ new_sandbox() {
     cp "$TEST_DIR/helpers/mock-curl.sh" "$mock_bin/curl"
     cp "$TEST_DIR/helpers/mock-platform-command.sh" "$mock_bin/platform-command"
     chmod +x "$mock_bin/curl" "$mock_bin/platform-command"
-    for command_name in uname sleep free sysctl vm_stat openssl ssh-keygen hostname id getent chown stat runuser sudo systemctl launchctl ps; do
+    for command_name in uname sleep free df sysctl vm_stat openssl ssh-keygen hostname id getent chown stat runuser sudo systemctl launchctl ps; do
         ln -s platform-command "$mock_bin/$command_name"
     done
     NEW_SANDBOX="$sandbox"
@@ -171,8 +171,8 @@ dedicated_custom_data_directory_installs_normally() {
     custom_data="$sandbox/custom-volume/arc-data"
     output="$sandbox/custom-data.out"
     if ! invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-        --no-service --no-auto-update --data-dir "$custom_data" >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update --data-dir "$custom_data" >"$output" 2>&1; then
         printf 'installer rejected a dedicated absolute custom data directory:\n'
         sed -n '1,140p' "$output"
         return 1
@@ -349,8 +349,8 @@ marked_install_root_purges_only_its_bound_tree() {
     sandbox="$NEW_SANDBOX"
     output="$sandbox/marked-install.out"
     invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-        --no-service --no-auto-update >"$output" 2>&1 || {
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update >"$output" 2>&1 || {
             sed -n '1,140p' "$output"
             return 1
         }
@@ -368,7 +368,7 @@ marked_install_root_purges_only_its_bound_tree() {
     : > "$sandbox/curl.log"
     output="$sandbox/marked-purge.out"
     invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
         --uninstall --purge --no-service --no-auto-update >"$output" 2>&1 || {
             sed -n '1,160p' "$output"
             return 1
@@ -391,8 +391,8 @@ copied_or_symlinked_marker_cannot_authorize_purge() {
     sandbox="$NEW_SANDBOX"
     output="$sandbox/source-install.out"
     invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-        --no-service --no-auto-update >"$output" 2>&1 || return 1
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update >"$output" 2>&1 || return 1
 
     for marker_case in copied symlink; do
         foreign_root="$sandbox/foreign-$marker_case"
@@ -1427,7 +1427,7 @@ managed_macos_update_drains_old_node_without_unloading_its_updater() {
     ARC_HEALTH_TIMEOUT_UNDER_TEST=4
     output="$sandbox/macos-initial-install.out"
     if ! invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 --observer-only >"$output" 2>&1; then
         sed -n '1,240p' "$output"
         reset_legacy_supervisor_test_environment
         return 1
@@ -1448,7 +1448,7 @@ managed_macos_update_drains_old_node_without_unloading_its_updater() {
     : >"$sandbox/service.log"
     output="$sandbox/macos-delayed-update.out"
     invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
         --update-only >"$output" 2>&1
     status=$?
 
@@ -1465,8 +1465,8 @@ managed_macos_update_drains_old_node_without_unloading_its_updater() {
         sed -n '1,260p' "$output"
         return 1
     fi
-    "$sandbox/arc/bin/arc-node" --version | grep -Fq '0.8.23' || {
-        printf 'managed macOS delayed update did not commit v0.8.23\n'
+    "$sandbox/arc/bin/arc-node" --version | grep -Fq '0.8.30' || {
+        printf 'managed macOS delayed update did not commit v0.8.30\n'
         return 1
     }
     assert_file_contains "$sandbox/home/Library/LaunchAgents/network.arc.node.plist" \
@@ -1745,21 +1745,21 @@ Darwin|x86_64|arc-node-macos-x86_64|arc-cli-macos-x86_64
         ARC_NODE_VERSION_UNDER_TEST=''
         MOCK_TAMPER_BINARY_UNDER_TEST=0
         invoke_installer "$sandbox" "$os" "$arch" \
-            "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-            --no-service --no-auto-update --port 18444 >"$output" 2>&1
+            "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+            --observer-only --no-service --no-auto-update --port 18444 >"$output" 2>&1
         status=$?
         if [ "$status" -ne 0 ]; then
             printf '%s/%s offline install failed (exit %s):\n' "$os" "$arch" "$status"
             sed -n '1,120p' "$output"
             return 1
         fi
-        assert_log_contains_literal "$sandbox/curl.log" "/v0.8.0/$node_asset" \
+        assert_log_contains_literal "$sandbox/curl.log" "/v0.8.29/$node_asset" \
             "$os/$arch did not request $node_asset from the exact tag" || return 1
-        assert_log_contains_literal "$sandbox/curl.log" "/v0.8.0/$cli_asset" \
+        assert_log_contains_literal "$sandbox/curl.log" "/v0.8.29/$cli_asset" \
             "$os/$arch did not request $cli_asset from the exact tag" || return 1
-        assert_log_contains_literal "$sandbox/curl.log" '/v0.8.0/SHA256SUMS' \
+        assert_log_contains_literal "$sandbox/curl.log" '/v0.8.29/SHA256SUMS' \
             "$os/$arch did not request SHA256SUMS from the exact tag" || return 1
-        assert_log_contains_literal "$sandbox/curl.log" '/v0.8.0/SHA256SUMS.sig' \
+        assert_log_contains_literal "$sandbox/curl.log" '/v0.8.29/SHA256SUMS.sig' \
             "$os/$arch did not request the detached manifest signature" || return 1
         if [ ! -x "$sandbox/arc/bin/arc-node" ] || [ ! -x "$sandbox/arc/bin/arc-cli" ]; then
             printf '%s/%s did not install executable arc-node and arc-cli files\n' "$os" "$arch"
@@ -1795,15 +1795,15 @@ minified_github_api_json_without_newline_installs_exact_assets() {
     new_sandbox
     sandbox="$NEW_SANDBOX"
     fixture="$sandbox/release-minified.json"
-    printf '%s' "$(tr -d '\n' < "$TEST_DIR/fixtures/release-v0.8.0.json")" > "$fixture"
+    printf '%s' "$(tr -d '\n' < "$TEST_DIR/fixtures/release-v0.8.29.json")" > "$fixture"
     [ "$(wc -l < "$fixture" | tr -d ' ')" -eq 0 ] || {
         printf 'minified release fixture unexpectedly retained a newline\n'
         return 1
     }
     output="$sandbox/minified-install.out"
     ARC_NODE_VERSION_UNDER_TEST=''
-    invoke_installer "$sandbox" Linux amd64 "$fixture" 0.8.0 \
-        --no-service --no-auto-update >"$output" 2>&1
+    invoke_installer "$sandbox" Linux amd64 "$fixture" 0.8.29 \
+        --observer-only --no-service --no-auto-update >"$output" 2>&1
     status=$?
     if [ "$status" -ne 0 ]; then
         printf 'installer rejected GitHub-shaped minified JSON (exit %s):\n' "$status"
@@ -1811,7 +1811,7 @@ minified_github_api_json_without_newline_installs_exact_assets() {
         return 1
     fi
     for asset in arc-node-linux-x86_64 arc-cli-linux-x86_64 SHA256SUMS testnet-seeds.txt genesis.toml; do
-        assert_log_contains_literal "$sandbox/curl.log" "/v0.8.0/$asset" \
+        assert_log_contains_literal "$sandbox/curl.log" "/v0.8.29/$asset" \
             "minified API install did not fetch exact-tag $asset" || return 1
     done
 }
@@ -1836,14 +1836,14 @@ v08_channel_selection_ignores_global_latest_and_nested_tags() {
         '  {"tag_name":"v0.8.17"},' \
         '  {"tag_name":"v0.8.18"},' \
         '  {"tag_name":"v0.8.19"},' \
-        '  {"tag_name":"v0.8.23","assets":[{"tag_name":"v98.0.0"}]}' \
+        '  {"tag_name":"v0.8.29","assets":[{"tag_name":"v98.0.0"}]}' \
         ']' > "$list_fixture"
     output="$sandbox/channel-install.out"
     ARC_NODE_VERSION_UNDER_TEST=''
     MOCK_RELEASE_LIST_FILE_UNDER_TEST="$list_fixture"
     invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" '0.8.23' \
-        --no-service --no-auto-update >"$output" 2>&1
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update >"$output" 2>&1
     status=$?
     MOCK_RELEASE_LIST_FILE_UNDER_TEST=''
     if [ "$status" -ne 0 ]; then
@@ -1853,7 +1853,7 @@ v08_channel_selection_ignores_global_latest_and_nested_tags() {
     fi
     assert_log_contains_literal "$sandbox/curl.log" '/releases?per_page=100' \
         'installer did not query the dedicated v0.8 release collection' || return 1
-    assert_log_contains_literal "$sandbox/curl.log" '/releases/tags/v0.8.23' \
+    assert_log_contains_literal "$sandbox/curl.log" '/releases/tags/v0.8.29' \
         'installer did not resolve the highest discovered v0.8 tag exactly' || return 1
     if grep -Fq '/releases/tags/v0.8.9' "$sandbox/curl.log" \
         || grep -Fq '/releases/tags/v0.8.10' "$sandbox/curl.log" \
@@ -1866,7 +1866,7 @@ v08_channel_selection_ignores_global_latest_and_nested_tags() {
         || grep -Fq '/releases/tags/v0.8.17' "$sandbox/curl.log" \
         || grep -Fq '/releases/tags/v0.8.18' "$sandbox/curl.log" \
         || grep -Fq '/releases/tags/v0.8.19' "$sandbox/curl.log"; then
-        printf 'channel selection ranked v0.8.9, v0.8.10, v0.8.11, v0.8.12, v0.8.13, v0.8.14, v0.8.15, v0.8.16, v0.8.17, v0.8.18 or v0.8.19 above v0.8.23\n'
+        printf 'channel selection ranked v0.8.9, v0.8.10, v0.8.11, v0.8.12, v0.8.13, v0.8.14, v0.8.15, v0.8.16, v0.8.17, v0.8.18 or v0.8.19 above v0.8.29\n'
         return 1
     fi
     if grep -Fq '/releases/latest' "$sandbox/curl.log" \
@@ -1884,20 +1884,20 @@ v08_channel_skips_higher_untrusted_tags_for_stable_release() {
     fixture_dir="$sandbox/exact-releases"
     list_fixture="$sandbox/releases-list.json"
     mkdir -p "$fixture_dir"
-    cp "$TEST_DIR/fixtures/release-v0.8.23.json" "$fixture_dir/v0.8.23.json"
-    sed -e 's/"tag_name": "v0.8.23"/"tag_name": "v0.9.0"/' \
+    cp "$TEST_DIR/fixtures/release-v0.8.29.json" "$fixture_dir/v0.8.29.json"
+    sed -e 's/"tag_name": "v0.8.29"/"tag_name": "v0.9.0"/' \
         -e 's/"prerelease": false/"prerelease": true/' \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" > "$fixture_dir/v0.9.0.json"
-    sed -e 's/"tag_name": "v0.8.23"/"tag_name": "v0.10.0"/' \
+        "$TEST_DIR/fixtures/release-v0.8.29.json" > "$fixture_dir/v0.9.0.json"
+    sed -e 's/"tag_name": "v0.8.29"/"tag_name": "v0.10.0"/' \
         -e 's/github-actions\[bot\]/manual-publisher/' \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" > "$fixture_dir/v0.10.0.json"
-    sed -e 's/"tag_name": "v0.8.23"/"tag_name": "v0.11.0"/' \
+        "$TEST_DIR/fixtures/release-v0.8.29.json" > "$fixture_dir/v0.10.0.json"
+    sed -e 's/"tag_name": "v0.8.29"/"tag_name": "v0.11.0"/' \
         -e 's/"immutable": true/"immutable": false/' \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" > "$fixture_dir/v0.11.0.json"
+        "$TEST_DIR/fixtures/release-v0.8.29.json" > "$fixture_dir/v0.11.0.json"
     printf '%s\n' \
         '[' \
         '  {"tag_name":"v0.9.0"},' \
-        '  {"tag_name":"v0.8.23"},' \
+        '  {"tag_name":"v0.8.29"},' \
         '  {"tag_name":"v0.11.0"},' \
         '  {"tag_name":"v0.10.0"}' \
         ']' > "$list_fixture"
@@ -1907,8 +1907,8 @@ v08_channel_skips_higher_untrusted_tags_for_stable_release() {
     MOCK_RELEASE_LIST_FILE_UNDER_TEST="$list_fixture"
     MOCK_RELEASE_FIXTURE_DIR_UNDER_TEST="$fixture_dir"
     invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" '0.8.23' \
-        --no-service --no-auto-update >"$output" 2>&1
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update >"$output" 2>&1
     status=$?
     MOCK_RELEASE_LIST_FILE_UNDER_TEST=''
     MOCK_RELEASE_FIXTURE_DIR_UNDER_TEST=''
@@ -1925,9 +1925,9 @@ v08_channel_skips_higher_untrusted_tags_for_stable_release() {
             return 1
         fi
     done
-    assert_log_contains_literal "$sandbox/curl.log" '/releases/tags/v0.8.23' \
+    assert_log_contains_literal "$sandbox/curl.log" '/releases/tags/v0.8.29' \
         'installer did not fall through to the trusted stable tag' || return 1
-    assert_equals 'arc-node 0.8.23' "$("$sandbox/arc/bin/arc-node" --version)" \
+    assert_equals 'arc-node 0.8.29' "$("$sandbox/arc/bin/arc-node" --version)" \
         'installer did not commit the highest trusted stable release' || return 1
 }
 
@@ -2139,11 +2139,11 @@ no_service_no_updater_really_is_install_only() {
     new_sandbox
     sandbox="$NEW_SANDBOX"
     output="$sandbox/install.out"
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     MOCK_TAMPER_BINARY_UNDER_TEST=0
     if ! invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-        --no-service --no-auto-update --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update --port 18444 >"$output" 2>&1; then
         sed -n '1,120p' "$output"
         return 1
     fi
@@ -2175,6 +2175,10 @@ no_service_no_updater_really_is_install_only() {
         'generated runner does not use RPC+1 for P2P' || return 1
     assert_file_contains "$sandbox/arc/bin/run-arc-node" '--community-mode' \
         'generated runner omits mandatory stake-0 community mode' || return 1
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '--no-model-autodiscovery' \
+        'generated observer runner omits explicit --no-model-autodiscovery guard' || return 1
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '^unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL$' \
+        'generated runner does not scrub inherited ARC_COMMUNITY_RPC_URLS and ARC_MODEL_URL' || return 1
     assert_file_contains "$sandbox/arc/bin/run-arc-node" '--stake 0' \
         'generated observer runner does not force stake to zero' || return 1
     assert_file_contains "$sandbox/arc/bin/run-arc-node" '--min-stake 0' \
@@ -2239,15 +2243,15 @@ sudo_root_install_targets_the_invoking_user() {
     new_sandbox
     sandbox="$NEW_SANDBOX"
     output="$sandbox/root-install.out"
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     MOCK_TAMPER_BINARY_UNDER_TEST=0
     MOCK_CURRENT_UID_UNDER_TEST=0
     MOCK_CURRENT_USER_UNDER_TEST=root
     SUDO_USER_UNDER_TEST=arc-community-test
 
     invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-        --no-service --no-auto-update >"$output" 2>&1
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update >"$output" 2>&1
     status=$?
 
     MOCK_CURRENT_UID_UNDER_TEST=1000
@@ -2297,10 +2301,10 @@ update_only_refuses_downgrade() {
     new_sandbox
     sandbox="$NEW_SANDBOX"
     output="$sandbox/base-install.out"
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     if ! invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-        --no-service --no-auto-update --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update --port 18444 >"$output" 2>&1; then
         sed -n '1,120p' "$output"
         return 1
     fi
@@ -2317,11 +2321,11 @@ update_only_refuses_downgrade() {
     after_hash="$(file_sha256 "$sandbox/arc/bin/arc-node")"
 
     if [ "$status" -eq 0 ]; then
-        printf 'update-only accepted downgrade from 0.8.0 to 0.7.9\n'
+        printf 'update-only accepted downgrade from 0.8.29 to 0.7.9\n'
         return 1
     fi
     assert_equals "$before_hash" "$after_hash" 'downgrade refusal changed the installed node bytes' || return 1
-    assert_file_contains "$output" 'Refusing downgrade from v0\.8\.0 to v0\.7\.9' \
+    assert_file_contains "$output" 'Refusing downgrade from v0\.8\.29 to v0\.7\.9' \
         'downgrade error does not state both versions' || return 1
     if grep -Fq '/releases/download/' "$sandbox/curl.log"; then
         printf 'downgrade guard ran after artifact downloads instead of before them:\n'
@@ -2339,11 +2343,11 @@ update_only_preserves_custom_port_and_empty_model() {
     local sandbox output
     new_sandbox
     sandbox="$NEW_SANDBOX"
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     output="$sandbox/base-install.out"
     if ! invoke_installer "$sandbox" Linux amd64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-        --no-service --no-auto-update --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --no-service --no-auto-update --port 18444 >"$output" 2>&1; then
         sed -n '1,120p' "$output"
         return 1
     fi
@@ -2352,13 +2356,13 @@ update_only_preserves_custom_port_and_empty_model() {
     ARC_NODE_VERSION_UNDER_TEST=''
     output="$sandbox/upgrade.out"
     if ! invoke_installer "$sandbox" Linux amd64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" '0.8.23' \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" '0.8.30' \
         --update-only --no-service --no-auto-update >"$output" 2>&1; then
         sed -n '1,140p' "$output"
         return 1
     fi
-    "$sandbox/arc/bin/arc-node" --version | grep -Fq '0.8.23' || {
-        printf 'update-only did not replace node with v0.8.23\n'
+    "$sandbox/arc/bin/arc-node" --version | grep -Fq '0.8.30' || {
+        printf 'update-only did not replace node with v0.8.30\n'
         return 1
     }
     assert_file_contains "$sandbox/arc/install.conf" '^rpc_port=18444$' \
@@ -2369,7 +2373,7 @@ update_only_preserves_custom_port_and_empty_model() {
         'update-only changed an intentionally empty model path' || return 1
     assert_file_not_contains "$sandbox/arc/bin/run-arc-node" '--model([[:space:]]|$)' \
         'update-only introduced an empty --model argument' || return 1
-    assert_log_contains_literal "$sandbox/curl.log" '/releases/download/v0.8.23/arc-node-linux-x86_64' \
+    assert_log_contains_literal "$sandbox/curl.log" '/releases/download/v0.8.30/arc-node-linux-x86_64' \
         'update-only did not use the exact newer tag' || return 1
     if grep -Fq '/health' "$sandbox/curl.log"; then
         printf 'no-service update unexpectedly health-probed a process it did not start\n'
@@ -2382,13 +2386,13 @@ degraded_service_health_is_reported_truthfully() {
     new_sandbox
     sandbox="$NEW_SANDBOX"
     output="$sandbox/degraded-health.out"
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     MOCK_HEALTH_PORT_UNDER_TEST=9944
     MOCK_HEALTH_STATUS_UNDER_TEST=degraded
 
     if ! invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" '0.8.0' \
-        --user-service --no-auto-update >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" '0.8.29' \
+        --observer-only --user-service --no-auto-update >"$output" 2>&1; then
         sed -n '1,160p' "$output"
         MOCK_HEALTH_PORT_UNDER_TEST=''
         MOCK_HEALTH_STATUS_UNDER_TEST=''
@@ -2610,11 +2614,11 @@ fresh_mid_copy_failure_removes_new_managed_files() {
     new_sandbox
     sandbox="$NEW_SANDBOX"
     output="$sandbox/fresh-mid-copy.out"
-    ARC_NODE_VERSION_UNDER_TEST=v0.8.0
+    ARC_NODE_VERSION_UNDER_TEST=v0.8.29
     ARC_INSTALL_TEST_FAIL_AFTER_COPY_UNDER_TEST=3
     invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
-        --no-service --no-auto-update >"$output" 2>&1
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 \
+        --observer-only --no-service --no-auto-update >"$output" 2>&1
     status=$?
     reset_transaction_test_environment
     if [ "$status" -eq 0 ]; then
@@ -3087,7 +3091,7 @@ show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
             sandbox="$NEW_SANDBOX"
             state_dir="$sandbox/systemd-state"
             mkdir -p "$state_dir"
-            ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+            ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
             MOCK_HEALTH_PORT_UNDER_TEST=18444
             MOCK_HEALTH_STATUS_UNDER_TEST=ok
             ARC_HEALTH_TIMEOUT_UNDER_TEST=2
@@ -3099,7 +3103,7 @@ show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
                 sc_prefix='systemctl --user'
                 printf 'local test model bytes\n' >"$sandbox/model.gguf"
                 if ! invoke_installer "$sandbox" Linux x86_64 \
-                    "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
+                    "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 \
                     --user-service --port 18444 --model "$sandbox/model.gguf" --worker-mode full >"$output" 2>&1; then
                     sed -n '1,180p' "$output"
                     reset_legacy_supervisor_test_environment
@@ -3126,8 +3130,8 @@ show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
                 MOCK_ROOT_OWNED_ANCESTORS_UNDER_TEST=true
                 MOCK_SUDO_EXECUTE_UNDER_TEST=true
                 if ! invoke_installer "$sandbox" Linux x86_64 \
-                    "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
-                    --system-service --install-dir "$arc_dir" --data-dir "$data_dir" --port 18444 >"$output" 2>&1; then
+                    "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 \
+                    --observer-only --system-service --install-dir "$arc_dir" --data-dir "$data_dir" --port 18444 >"$output" 2>&1; then
                     sed -n '1,180p' "$output"
                     reset_legacy_supervisor_test_environment
                     return 1
@@ -3165,11 +3169,11 @@ show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
             output="$sandbox/update-$scope-$case_name.out"
             if [ "$scope" = user ]; then
                 invoke_installer "$sandbox" Linux x86_64 \
-                    "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+                    "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
                     --update-only >"$output" 2>&1
             else
                 invoke_installer "$sandbox" Linux x86_64 \
-                    "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+                    "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
                     --update-only --install-dir "$arc_dir" --service-scope system >"$output" 2>&1
             fi
             status=$?
@@ -3182,8 +3186,8 @@ show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
                         reset_legacy_supervisor_test_environment
                         return 1
                     fi
-                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.23' || {
-                        printf '%s/%s did not stage v0.8.23 binary\n' "$scope" "$case_name"
+                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.30' || {
+                        printf '%s/%s did not stage v0.8.30 binary\n' "$scope" "$case_name"
                         reset_legacy_supervisor_test_environment
                         return 1
                     }
@@ -3213,8 +3217,8 @@ show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
                         reset_legacy_supervisor_test_environment
                         return 1
                     fi
-                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.23' || {
-                        printf '%s/%s did not commit v0.8.23\n' "$scope" "$case_name"
+                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.30' || {
+                        printf '%s/%s did not commit v0.8.30\n' "$scope" "$case_name"
                         reset_legacy_supervisor_test_environment
                         return 1
                     }
@@ -3270,7 +3274,7 @@ show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
                         reset_legacy_supervisor_test_environment
                         return 1
                     fi
-                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.23' || { reset_legacy_supervisor_test_environment; return 1; }
+                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.30' || { reset_legacy_supervisor_test_environment; return 1; }
                     assert_log_contains_literal "$sandbox/service.log" "$sc_prefix restart arc-node.service" \
                         "$scope/$case_name did not restart active disabled node" || { reset_legacy_supervisor_test_environment; return 1; }
                     assert_file_not_contains "$sandbox/service.log" "^$sc_prefix enable " \
@@ -3293,7 +3297,7 @@ show-unreadable|show_fail|show_fail|true|true|true|ok|fail_before_swap
                         reset_legacy_supervisor_test_environment
                         return 1
                     fi
-                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.23' || { reset_legacy_supervisor_test_environment; return 1; }
+                    "$arc_dir/bin/arc-node" --version | grep -Fq '0.8.30' || { reset_legacy_supervisor_test_environment; return 1; }
                     assert_log_contains_literal "$sandbox/service.log" "$sc_prefix restart arc-node.service" \
                         "$scope/$case_name did not restart active disabled node" || { reset_legacy_supervisor_test_environment; return 1; }
                     assert_log_contains_literal "$sandbox/service.log" "$sc_prefix restart arc-node-update.timer" \
@@ -3362,14 +3366,14 @@ EOF
     sandbox="$NEW_SANDBOX"
     state_dir="$sandbox/systemd-state"
     mkdir -p "$state_dir"
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     MOCK_HEALTH_PORT_UNDER_TEST=18444
     MOCK_HEALTH_STATUS_UNDER_TEST=ok
     ARC_HEALTH_TIMEOUT_UNDER_TEST=2
     output="$sandbox/no-auto-update-base.out"
     if ! invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
-        --user-service --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 \
+        --observer-only --user-service --port 18444 >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment
         return 1
@@ -3383,7 +3387,7 @@ EOF
     ARC_NODE_VERSION_UNDER_TEST=''
     output="$sandbox/no-auto-update-upgrade.out"
     if ! invoke_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
         --update-only --no-auto-update >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment
@@ -3534,10 +3538,10 @@ EOF
     MOCK_HEALTH_PORT_UNDER_TEST=18444
     MOCK_HEALTH_STATUS_UNDER_TEST=ok
     ARC_HEALTH_TIMEOUT_UNDER_TEST=2
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     output="$sandbox/launchd-rb-base.out"
     if ! invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 --observer-only --port 18444 >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment
         return 1
@@ -3554,7 +3558,7 @@ EOF
     : >"$sandbox/service.log"
     output="$sandbox/launchd-rb-disabled.out"
     invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
         --update-only >"$output" 2>&1
     status=$?
     reset_legacy_supervisor_test_environment
@@ -3563,7 +3567,7 @@ EOF
         return 1
     fi
     assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
-        'launchd disabled rollback did not restore v0.8.0 binary' || return 1
+        'launchd disabled rollback did not restore v0.8.29 binary' || return 1
     assert_file_not_contains "$sandbox/service.log" '^launchctl (enable|bootstrap|kickstart|bootout) ' \
         'launchd untouched disabled+loaded rollback mutated launchd jobs' || return 1
     assert_file_contains "$sandbox/launchd-state/network.arc.node.loaded" '^true$' \
@@ -3580,10 +3584,10 @@ EOF
     MOCK_HEALTH_PORT_UNDER_TEST=18444
     MOCK_HEALTH_STATUS_UNDER_TEST=ok
     ARC_HEALTH_TIMEOUT_UNDER_TEST=2
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     output="$sandbox/launchd-reinstall-dis-unloaded-base.out"
     if ! invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 --observer-only --port 18444 >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment
         return 1
@@ -3605,7 +3609,7 @@ EOF
     : >"$sandbox/service.log"
     output="$sandbox/launchd-reinstall-dis-unloaded-rb.out"
     invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
         --port 18444 >"$output" 2>&1
     status=$?
     if ! wait_for_pid_exit "$node_pid"; then
@@ -3621,7 +3625,7 @@ EOF
         return 1
     fi
     assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
-        'launchd reinstall disabled+unloaded rollback did not restore v0.8.0 binary' || return 1
+        'launchd reinstall disabled+unloaded rollback did not restore v0.8.29 binary' || return 1
     assert_file_contains "$sandbox/launchd-state/network.arc.node.loaded" '^false$' \
         'launchd reinstall rollback left newly bootstrapped node loaded' || return 1
     assert_file_contains "$sandbox/launchd-state/network.arc.update.loaded" '^false$' \
@@ -3651,10 +3655,10 @@ EOF
     MOCK_HEALTH_PORT_UNDER_TEST=18444
     MOCK_HEALTH_STATUS_UNDER_TEST=ok
     ARC_HEALTH_TIMEOUT_UNDER_TEST=2
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     output="$sandbox/launchd-reinstall-dis-loaded-base.out"
     if ! invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 --observer-only --port 18444 >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment
         return 1
@@ -3676,7 +3680,7 @@ EOF
     : >"$sandbox/service.log"
     output="$sandbox/launchd-reinstall-dis-loaded-rb.out"
     invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
         --port 18444 >"$output" 2>&1
     status=$?
     stop_reaped_sleep_pid "$node_pid" "$node_waiter"
@@ -3686,7 +3690,7 @@ EOF
         return 1
     fi
     assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
-        'launchd reinstall disabled+loaded rollback did not restore v0.8.0 binary' || return 1
+        'launchd reinstall disabled+loaded rollback did not restore v0.8.29 binary' || return 1
     assert_file_contains "$sandbox/launchd-state/network.arc.node.loaded" '^false$' \
         'launchd mutated disabled+loaded rollback left node loaded' || return 1
     assert_file_contains "$sandbox/launchd-state/network.arc.update.loaded" '^false$' \
@@ -3713,10 +3717,10 @@ EOF
     MOCK_HEALTH_PORT_UNDER_TEST=18444
     MOCK_HEALTH_STATUS_UNDER_TEST=ok
     ARC_HEALTH_TIMEOUT_UNDER_TEST=2
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     output="$sandbox/launchd-stop-fail-base.out"
     if ! invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 --observer-only --port 18444 >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment
         return 1
@@ -3738,7 +3742,7 @@ EOF
     : >"$sandbox/service.log"
     output="$sandbox/launchd-stop-fail-rb.out"
     invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
         --port 18444 >"$output" 2>&1
     status=$?
     kill -0 "$node_pid" 2>/dev/null || {
@@ -3754,7 +3758,7 @@ EOF
         return 1
     fi
     assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
-        'launchd stop-failure rollback did not restore v0.8.0 binary' || return 1
+        'launchd stop-failure rollback did not restore v0.8.29 binary' || return 1
     last_enable_line="$(grep -En '^launchctl enable (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | tail -n1 | cut -d: -f1)"
     last_disable_line="$(grep -En '^launchctl disable (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | tail -n1 | cut -d: -f1)"
     if [ -z "$last_enable_line" ] || [ -z "$last_disable_line" ] || [ "$last_disable_line" -le "$last_enable_line" ]; then
@@ -3774,10 +3778,10 @@ EOF
     MOCK_HEALTH_PORT_UNDER_TEST=18444
     MOCK_HEALTH_STATUS_UNDER_TEST=ok
     ARC_HEALTH_TIMEOUT_UNDER_TEST=2
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     output="$sandbox/launchd-bootout-fail-base.out"
     if ! invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 --observer-only --port 18444 >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment
         return 1
@@ -3795,7 +3799,7 @@ EOF
     : >"$sandbox/service.log"
     output="$sandbox/launchd-bootout-fail-rb.out"
     invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
         --port 18444 >"$output" 2>&1
     status=$?
     reset_legacy_supervisor_test_environment
@@ -3804,7 +3808,7 @@ EOF
         return 1
     fi
     assert_equals "$before_node_sha" "$(file_sha256 "$sandbox/arc/bin/arc-node")" \
-        'launchd bootout-failure rollback did not restore v0.8.0 binary' || return 1
+        'launchd bootout-failure rollback did not restore v0.8.29 binary' || return 1
     bootout_line="$(grep -En '^launchctl bootout (gui|user)/[0-9]+/network\.arc\.node$' "$sandbox/service.log" | sed -n '1s/:.*//p')"
     [ -n "$bootout_line" ] || {
         printf 'launchd bootout-failure rollback never attempted bootout\n'
@@ -3830,10 +3834,10 @@ EOF
     MOCK_HEALTH_PORT_UNDER_TEST=18444
     MOCK_HEALTH_STATUS_UNDER_TEST=ok
     ARC_HEALTH_TIMEOUT_UNDER_TEST=2
-    ARC_NODE_VERSION_UNDER_TEST='v0.8.0'
+    ARC_NODE_VERSION_UNDER_TEST='v0.8.29'
     output="$sandbox/launchd-no-updater-base.out"
     if ! invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 --port 18444 >"$output" 2>&1; then
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 --observer-only --port 18444 >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment
         return 1
@@ -3849,7 +3853,7 @@ EOF
     : >"$sandbox/service.log"
     output="$sandbox/launchd-no-updater-upgrade.out"
     if ! invoke_installer "$sandbox" Darwin x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
         --update-only --no-auto-update >"$output" 2>&1; then
         sed -n '1,180p' "$output"
         reset_legacy_supervisor_test_environment

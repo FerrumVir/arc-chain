@@ -38,7 +38,18 @@ SHARD_RESERVE_RAM_BYTES=$((4 * GIB_BYTES))
 SHARD_MIN_EFFECTIVE_AVAILABLE_BYTES=$((6 * GIB_BYTES))
 SHARD_MAX_RECLAIMABLE_WORKER_BYTES=$((6 * GIB_BYTES))
 SHARD_REQUIRED_ADMITTED_LAYERS=6
-CURRENT_WORKER_POLICY_REVISION="arc-worker-policy-v1:${SHARD_COORDINATOR_URL}:${SHARD_COORDINATOR_ID}:${SHARD_TRANSACTION_DOMAIN}:${SHARD_EXPECTED_MODEL_ID}"
+CANONICAL_MODEL_FILENAME=llama-2-7b-chat.Q4_K_M.gguf
+CANONICAL_MODEL_SHA256=08a5566d61d7cb6b420c3e4387a39e0078e1f2fe5f055f3a03887385304d4bfa
+CANONICAL_MODEL_SIZE_BYTES=4081004224
+CANONICAL_MODEL_URL=https://huggingface.co/TheBloke/Llama-2-7B-Chat-GGUF/resolve/191239b3e26b2882fb562ffccdd1cf0f65402adb/llama-2-7b-chat.Q4_K_M.gguf
+CANONICAL_MODEL_DISK_MARGIN_BYTES=536870912
+CANONICAL_MODEL_MAX_ATTEMPTS=4
+CANONICAL_MODEL_CONNECT_TIMEOUT_SECS=30
+CANONICAL_MODEL_SPEED_TIME_SECS=60
+CANONICAL_MODEL_SPEED_LIMIT_BPS=1024
+CANONICAL_MODEL_ATTEMPT_MAX_TIME_SECS=1800
+CANONICAL_MODEL_MAX_REDIRS=10
+CURRENT_WORKER_POLICY_REVISION="arc-worker-policy-v2:${SHARD_COORDINATOR_URL}:${SHARD_COORDINATOR_ID}:${SHARD_TRANSACTION_DOMAIN}:${SHARD_EXPECTED_MODEL_ID}:${CANONICAL_MODEL_SHA256}:${CANONICAL_MODEL_SIZE_BYTES}"
 RUNNING_INSTALLER_SOURCE="${BASH_SOURCE[0]:-}"
 RUNNING_INSTALLER_SHA256=""
 
@@ -47,11 +58,15 @@ ARG_INSTALL_DIR=""
 ARG_DATA_DIR=""
 ARG_MODEL_PATH=""
 ARG_WORKER_MODE=""
+ARG_COMPUTE_ENABLED=""
 ARG_RPC_PORT=""
 ARG_P2P_PORT=""
 ARG_SERVICE_SCOPE=""
 MODEL_WAS_SET=false
 WORKER_MODE_WAS_SET=false
+OBSERVER_ONLY_FLAG=false
+ENABLE_COMPUTE_FLAG=false
+COMPUTE_POLICY_WAS_SET=false
 RPC_WAS_SET=false
 P2P_WAS_SET=false
 DATA_WAS_SET=false
@@ -64,6 +79,7 @@ PURGE=false
 
 if [ "${ARC_MODEL_PATH+x}" = x ]; then MODEL_WAS_SET=true; fi
 if [ "${ARC_WORKER_MODE+x}" = x ]; then WORKER_MODE_WAS_SET=true; fi
+if [ "${ARC_COMPUTE_ENABLED+x}" = x ]; then COMPUTE_POLICY_WAS_SET=true; fi
 if [ "${ARC_RPC_PORT+x}" = x ]; then RPC_WAS_SET=true; fi
 if [ "${ARC_P2P_PORT+x}" = x ]; then P2P_WAS_SET=true; fi
 if [ "${ARC_NODE_DATA_DIR+x}" = x ]; then DATA_WAS_SET=true; fi
@@ -92,8 +108,14 @@ Options:
   --version X.Y.Z        Install an exact release (or ARC_NODE_VERSION).
   --install-dir PATH     Program/config root (default: ~/.arc).
   --data-dir PATH        Dedicated absolute chain data dir (default: INSTALL_DIR/data).
-  --model PATH           Optional local GGUF model. Omitted means observer/router.
+  --model PATH           Optional explicit local GGUF model. When omitted on eligible
+                         hosts, the installer prepares the pinned canonical GGUF for
+                         partial-shard compute unless --observer-only is set.
   --worker-mode MODE     Worker role with --model: auto, shard, or full (default: auto).
+  --observer-only        Persistently disable automatic compute and run as a guarded
+                         observer across future updates.
+  --enable-compute       Persistently enable automatic canonical partial-shard compute
+                         (or resume a saved explicit --model).
   --port PORT            RPC port (default: 9944).
   --p2p-port PORT        QUIC P2P port (default: RPC port + 1).
   --system-service       Linux system service (sudo/root required).
@@ -107,7 +129,8 @@ Options:
 
 Environment equivalents:
   ARC_NODE_VERSION, ARC_DIR, ARC_NODE_DATA_DIR, ARC_MODEL_PATH, ARC_WORKER_MODE,
-  ARC_RPC_PORT, ARC_P2P_PORT, ARC_INSTALL_SCOPE (auto/system/user).
+  ARC_COMPUTE_ENABLED (true/false), ARC_RPC_PORT, ARC_P2P_PORT,
+  ARC_INSTALL_SCOPE (auto/system/user).
 
 Windows Server is supported by release binaries but not by this shell script.
 Download arc-node-windows-x86_64.exe, arc-cli-windows-x86_64.exe, and
@@ -133,6 +156,10 @@ while [ "$#" -gt 0 ]; do
             need_value "$@"; ARG_MODEL_PATH="$2"; MODEL_WAS_SET=true; shift 2 ;;
         --worker-mode)
             need_value "$@"; ARG_WORKER_MODE="$2"; WORKER_MODE_WAS_SET=true; shift 2 ;;
+        --observer-only)
+            OBSERVER_ONLY_FLAG=true; ARG_COMPUTE_ENABLED=false; COMPUTE_POLICY_WAS_SET=true; shift ;;
+        --enable-compute)
+            ENABLE_COMPUTE_FLAG=true; ARG_COMPUTE_ENABLED=true; COMPUTE_POLICY_WAS_SET=true; shift ;;
         --port)
             need_value "$@"; ARG_RPC_PORT="$2"; RPC_WAS_SET=true; shift 2 ;;
         --p2p-port)
@@ -160,7 +187,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-for command_name in curl awk sed grep cmp dd sync mktemp uname id chmod mkdir cp mv dirname stat ssh-keygen ps nohup; do
+for command_name in curl awk sed grep cmp dd sync mktemp uname id chmod mkdir cp mv dirname stat ssh-keygen ps nohup df; do
     command -v "$command_name" >/dev/null 2>&1 \
         || die "Required command is missing: $command_name"
 done
@@ -345,6 +372,12 @@ fi
 
 CONFIG_FILE="$ARC_DIR/install.conf"
 WORKER_POLICY_FILE="$ARC_DIR/worker-policy.conf"
+MANAGED_MODELS_DIR="$ARC_DIR/models"
+MANAGED_CANONICAL_CACHE_DIR="$MANAGED_MODELS_DIR/canonical-sha256-$CANONICAL_MODEL_SHA256"
+MANAGED_CANONICAL_MODEL_PATH="$MANAGED_CANONICAL_CACHE_DIR/$CANONICAL_MODEL_FILENAME"
+MANAGED_CANONICAL_MODEL_PARTIAL="$MANAGED_CANONICAL_CACHE_DIR/.${CANONICAL_MODEL_FILENAME}.${CANONICAL_MODEL_SHA256:0:16}.part"
+MANAGED_CANONICAL_MODEL_QUARANTINE="$MANAGED_CANONICAL_CACHE_DIR/.${CANONICAL_MODEL_FILENAME}.corrupt"
+MANAGED_CANONICAL_CACHE_MARKER="$MANAGED_CANONICAL_CACHE_DIR/.arc-managed-canonical-model"
 SEED_FILE="$ARC_DIR/identity/validator-seed"
 KEY_FILE="$ARC_DIR/identity/validator-key.json"
 LEGACY_SEED_EVIDENCE="$ARC_DIR/identity/legacy-validator-seed.evidence"
@@ -354,13 +387,29 @@ SAVED_DATA_DIR=""
 SAVED_MODEL_PATH=""
 SAVED_SERVICE_SCOPE=""
 WORKER_POLICY_PRESENT=false
+SAVED_POLICY_SCHEMA=""
 SAVED_POLICY_REVISION=""
 SAVED_INSTALLER_SHA256=""
+SAVED_COMPUTE_ENABLED=""
 SAVED_CONFIGURED_WORKER_MODE=""
 SAVED_RESOLVED_WORKER_MODE=""
+SAVED_MODEL_SOURCE=""
+SAVED_AUTO_MODEL_STATUS=""
 SAVED_POLICY_MODEL_PATH=""
+COMPUTE_ENABLED=true
 CONFIGURED_WORKER_MODE=auto
 RESOLVED_WORKER_MODE=observer
+MODEL_SOURCE=none
+AUTO_MODEL_STATUS=not_applicable
+ACTIVE_MODEL_PATH=""
+PREPARED_AUTO_MODEL_PATH=""
+REUSABLE_CANONICAL_MODEL_PATH=""
+AUTO_MODEL_PREP_FAILED=false
+AUTO_MODEL_VERIFY_TRANSIENT=false
+AUTO_MODEL_FAILURE_REASON=""
+AUTO_MODEL_DEFERRED_REASON=""
+CANONICAL_MODEL_VERIFY_ERROR=""
+LAST_MODEL_DOWNLOAD_HTTP_CODE=""
 SHARD_MAX_WORKING_SET_BYTES=0
 if [ -f "$CONFIG_FILE" ]; then
     [ ! -L "$CONFIG_FILE" ] || die "Refusing symlinked installer config: $CONFIG_FILE"
@@ -514,10 +563,17 @@ case "$ARC_DIR/" in
         die "Data directory must not contain the ARC program/config root: $NODE_DATA_DIR" ;;
 esac
 case "$NODE_DATA_DIR" in
-    "$ARC_DIR/bin"|"$ARC_DIR/bin/"*|"$ARC_DIR/identity"|"$ARC_DIR/identity/"*)
-        die "Data directory overlaps a managed ARC program/identity path: $NODE_DATA_DIR" ;;
+    "$ARC_DIR/bin"|"$ARC_DIR/bin/"*|"$ARC_DIR/identity"|"$ARC_DIR/identity/"*|"$ARC_DIR/models"|"$ARC_DIR/models/"*)
+        die "Data directory overlaps a managed ARC program/identity/model path: $NODE_DATA_DIR" ;;
 esac
 validate_managed_directory_components "$NODE_DATA_DIR" "data directory"
+
+parse_strict_boolean() {
+    case "$1" in
+        true|false) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 if [ -n "$MODEL_PATH" ]; then
     case "$MODEL_PATH" in
@@ -526,8 +582,10 @@ if [ -n "$MODEL_PATH" ]; then
     esac
     case "$MODEL_PATH" in *$'\n'*|*$'\r'*) die "Model path may not contain newlines" ;; esac
 fi
-[ -z "$MODEL_PATH" ] || [ -f "$MODEL_PATH" ] \
-    || die "Model file does not exist: $MODEL_PATH"
+if [ "$MODEL_WAS_SET" = true ] && [ -n "$MODEL_PATH" ]; then
+    [ -f "$MODEL_PATH" ] \
+        || die "Model file does not exist: $MODEL_PATH"
+fi
 
 REQUESTED_WORKER_MODE=""
 if [ "$WORKER_MODE_WAS_SET" = true ]; then
@@ -536,6 +594,28 @@ if [ "$WORKER_MODE_WAS_SET" = true ]; then
         auto|shard|full) ;;
         *) die "Worker mode must be auto, shard, or full (got: $REQUESTED_WORKER_MODE)" ;;
     esac
+fi
+
+REQUESTED_COMPUTE_ENABLED=""
+if [ "$OBSERVER_ONLY_FLAG" = true ] && [ "$ENABLE_COMPUTE_FLAG" = true ]; then
+    die "Cannot combine --observer-only and --enable-compute"
+fi
+if [ "$COMPUTE_POLICY_WAS_SET" = true ]; then
+    if [ -n "$ARG_COMPUTE_ENABLED" ]; then
+        REQUESTED_COMPUTE_ENABLED="$ARG_COMPUTE_ENABLED"
+    else
+        REQUESTED_COMPUTE_ENABLED="${ARC_COMPUTE_ENABLED:-}"
+    fi
+    parse_strict_boolean "$REQUESTED_COMPUTE_ENABLED" \
+        || die "ARC_COMPUTE_ENABLED must be strictly 'true' or 'false' (got: $REQUESTED_COMPUTE_ENABLED)"
+fi
+if [ "$REQUESTED_COMPUTE_ENABLED" = false ]; then
+    if [ "$MODEL_WAS_SET" = true ] && [ -n "$MODEL_PATH" ]; then
+        die "Cannot combine --observer-only (or ARC_COMPUTE_ENABLED=false) with --model"
+    fi
+    if [ "$WORKER_MODE_WAS_SET" = true ] && [ "$REQUESTED_WORKER_MODE" != auto ]; then
+        die "Cannot combine --observer-only (or ARC_COMPUTE_ENABLED=false) with --worker-mode $REQUESTED_WORKER_MODE"
+    fi
 fi
 
 as_root() {
@@ -580,12 +660,139 @@ install_root_marker_expected() {
         "path=$ARC_DIR"
 }
 
+managed_cache_needs_owner_exec() {
+    [ "$SERVICE_SCOPE" = system ] && [ "$CURRENT_UID" -ne 0 ]
+}
+
+path_is_in_managed_models_tree() {
+    case "$1" in
+        "$MANAGED_MODELS_DIR"|"$MANAGED_MODELS_DIR"/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+inspect_path_kind() {
+    local target_path="$1" use_owner="${2:-false}" kind=""
+    if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+        kind="$(as_root sh -c 'if [ -L "$1" ]; then printf symlink; elif [ -f "$1" ]; then printf file; elif [ -d "$1" ]; then printf dir; elif [ -e "$1" ]; then printf other; else printf absent; fi' sh "$target_path" 2>/dev/null)" || return 1
+    else
+        if [ -L "$target_path" ]; then kind=symlink
+        elif [ -f "$target_path" ]; then kind="file"
+        elif [ -d "$target_path" ]; then kind=dir
+        elif [ -e "$target_path" ]; then kind=other
+        else kind=absent
+        fi
+    fi
+    case "$kind" in
+        symlink|file|dir|other|absent)
+            printf '%s\n' "$kind"
+            return 0 ;;
+        *)
+            return 1 ;;
+    esac
+}
+
 portable_file_uid() {
-    stat -c %u -- "$1" 2>/dev/null || stat -f '%u' "$1"
+    local target_path="$1" use_owner="${2:-false}"
+    if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+        as_root sh -c 'stat -c %u -- "$1" 2>/dev/null || stat -f "%u" "$1"' sh "$target_path"
+    else
+        stat -c %u -- "$target_path" 2>/dev/null || stat -f '%u' "$target_path"
+    fi
 }
 
 portable_file_mode() {
-    stat -c %a -- "$1" 2>/dev/null || stat -f '%Lp' "$1"
+    local target_path="$1" use_owner="${2:-false}"
+    if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+        as_root sh -c 'stat -c %a -- "$1" 2>/dev/null || stat -f "%Lp" "$1"' sh "$target_path"
+    else
+        stat -c %a -- "$target_path" 2>/dev/null || stat -f '%Lp' "$target_path"
+    fi
+}
+
+portable_file_size() {
+    local target_path="$1" use_owner="${2:-false}"
+    if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+        as_root sh -c 'stat -c %s -- "$1" 2>/dev/null || stat -f "%z" "$1"' sh "$target_path"
+    else
+        stat -c %s -- "$target_path" 2>/dev/null || stat -f '%z' "$target_path"
+    fi
+}
+
+available_disk_bytes() {
+    local target_dir="$1" use_owner="${2:-false}" avail_kib
+    case "$target_dir" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+        avail_kib="$(as_root df -kP "$target_dir" 2>/dev/null | awk 'NR == 2 { print $4 }')" || return 1
+    else
+        avail_kib="$(df -kP "$target_dir" 2>/dev/null | awk 'NR == 2 { print $4 }')" || return 1
+    fi
+    canonical_uint "$avail_kib" || return 1
+    printf '%s\n' $((avail_kib * 1024))
+}
+
+validate_safe_model_ancestor_chain() {
+    local target_path="$1" allowed_uid="$2" use_owner="${3:-false}"
+    local parent_path remainder component current_path="" path_kind component_use_owner
+    local ancestor_uid ancestor_mode ancestor_permissions
+    case "$target_path" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "$target_path" in
+        *$'\n'*|*$'\r'*|*//*) return 1 ;;
+    esac
+    case "/${target_path#/}/" in
+        */./*|*/../*) return 1 ;;
+    esac
+    parent_path="$(dirname -- "$target_path")"
+    ancestor_uid="$(portable_file_uid / false 2>/dev/null)" || return 1
+    canonical_uint "$ancestor_uid" && [ "$ancestor_uid" -eq 0 ] || return 1
+    ancestor_mode="$(portable_file_mode / false 2>/dev/null)" || return 1
+    case "$ancestor_mode" in
+        ''|*[!0-7]*) return 1 ;;
+    esac
+    ancestor_permissions=$((8#$ancestor_mode))
+    [ $((ancestor_permissions & 0022)) -eq 0 ] || return 1
+    remainder="${parent_path#/}"
+    while [ -n "$remainder" ]; do
+        case "$remainder" in
+            */*) component="${remainder%%/*}"; remainder="${remainder#*/}" ;;
+            *) component="$remainder"; remainder="" ;;
+        esac
+        current_path="$current_path/$component"
+        component_use_owner=false
+        case "$current_path" in
+            "$MANAGED_MODELS_DIR"/*)
+                [ "$use_owner" = true ] && component_use_owner=true ;;
+        esac
+        path_kind="$(inspect_path_kind "$current_path" "$component_use_owner")" || {
+            if [ "$component_use_owner" = true ] && managed_cache_needs_owner_exec; then return 2; fi
+            return 1
+        }
+        [ "$path_kind" = dir ] || return 1
+        ancestor_uid="$(portable_file_uid "$current_path" "$component_use_owner" 2>/dev/null)" || {
+            if [ "$component_use_owner" = true ] && managed_cache_needs_owner_exec; then return 2; fi
+            return 1
+        }
+        canonical_uint "$ancestor_uid" || return 1
+        if [ "$ancestor_uid" -ne 0 ] && [ "$ancestor_uid" -ne "$allowed_uid" ]; then
+            return 1
+        fi
+        ancestor_mode="$(portable_file_mode "$current_path" "$component_use_owner" 2>/dev/null)" || {
+            if [ "$component_use_owner" = true ] && managed_cache_needs_owner_exec; then return 2; fi
+            return 1
+        }
+        case "$ancestor_mode" in
+            ''|*[!0-7]*) return 1 ;;
+        esac
+        ancestor_permissions=$((8#$ancestor_mode))
+        [ $((ancestor_permissions & 0022)) -eq 0 ] || return 1
+    done
+    return 0
 }
 
 strict_version() {
@@ -600,6 +807,63 @@ canonical_uint() {
         0|[1-9]*) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+validate_safe_model_file_metadata() {
+    local candidate="$1" allowed_uid="$2" use_owner="${3:-false}" require_target_read="${4:-true}"
+    local path_kind ancestor_status=0 file_uid file_mode file_permissions file_size
+    CANONICAL_MODEL_VERIFY_ERROR=""
+    [ -n "$candidate" ] || return 1
+    path_kind="$(inspect_path_kind "$candidate" "$use_owner")" || {
+        if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not inspect model path as install owner: $candidate"
+            return 2
+        fi
+        return 1
+    }
+    [ "$path_kind" = file ] || return 1
+    validate_safe_model_ancestor_chain "$candidate" "$allowed_uid" "$use_owner" || ancestor_status=$?
+    if [ "$ancestor_status" -eq 2 ]; then
+        CANONICAL_MODEL_VERIFY_ERROR="could not inspect model ancestor chain as install owner: $candidate"
+        return 2
+    fi
+    [ "$ancestor_status" -eq 0 ] || return 1
+    file_uid="$(portable_file_uid "$candidate" "$use_owner" 2>/dev/null)" || {
+        if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not inspect model owner as install owner: $candidate"
+            return 2
+        fi
+        return 1
+    }
+    canonical_uint "$file_uid" || return 1
+    if [ "$file_uid" -ne 0 ] && [ "$file_uid" -ne "$allowed_uid" ]; then
+        return 1
+    fi
+    file_mode="$(portable_file_mode "$candidate" "$use_owner" 2>/dev/null)" || {
+        if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not inspect model permissions as install owner: $candidate"
+            return 2
+        fi
+        return 1
+    }
+    case "$file_mode" in
+        ''|*[!0-7]*) return 1 ;;
+    esac
+    file_permissions=$((8#$file_mode))
+    [ $((file_permissions & 0022)) -eq 0 ] || return 1
+    if [ "$require_target_read" = true ]; then
+        as_target test -f "$candidate" || return 1
+        as_target test -r "$candidate" || return 1
+    fi
+    file_size="$(portable_file_size "$candidate" "$use_owner" 2>/dev/null)" || {
+        if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not inspect model size as install owner: $candidate"
+            return 2
+        fi
+        return 1
+    }
+    canonical_uint "$file_size" && [ "$file_size" -eq "$CANONICAL_MODEL_SIZE_BYTES" ] || return 1
+    return 0
 }
 
 extract_version() {
@@ -625,6 +889,34 @@ sha256_file() {
     else
         die "sha256sum (Linux) or shasum (macOS) is required"
     fi
+}
+
+sha256_file_checked() {
+    local target_file="$1" raw_output="" digest=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        raw_output="$(sha256sum "$target_file" 2>/dev/null)" || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        raw_output="$(shasum -a 256 "$target_file" 2>/dev/null)" || return 1
+    else
+        return 1
+    fi
+    digest="$(printf '%s\n' "$raw_output" | awk 'NR == 1 { print $1 }' | tr 'A-F' 'a-f')"
+    printf '%s\n' "$digest" | grep -Eq '^[0-9a-f]{64}$' || return 1
+    printf '%s\n' "$digest"
+}
+
+sha256_file_as_install_owner() {
+    local target_file="$1" raw_output="" digest=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        raw_output="$(install_root_as_owner sha256sum "$target_file" 2>/dev/null)" || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        raw_output="$(install_root_as_owner shasum -a 256 "$target_file" 2>/dev/null)" || return 1
+    else
+        return 1
+    fi
+    digest="$(printf '%s\n' "$raw_output" | awk 'NR == 1 { print $1 }' | tr 'A-F' 'a-f')"
+    printf '%s\n' "$digest" | grep -Eq '^[0-9a-f]{64}$' || return 1
+    printf '%s\n' "$digest"
 }
 
 launchd_service_pid() {
@@ -657,13 +949,18 @@ capture_running_installer_sha256() {
 load_and_validate_worker_policy() {
     local expected_uid policy_uid policy_mode policy_permissions
     local line_no=0 raw_line key value
-    local seen_revision=false seen_installer=false seen_configured=false
-    local seen_resolved=false seen_model=false
+    local seen_revision=false seen_installer=false seen_compute=false
+    local seen_configured=false seen_resolved=false seen_source=false
+    local seen_auto_status=false seen_model=false
     WORKER_POLICY_PRESENT=false
+    SAVED_POLICY_SCHEMA=""
     SAVED_POLICY_REVISION=""
     SAVED_INSTALLER_SHA256=""
+    SAVED_COMPUTE_ENABLED=""
     SAVED_CONFIGURED_WORKER_MODE=""
     SAVED_RESOLVED_WORKER_MODE=""
+    SAVED_MODEL_SOURCE=""
+    SAVED_AUTO_MODEL_STATUS=""
     SAVED_POLICY_MODEL_PATH=""
 
     if [ ! -e "$WORKER_POLICY_FILE" ] && [ ! -L "$WORKER_POLICY_FILE" ]; then
@@ -694,8 +991,11 @@ load_and_validate_worker_policy() {
         line_no=$((line_no + 1))
         case "$raw_line" in *$'\r'*) die "Worker policy file contains CR characters: $WORKER_POLICY_FILE" ;; esac
         if [ "$line_no" -eq 1 ]; then
-            [ "$raw_line" = '# ARC worker policy v1' ] \
-                || die "Worker policy file has an unrecognized schema header: $WORKER_POLICY_FILE"
+            case "$raw_line" in
+                '# ARC worker policy v1') SAVED_POLICY_SCHEMA=v1 ;;
+                '# ARC worker policy v2') SAVED_POLICY_SCHEMA=v2 ;;
+                *) die "Worker policy file has an unrecognized schema header: $WORKER_POLICY_FILE" ;;
+            esac
             continue
         fi
         case "$raw_line" in
@@ -722,6 +1022,14 @@ load_and_validate_worker_policy() {
                 SAVED_INSTALLER_SHA256="$value"
                 seen_installer=true
                 ;;
+            compute_enabled)
+                [ "$SAVED_POLICY_SCHEMA" = v2 ] || die "Unknown key '$key' in $WORKER_POLICY_FILE"
+                [ "$seen_compute" = false ] || die "Duplicate key '$key' in $WORKER_POLICY_FILE"
+                parse_strict_boolean "$value" \
+                    || die "Invalid compute_enabled '$value' in $WORKER_POLICY_FILE"
+                SAVED_COMPUTE_ENABLED="$value"
+                seen_compute=true
+                ;;
             configured_worker_mode)
                 [ "$seen_configured" = false ] || die "Duplicate key '$key' in $WORKER_POLICY_FILE"
                 case "$value" in
@@ -737,6 +1045,24 @@ load_and_validate_worker_policy() {
                     *) die "Invalid resolved_worker_mode '$value' in $WORKER_POLICY_FILE" ;;
                 esac
                 seen_resolved=true
+                ;;
+            model_source)
+                [ "$SAVED_POLICY_SCHEMA" = v2 ] || die "Unknown key '$key' in $WORKER_POLICY_FILE"
+                [ "$seen_source" = false ] || die "Duplicate key '$key' in $WORKER_POLICY_FILE"
+                case "$value" in
+                    none|explicit|auto) SAVED_MODEL_SOURCE="$value" ;;
+                    *) die "Invalid model_source '$value' in $WORKER_POLICY_FILE" ;;
+                esac
+                seen_source=true
+                ;;
+            auto_model_status)
+                [ "$SAVED_POLICY_SCHEMA" = v2 ] || die "Unknown key '$key' in $WORKER_POLICY_FILE"
+                [ "$seen_auto_status" = false ] || die "Duplicate key '$key' in $WORKER_POLICY_FILE"
+                case "$value" in
+                    not_applicable|ready|pending) SAVED_AUTO_MODEL_STATUS="$value" ;;
+                    *) die "Invalid auto_model_status '$value' in $WORKER_POLICY_FILE" ;;
+                esac
+                seen_auto_status=true
                 ;;
             model_path)
                 [ "$seen_model" = false ] || die "Duplicate key '$key' in $WORKER_POLICY_FILE"
@@ -757,11 +1083,65 @@ load_and_validate_worker_policy() {
         || [ "$seen_model" != true ]; then
         die "Incomplete worker policy file: $WORKER_POLICY_FILE"
     fi
-    if [ "$SAVED_RESOLVED_WORKER_MODE" = observer ] && [ -n "$SAVED_POLICY_MODEL_PATH" ]; then
-        die "Inconsistent observer model_path in $WORKER_POLICY_FILE"
-    fi
-    if [ "$SAVED_RESOLVED_WORKER_MODE" != observer ] && [ -z "$SAVED_POLICY_MODEL_PATH" ]; then
-        die "Missing worker model_path in $WORKER_POLICY_FILE"
+    if [ "$SAVED_POLICY_SCHEMA" = v2 ]; then
+        if [ "$seen_compute" != true ] || [ "$seen_source" != true ] \
+            || [ "$seen_auto_status" != true ]; then
+            die "Incomplete worker policy file: $WORKER_POLICY_FILE"
+        fi
+        if [ "$SAVED_COMPUTE_ENABLED" = false ]; then
+            if [ "$SAVED_RESOLVED_WORKER_MODE" != observer ] \
+                || [ "$SAVED_MODEL_SOURCE" != none ] \
+                || [ "$SAVED_AUTO_MODEL_STATUS" != not_applicable ] \
+                || [ -n "$SAVED_POLICY_MODEL_PATH" ]; then
+                die "Inconsistent disabled-compute state in $WORKER_POLICY_FILE"
+            fi
+        fi
+        case "$SAVED_RESOLVED_WORKER_MODE" in
+            observer)
+                if [ -n "$SAVED_POLICY_MODEL_PATH" ] || [ "$SAVED_MODEL_SOURCE" != none ]; then
+                    die "Inconsistent observer model state in $WORKER_POLICY_FILE"
+                fi
+                if [ "$SAVED_COMPUTE_ENABLED" = true ]; then
+                    if [ "$SAVED_CONFIGURED_WORKER_MODE" != auto ] \
+                        || [ "$SAVED_AUTO_MODEL_STATUS" != pending ]; then
+                        die "Inconsistent enabled-compute observer status in $WORKER_POLICY_FILE"
+                    fi
+                fi
+                ;;
+            full)
+                if [ "$SAVED_COMPUTE_ENABLED" != true ] \
+                    || [ "$SAVED_CONFIGURED_WORKER_MODE" = shard ] \
+                    || [ -z "$SAVED_POLICY_MODEL_PATH" ] \
+                    || [ "$SAVED_MODEL_SOURCE" != explicit ] \
+                    || [ "$SAVED_AUTO_MODEL_STATUS" != not_applicable ]; then
+                    die "Inconsistent full-worker policy state in $WORKER_POLICY_FILE"
+                fi
+                ;;
+            shard)
+                if [ "$SAVED_COMPUTE_ENABLED" != true ] \
+                    || [ -z "$SAVED_POLICY_MODEL_PATH" ]; then
+                    die "Inconsistent shard-worker policy state in $WORKER_POLICY_FILE"
+                fi
+                case "$SAVED_MODEL_SOURCE:$SAVED_AUTO_MODEL_STATUS" in
+                    auto:ready)
+                        if [ "$SAVED_CONFIGURED_WORKER_MODE" != auto ]; then
+                            die "Inconsistent auto shard-worker configured mode in $WORKER_POLICY_FILE"
+                        fi ;;
+                    explicit:not_applicable)
+                        if [ "$SAVED_CONFIGURED_WORKER_MODE" = full ]; then
+                            die "Inconsistent explicit shard-worker configured mode in $WORKER_POLICY_FILE"
+                        fi ;;
+                    *) die "Inconsistent shard-worker model source/status in $WORKER_POLICY_FILE" ;;
+                esac
+                ;;
+        esac
+    else
+        if [ "$SAVED_RESOLVED_WORKER_MODE" = observer ] && [ -n "$SAVED_POLICY_MODEL_PATH" ]; then
+            die "Inconsistent observer model_path in $WORKER_POLICY_FILE"
+        fi
+        if [ "$SAVED_RESOLVED_WORKER_MODE" != observer ] && [ -z "$SAVED_POLICY_MODEL_PATH" ]; then
+            die "Missing worker model_path in $WORKER_POLICY_FILE"
+        fi
     fi
     WORKER_POLICY_PRESENT=true
 }
@@ -2486,12 +2866,12 @@ set_target_owner() {
 
 ensure_private_dir() {
     if [ "$CURRENT_UID" -eq 0 ] && [ "$TARGET_USER" != root ]; then
-        as_target mkdir -p -- "$1"
-        as_target chmod 700 "$1"
+        as_target mkdir -p -- "$1" \
+            && as_target chmod 700 "$1"
     else
-        mkdir -p -- "$1"
-        chmod 700 "$1"
-        set_target_owner "$1"
+        mkdir -p -- "$1" \
+            && chmod 700 "$1" \
+            && set_target_owner "$1"
     fi
 }
 
@@ -2591,6 +2971,15 @@ if [ "$UNINSTALL" = false ]; then
     fi
     capture_running_installer_sha256
     load_and_validate_worker_policy
+    if [ "$COMPUTE_POLICY_WAS_SET" = true ]; then
+        COMPUTE_ENABLED="$REQUESTED_COMPUTE_ENABLED"
+    elif [ "$MODEL_WAS_SET" = true ] && [ -n "$MODEL_PATH" ]; then
+        COMPUTE_ENABLED=true
+    elif [ "$WORKER_POLICY_PRESENT" = true ] && [ -n "$SAVED_COMPUTE_ENABLED" ]; then
+        COMPUTE_ENABLED="$SAVED_COMPUTE_ENABLED"
+    else
+        COMPUTE_ENABLED=true
+    fi
     if [ "$WORKER_MODE_WAS_SET" = true ]; then
         CONFIGURED_WORKER_MODE="$REQUESTED_WORKER_MODE"
     elif [ "$WORKER_POLICY_PRESENT" = true ]; then
@@ -2598,11 +2987,19 @@ if [ "$UNINSTALL" = false ]; then
     else
         CONFIGURED_WORKER_MODE=auto
     fi
-    if [ "$CONFIGURED_WORKER_MODE" = shard ] && [ -z "$MODEL_PATH" ]; then
-        die "--worker-mode shard requires --model /absolute/model.gguf"
-    fi
-    if [ "$WORKER_MODE_WAS_SET" = true ] && [ "$CONFIGURED_WORKER_MODE" = full ] && [ -z "$MODEL_PATH" ]; then
-        die "--worker-mode full requires --model /absolute/model.gguf"
+    if [ "$COMPUTE_ENABLED" = true ]; then
+        if [ -n "$MODEL_PATH" ] && [ ! -f "$MODEL_PATH" ]; then
+            die "Model file does not exist: $MODEL_PATH"
+        fi
+        if [ "$CONFIGURED_WORKER_MODE" = shard ] && [ -z "$MODEL_PATH" ]; then
+            die "--worker-mode shard requires --model /absolute/model.gguf"
+        fi
+        if [ "$WORKER_MODE_WAS_SET" = true ] && [ "$CONFIGURED_WORKER_MODE" = full ] && [ -z "$MODEL_PATH" ]; then
+            die "--worker-mode full requires --model /absolute/model.gguf"
+        fi
+        if [ "$CONFIGURED_WORKER_MODE" = full ] && [ -z "$MODEL_PATH" ]; then
+            CONFIGURED_WORKER_MODE=auto
+        fi
     fi
 else
     validate_install_root_marker
@@ -2765,7 +3162,7 @@ if [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
     as_target test -w "$NODE_DATA_DIR" \
         || die "Install user $TARGET_USER cannot write data directory $NODE_DATA_DIR"
 fi
-if [ -n "$MODEL_PATH" ]; then
+if [ "$COMPUTE_ENABLED" = true ] && [ -n "$MODEL_PATH" ]; then
     as_target test -r "$MODEL_PATH" \
         || die "Install user $TARGET_USER cannot read model $MODEL_PATH"
 fi
@@ -2906,6 +3303,7 @@ fi
 NODE_ASSET="arc-node-$PLATFORM"
 CLI_ASSET="arc-cli-$PLATFORM"
 HEADLESS_CHANNEL_MINIMUM_VERSION=0.8.0
+OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION=0.8.29
 
 github_curl() {
     local url="$1"
@@ -3465,12 +3863,13 @@ nested_object_json_bare() {
 
 qualify_shard_binary_check_only() {
     local node_binary="$1" preflight_json="$2" preflight_err="$3"
+    local model_path="${4:-$ACTIVE_MODEL_PATH}"
     local report_mode report_model report_coordinator report_domain admitted_layers err_line
     local preflight_executor=(command)
-    if [ ! -f "$MODEL_PATH" ] || [ -L "$MODEL_PATH" ] \
-        || ! as_target test -f "$MODEL_PATH" \
-        || ! as_target test -r "$MODEL_PATH"; then
-        SHARD_QUALIFICATION_REASON="target user $TARGET_USER cannot read regular model file $MODEL_PATH"
+    if [ -z "$model_path" ] || [ ! -f "$model_path" ] || [ -L "$model_path" ] \
+        || ! as_target test -f "$model_path" \
+        || ! as_target test -r "$model_path"; then
+        SHARD_QUALIFICATION_REASON="target user $TARGET_USER cannot read regular model file ${model_path:-<empty>}"
         return 1
     fi
     if [ "$node_binary" = "$ARC_DIR/bin/arc-node" ]; then
@@ -3481,7 +3880,7 @@ qualify_shard_binary_check_only() {
         --coordinator-id "$SHARD_COORDINATOR_ID" \
         --transaction-domain "$SHARD_TRANSACTION_DOMAIN" \
         --expected-model-id "$SHARD_EXPECTED_MODEL_ID" \
-        --model-path "$MODEL_PATH" \
+        --model-path "$model_path" \
         --worker-name arc-installer-preflight \
         --max-working-set-bytes "$SHARD_MAX_WORKING_SET_BYTES" \
         --max-resident-layers "$SHARD_REQUIRED_ADMITTED_LAYERS" \
@@ -3542,23 +3941,49 @@ qualify_shard_binary_check_only() {
 
 worker_policy_is_reconciled() {
     local runner_path="$ARC_DIR/bin/run-arc-node"
+    local escaped_model_path="" expected_model_uid="" meta_status=0
+    AUTO_MODEL_DEFERRED_REASON=""
     [ "$WORKER_POLICY_PRESENT" = true ] || return 1
+    [ "$SAVED_POLICY_SCHEMA" = v2 ] || return 1
     [ "$RUNNING_INSTALLER_SHA256" != stdin-unpinned ] || return 1
     [ "$SAVED_INSTALLER_SHA256" = "$RUNNING_INSTALLER_SHA256" ] || return 1
     [ "$SAVED_POLICY_REVISION" = "$CURRENT_WORKER_POLICY_REVISION" ] || return 1
+    [ "$SAVED_COMPUTE_ENABLED" = "$COMPUTE_ENABLED" ] || return 1
     [ "$SAVED_CONFIGURED_WORKER_MODE" = "$CONFIGURED_WORKER_MODE" ] || return 1
-    [ "$SAVED_POLICY_MODEL_PATH" = "$MODEL_PATH" ] || return 1
     [ -f "$runner_path" ] && [ ! -L "$runner_path" ] && [ -x "$runner_path" ] || return 1
+    grep -Fxq -- 'unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL' "$runner_path" || return 1
     case "$SAVED_RESOLVED_WORKER_MODE" in
         observer)
-            [ -z "$MODEL_PATH" ] || return 1
+            [ -z "$SAVED_POLICY_MODEL_PATH" ] || return 1
+            [ "$SAVED_MODEL_SOURCE" = none ] || return 1
+            [ "$(version_compare "$VERSION" "$OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION")" -ge 0 ] || return 1
             grep -Fq -- '--community-mode' "$runner_path" || return 1
+            grep -Fq -- '--no-model-autodiscovery' "$runner_path" || return 1
             ! grep -Fq -- '--full-integer-worker' "$runner_path" || return 1
             ! grep -Fq -- '--community-shard-worker' "$runner_path" || return 1
             ! grep -Fq -- '--model' "$runner_path" || return 1
+            if [ "$COMPUTE_ENABLED" = false ]; then
+                [ "$SAVED_AUTO_MODEL_STATUS" = not_applicable ] || return 1
+                return 0
+            fi
+            if [ -n "$MODEL_PATH" ]; then
+                return 1
+            fi
+            [ "$SAVED_AUTO_MODEL_STATUS" = pending ] || return 1
+            if qualify_shard_host_memory; then
+                return 1
+            fi
+            AUTO_MODEL_DEFERRED_REASON="$SHARD_QUALIFICATION_REASON"
+            return 0
             ;;
         full)
+            [ "$COMPUTE_ENABLED" = true ] || return 1
+            [ "$SAVED_MODEL_SOURCE" = explicit ] || return 1
+            [ "$SAVED_AUTO_MODEL_STATUS" = not_applicable ] || return 1
             [ -n "$MODEL_PATH" ] || return 1
+            [ "$SAVED_POLICY_MODEL_PATH" = "$MODEL_PATH" ] || return 1
+            escaped_model_path="$(printf '%q' "$SAVED_POLICY_MODEL_PATH")"
+            grep -Fq -- "--model $escaped_model_path" "$runner_path" || return 1
             grep -Fq -- '--community-mode' "$runner_path" || return 1
             grep -Fq -- '--full-integer-worker' "$runner_path" || return 1
             ! grep -Fq -- '--community-shard-worker' "$runner_path" || return 1
@@ -3568,13 +3993,39 @@ worker_policy_is_reconciled() {
                 if qualify_shard_host_memory \
                     && qualify_shard_binary_check_only "$ARC_DIR/bin/arc-node" \
                         "$TMP_DIR/reassess-shard-check-only.json" \
-                        "$TMP_DIR/reassess-shard-check-only.err"; then
+                        "$TMP_DIR/reassess-shard-check-only.err" \
+                        "$MODEL_PATH"; then
                     return 1
                 fi
             fi
+            return 0
             ;;
         shard)
-            [ -n "$MODEL_PATH" ] || return 1
+            [ "$COMPUTE_ENABLED" = true ] || return 1
+            [ -n "$SAVED_POLICY_MODEL_PATH" ] || return 1
+            if [ -n "$MODEL_PATH" ]; then
+                [ "$SAVED_MODEL_SOURCE" = explicit ] || return 1
+                [ "$SAVED_AUTO_MODEL_STATUS" = not_applicable ] || return 1
+                [ "$SAVED_POLICY_MODEL_PATH" = "$MODEL_PATH" ] || return 1
+            else
+                [ "$SAVED_MODEL_SOURCE" = auto ] || return 1
+                [ "$SAVED_AUTO_MODEL_STATUS" = ready ] || return 1
+                if [ "$SERVICE_SCOPE" = system ]; then expected_model_uid=0
+                else expected_model_uid="$TARGET_UID"
+                fi
+                meta_status=0
+                if [ "$SERVICE_SCOPE" = system ] && path_is_in_managed_models_tree "$SAVED_POLICY_MODEL_PATH"; then
+                    validate_safe_model_file_metadata "$SAVED_POLICY_MODEL_PATH" "$expected_model_uid" true true || meta_status=$?
+                else
+                    validate_safe_model_file_metadata "$SAVED_POLICY_MODEL_PATH" "$expected_model_uid" false true || meta_status=$?
+                fi
+                if [ "$meta_status" -eq 2 ]; then
+                    return 2
+                fi
+                [ "$meta_status" -eq 0 ] || return 1
+            fi
+            escaped_model_path="$(printf '%q' "$SAVED_POLICY_MODEL_PATH")"
+            grep -Fq -- "--model $escaped_model_path" "$runner_path" || return 1
             grep -Fq -- '--community-shard-worker' "$runner_path" || return 1
             grep -Fq -- "$SHARD_COORDINATOR_URL" "$runner_path" || return 1
             grep -Fq -- "$SHARD_COORDINATOR_ID" "$runner_path" || return 1
@@ -3583,11 +4034,35 @@ worker_policy_is_reconciled() {
             ! grep -Fq -- '--full-integer-worker' "$runner_path" || return 1
             ! grep -Fq -- '--community-mode' "$runner_path" || return 1
             ! grep -Fq -- '--community-rpc-url' "$runner_path" || return 1
+            return 0
             ;;
         *)
             return 1
             ;;
     esac
+}
+
+observer_runtime_already_matches() {
+    local runner_path="$ARC_DIR/bin/run-arc-node"
+    [ "$UPDATE_ONLY" = true ] || return 1
+    [ "$LEGACY_ADOPTION_ACTIVE" = false ] || return 1
+    if [ "$SERVICE_SCOPE" != none ]; then
+        [ "$INSTALL_UPDATER" = true ] || return 1
+    fi
+    [ -n "$INSTALLED_VERSION" ] && [ "$VERSION" = "$INSTALLED_VERSION" ] || return 1
+    [ "$SAVED_COMPUTE_ENABLED" != false ] || return 1
+    [ "$RPC_PORT" = "$SAVED_RPC_PORT" ] || return 1
+    [ "$P2P_PORT" = "$SAVED_P2P_PORT" ] || return 1
+    [ "$NODE_DATA_DIR" = "$SAVED_DATA_DIR" ] || return 1
+    [ "$SERVICE_SCOPE" = "$SAVED_SERVICE_SCOPE" ] || return 1
+    [ "$MODEL_PATH" = "$SAVED_MODEL_PATH" ] || return 1
+    [ -f "$runner_path" ] && [ ! -L "$runner_path" ] && [ -x "$runner_path" ] || return 1
+    grep -Fxq -- 'unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL' "$runner_path" || return 1
+    grep -Fq -- '--community-mode' "$runner_path" || return 1
+    grep -Fq -- '--no-model-autodiscovery' "$runner_path" || return 1
+    ! grep -Fq -- '--full-integer-worker' "$runner_path" || return 1
+    ! grep -Fq -- '--community-shard-worker' "$runner_path" || return 1
+    ! grep -Fq -- '--model' "$runner_path" || return 1
     return 0
 }
 
@@ -3737,9 +4212,17 @@ if [ -n "$INSTALLED_VERSION" ]; then
     fi
     if [ "$UPDATE_ONLY" = true ] && [ "$COMPARISON" -eq 0 ] \
         && [ "$LEGACY_ADOPTION_ACTIVE" = false ]; then
-        if worker_policy_is_reconciled; then
+        RECONCILE_STATUS=0
+        worker_policy_is_reconciled || RECONCILE_STATUS=$?
+        if [ "$RECONCILE_STATUS" -eq 0 ]; then
+            if [ -n "$AUTO_MODEL_DEFERRED_REASON" ]; then
+                warn "Automatic compute remains deferred at v$INSTALLED_VERSION ($AUTO_MODEL_DEFERRED_REASON); keeping guarded observer mode until host memory qualifies"
+            fi
             ok "Already up to date at v$INSTALLED_VERSION"
             exit 0
+        fi
+        if [ "$RECONCILE_STATUS" -eq 2 ]; then
+            die "Could not verify existing managed canonical model metadata ($CANONICAL_MODEL_VERIFY_ERROR); existing service was left untouched and will retry automatically on later updates"
         fi
         info "Reconciling headless worker launcher policy at v$INSTALLED_VERSION"
     fi
@@ -5392,33 +5875,936 @@ commit_install_transaction() {
     TRANSACTION_ACTIVE=false
 }
 
+verify_canonical_model_candidate() {
+    local candidate="$1" allowed_uid="$2" use_owner="${3:-false}" require_target_read="${4:-true}"
+    local meta_status=0 file_sha256=""
+    CANONICAL_MODEL_VERIFY_ERROR=""
+    validate_safe_model_file_metadata "$candidate" "$allowed_uid" "$use_owner" "$require_target_read" || meta_status=$?
+    if [ "$meta_status" -ne 0 ]; then
+        return "$meta_status"
+    fi
+    if [ "$use_owner" = true ]; then
+        if ! file_sha256="$(sha256_file_as_install_owner "$candidate")"; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not compute SHA-256 of existing canonical model as install owner (preserving existing cache for retry): $candidate"
+            return 2
+        fi
+    else
+        if ! file_sha256="$(sha256_file_checked "$candidate")"; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not compute SHA-256 of existing canonical model (preserving existing cache for retry): $candidate"
+            return 2
+        fi
+    fi
+    if [ "$file_sha256" != "$CANONICAL_MODEL_SHA256" ]; then
+        return 1
+    fi
+    return 0
+}
+
+find_reusable_canonical_model_in_dir() {
+    local search_dir="$1" allowed_uid="$2" use_owner="${3:-false}"
+    local dir_kind filename candidate verify_status deferred_error=""
+    dir_kind="$(inspect_path_kind "$search_dir" "$use_owner")" || {
+        if [ "$use_owner" = true ] && managed_cache_needs_owner_exec; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not inspect managed models directory as install owner: $search_dir"
+            return 2
+        fi
+        return 1
+    }
+    [ "$dir_kind" = dir ] || return 1
+    for filename in \
+        "$CANONICAL_MODEL_FILENAME" \
+        standard.gguf \
+        llama2-7b.gguf \
+        llama-2-7b.Q4_K_M.gguf; do
+        candidate="$search_dir/$filename"
+        verify_status=0
+        verify_canonical_model_candidate "$candidate" "$allowed_uid" "$use_owner" true || verify_status=$?
+        if [ "$verify_status" -eq 0 ]; then
+            REUSABLE_CANONICAL_MODEL_PATH="$candidate"
+            return 0
+        fi
+        if [ "$verify_status" -eq 2 ]; then
+            if [ "$use_owner" = true ]; then
+                return 2
+            fi
+            if [ -z "$deferred_error" ]; then
+                deferred_error="$CANONICAL_MODEL_VERIFY_ERROR"
+            fi
+        fi
+    done
+    if [ -n "$deferred_error" ]; then
+        CANONICAL_MODEL_VERIFY_ERROR="$deferred_error"
+        return 2
+    fi
+    return 1
+}
+
+managed_canonical_cache_marker_expected() {
+    printf '%s\n' \
+        'arc-chain-managed-canonical-model-v1' \
+        "path=$MANAGED_CANONICAL_MODEL_PATH" \
+        "sha256=$CANONICAL_MODEL_SHA256" \
+        "size_bytes=$CANONICAL_MODEL_SIZE_BYTES"
+}
+
+managed_canonical_cache_marker_status() {
+    local expected_uid="$1"
+    local path_kind ancestor_status=0 marker_uid marker_mode marker_permissions cmp_result="" cmp_rc=0
+    CANONICAL_MODEL_VERIFY_ERROR=""
+    path_kind="$(inspect_path_kind "$MANAGED_CANONICAL_CACHE_MARKER" true)" || {
+        CANONICAL_MODEL_VERIFY_ERROR="could not inspect canonical cache provenance marker as install owner: $MANAGED_CANONICAL_CACHE_MARKER"
+        return 2
+    }
+    [ "$path_kind" = file ] || return 1
+    validate_safe_model_ancestor_chain "$MANAGED_CANONICAL_CACHE_MARKER" "$expected_uid" true || ancestor_status=$?
+    if [ "$ancestor_status" -eq 2 ]; then
+        CANONICAL_MODEL_VERIFY_ERROR="could not inspect canonical cache marker ancestors as install owner: $MANAGED_CANONICAL_CACHE_MARKER"
+        return 2
+    fi
+    [ "$ancestor_status" -eq 0 ] || return 1
+    marker_uid="$(portable_file_uid "$MANAGED_CANONICAL_CACHE_MARKER" true 2>/dev/null)" || {
+        if managed_cache_needs_owner_exec; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not inspect canonical cache marker owner as install owner: $MANAGED_CANONICAL_CACHE_MARKER"
+            return 2
+        fi
+        return 1
+    }
+    canonical_uint "$marker_uid" && [ "$marker_uid" -eq "$expected_uid" ] || return 1
+    marker_mode="$(portable_file_mode "$MANAGED_CANONICAL_CACHE_MARKER" true 2>/dev/null)" || {
+        if managed_cache_needs_owner_exec; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not inspect canonical cache marker permissions as install owner: $MANAGED_CANONICAL_CACHE_MARKER"
+            return 2
+        fi
+        return 1
+    }
+    case "$marker_mode" in
+        ''|*[!0-7]*) return 1 ;;
+    esac
+    marker_permissions=$((8#$marker_mode))
+    [ $((marker_permissions & 0022)) -eq 0 ] || return 1
+    if managed_cache_needs_owner_exec; then
+        cmp_result="$(managed_canonical_cache_marker_expected \
+            | as_root sh -c 'cmp -s -- "$1" -; rc=$?; if [ "$rc" -eq 0 ]; then printf match; elif [ "$rc" -eq 1 ]; then printf mismatch; else exit "$rc"; fi' sh "$MANAGED_CANONICAL_CACHE_MARKER" 2>/dev/null)" || {
+            CANONICAL_MODEL_VERIFY_ERROR="could not read canonical cache provenance marker as install owner: $MANAGED_CANONICAL_CACHE_MARKER"
+            return 2
+        }
+        [ "$cmp_result" = match ] || return 1
+    else
+        cmp_rc=0
+        cmp -s -- "$MANAGED_CANONICAL_CACHE_MARKER" <(managed_canonical_cache_marker_expected) 2>/dev/null || cmp_rc=$?
+        if [ "$cmp_rc" -eq 1 ]; then
+            return 1
+        elif [ "$cmp_rc" -ne 0 ]; then
+            CANONICAL_MODEL_VERIFY_ERROR="could not read canonical cache provenance marker: $MANAGED_CANONICAL_CACHE_MARKER"
+            return 2
+        fi
+    fi
+    return 0
+}
+
+prevalidate_managed_canonical_cache_marker() {
+    local expected_uid="$1"
+    local marker_kind marker_status=0
+    marker_kind="$(inspect_path_kind "$MANAGED_CANONICAL_CACHE_MARKER" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect canonical cache provenance marker as install owner: $MANAGED_CANONICAL_CACHE_MARKER"
+        return 1
+    }
+    if [ "$marker_kind" = absent ]; then
+        return 0
+    fi
+    managed_canonical_cache_marker_status "$expected_uid" || marker_status=$?
+    if [ "$marker_status" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$marker_status" -eq 2 ]; then
+        AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+        return 1
+    fi
+    AUTO_MODEL_FAILURE_REASON="unrecognized or unsafe canonical cache marker present: $MANAGED_CANONICAL_CACHE_MARKER"
+    return 1
+}
+
+write_managed_canonical_cache_marker() {
+    local expected_uid="$1"
+    local staged_marker marker_mode marker_kind marker_status=0
+    managed_canonical_cache_marker_status "$expected_uid" || marker_status=$?
+    if [ "$marker_status" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$marker_status" -eq 2 ]; then
+        AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+        return 1
+    fi
+    marker_kind="$(inspect_path_kind "$MANAGED_CANONICAL_CACHE_MARKER" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect canonical cache provenance marker as install owner: $MANAGED_CANONICAL_CACHE_MARKER"
+        return 1
+    }
+    if [ "$marker_kind" != absent ]; then
+        AUTO_MODEL_FAILURE_REASON="unrecognized or unsafe canonical cache marker present: $MANAGED_CANONICAL_CACHE_MARKER"
+        return 1
+    fi
+    staged_marker="$(install_root_as_owner mktemp "$MANAGED_CANONICAL_CACHE_DIR/.arc-managed-canonical-model.new.XXXXXX")" || {
+        AUTO_MODEL_FAILURE_REASON="could not stage canonical cache provenance marker in $MANAGED_CANONICAL_CACHE_DIR"
+        return 1
+    }
+    if ! managed_canonical_cache_marker_expected \
+        | install_root_as_owner dd of="$staged_marker" conv=fsync 2>/dev/null; then
+        install_root_as_owner rm -f -- "$staged_marker" || true
+        AUTO_MODEL_FAILURE_REASON="could not durably write canonical cache provenance marker"
+        return 1
+    fi
+    if [ "$SERVICE_SCOPE" = system ]; then marker_mode=444
+    else marker_mode=600
+    fi
+    if ! install_root_as_owner chmod "$marker_mode" "$staged_marker" \
+        || ! install_root_as_owner mv -n -- "$staged_marker" "$MANAGED_CANONICAL_CACHE_MARKER" \
+        || [ "$(inspect_path_kind "$staged_marker" true 2>/dev/null || printf error)" != absent ]; then
+        install_root_as_owner rm -f -- "$staged_marker" || true
+        AUTO_MODEL_FAILURE_REASON="could not atomically publish canonical cache provenance marker"
+        return 1
+    fi
+    sync
+    marker_status=0
+    managed_canonical_cache_marker_status "$expected_uid" || marker_status=$?
+    if [ "$marker_status" -ne 0 ]; then
+        if [ "$marker_status" -eq 2 ] && [ -n "$CANONICAL_MODEL_VERIFY_ERROR" ]; then
+            AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+        else
+            AUTO_MODEL_FAILURE_REASON="published canonical cache provenance marker failed validation"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+remove_owned_regular_quarantine() {
+    local expected_uid="$1"
+    local q_kind q_uid q_mode q_permissions marker_status=0
+    q_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_QUARANTINE" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect quarantine path as install owner: $MANAGED_CANONICAL_MODEL_QUARANTINE"
+        return 1
+    }
+    [ "$q_kind" != absent ] || return 0
+    managed_canonical_cache_marker_status "$expected_uid" || marker_status=$?
+    if [ "$marker_status" -eq 2 ]; then
+        AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+        return 1
+    fi
+    if [ "$marker_status" -ne 0 ]; then
+        AUTO_MODEL_FAILURE_REASON="refusing to remove quarantine path without valid managed cache provenance: $MANAGED_CANONICAL_MODEL_QUARANTINE"
+        return 1
+    fi
+    if [ "$q_kind" != file ]; then
+        AUTO_MODEL_FAILURE_REASON="refusing non-regular or symlinked quarantine path: $MANAGED_CANONICAL_MODEL_QUARANTINE"
+        return 1
+    fi
+    q_uid="$(portable_file_uid "$MANAGED_CANONICAL_MODEL_QUARANTINE" true 2>/dev/null || true)"
+    q_mode="$(portable_file_mode "$MANAGED_CANONICAL_MODEL_QUARANTINE" true 2>/dev/null || true)"
+    if ! canonical_uint "$q_uid" || [ "$q_uid" -ne "$expected_uid" ]; then
+        AUTO_MODEL_FAILURE_REASON="quarantine path has unexpected owner: $MANAGED_CANONICAL_MODEL_QUARANTINE"
+        return 1
+    fi
+    case "$q_mode" in
+        ''|*[!0-7]*)
+            AUTO_MODEL_FAILURE_REASON="could not inspect quarantine path permissions: $MANAGED_CANONICAL_MODEL_QUARANTINE"
+            return 1 ;;
+    esac
+    q_permissions=$((8#$q_mode))
+    if [ $((q_permissions & 0022)) -ne 0 ]; then
+        AUTO_MODEL_FAILURE_REASON="quarantine path must not be group/world writable: $MANAGED_CANONICAL_MODEL_QUARANTINE"
+        return 1
+    fi
+    install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_QUARANTINE" || {
+        AUTO_MODEL_FAILURE_REASON="could not remove prior quarantined corrupt model: $MANAGED_CANONICAL_MODEL_QUARANTINE"
+        return 1
+    }
+    return 0
+}
+
+quarantine_corrupt_managed_canonical_model() {
+    local expected_uid="$1"
+    local file_kind file_uid file_mode file_permissions marker_status=0
+    managed_canonical_cache_marker_status "$expected_uid" || marker_status=$?
+    if [ "$marker_status" -eq 2 ]; then
+        AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+        return 1
+    fi
+    if [ "$marker_status" -ne 0 ]; then
+        AUTO_MODEL_FAILURE_REASON="existing unmarked or unverified file at $MANAGED_CANONICAL_MODEL_PATH; refusing to overwrite without managed cache provenance"
+        return 1
+    fi
+    file_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PATH" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect existing managed canonical path as install owner: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    }
+    if [ "$file_kind" != file ]; then
+        AUTO_MODEL_FAILURE_REASON="existing managed canonical path is not a regular file: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    fi
+    file_uid="$(portable_file_uid "$MANAGED_CANONICAL_MODEL_PATH" true 2>/dev/null || true)"
+    file_mode="$(portable_file_mode "$MANAGED_CANONICAL_MODEL_PATH" true 2>/dev/null || true)"
+    if ! canonical_uint "$file_uid" || [ "$file_uid" -ne "$expected_uid" ]; then
+        AUTO_MODEL_FAILURE_REASON="existing managed canonical file has unexpected owner: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    fi
+    case "$file_mode" in
+        ''|*[!0-7]*)
+            AUTO_MODEL_FAILURE_REASON="could not inspect managed canonical file permissions: $MANAGED_CANONICAL_MODEL_PATH"
+            return 1 ;;
+    esac
+    file_permissions=$((8#$file_mode))
+    if [ $((file_permissions & 0022)) -ne 0 ]; then
+        AUTO_MODEL_FAILURE_REASON="existing managed canonical file must not be group/world writable: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    fi
+    remove_owned_regular_quarantine "$expected_uid" || return 1
+    if ! install_root_as_owner mv -n -- "$MANAGED_CANONICAL_MODEL_PATH" "$MANAGED_CANONICAL_MODEL_QUARANTINE" \
+        || [ "$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PATH" true 2>/dev/null || printf error)" != absent ] \
+        || [ "$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_QUARANTINE" true 2>/dev/null || printf error)" != file ]; then
+        AUTO_MODEL_FAILURE_REASON="could not quarantine corrupt managed canonical model: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    fi
+    warn "Quarantined corrupt installer-managed canonical model to $MANAGED_CANONICAL_MODEL_QUARANTINE; restoring verified copy"
+    return 0
+}
+
+find_reusable_canonical_model() {
+    local managed_uid search_dir dest_kind verify_status marker_status dir_status deferred_error=""
+    REUSABLE_CANONICAL_MODEL_PATH=""
+    CANONICAL_MODEL_VERIFY_ERROR=""
+    if [ "$SERVICE_SCOPE" = system ]; then managed_uid=0
+    else managed_uid="$TARGET_UID"
+    fi
+
+    dest_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PATH" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect existing managed canonical model as install owner (preserving existing cache for retry): $MANAGED_CANONICAL_MODEL_PATH"
+        return 2
+    }
+    if [ "$dest_kind" = file ]; then
+        verify_status=0
+        verify_canonical_model_candidate "$MANAGED_CANONICAL_MODEL_PATH" "$managed_uid" true false || verify_status=$?
+        if [ "$verify_status" -eq 0 ]; then
+            if as_target test -f "$MANAGED_CANONICAL_MODEL_PATH" \
+                && as_target test -r "$MANAGED_CANONICAL_MODEL_PATH"; then
+                REUSABLE_CANONICAL_MODEL_PATH="$MANAGED_CANONICAL_MODEL_PATH"
+                return 0
+            fi
+            if [ "$SERVICE_SCOPE" = system ]; then
+                marker_status=0
+                managed_canonical_cache_marker_status 0 || marker_status=$?
+                if [ "$marker_status" -eq 2 ]; then
+                    AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+                    return 2
+                fi
+                if [ "$marker_status" -eq 0 ]; then
+                    if ensure_managed_models_dir \
+                        && as_root chown "root:$TARGET_GROUP" "$MANAGED_CANONICAL_MODEL_PATH" \
+                        && as_root chmod 640 "$MANAGED_CANONICAL_MODEL_PATH" \
+                        && as_target test -f "$MANAGED_CANONICAL_MODEL_PATH" \
+                        && as_target test -r "$MANAGED_CANONICAL_MODEL_PATH"; then
+                        REUSABLE_CANONICAL_MODEL_PATH="$MANAGED_CANONICAL_MODEL_PATH"
+                        return 0
+                    fi
+                    if [ -z "$AUTO_MODEL_FAILURE_REASON" ]; then
+                        AUTO_MODEL_FAILURE_REASON="target user $TARGET_USER cannot read verified managed canonical model (preserving existing cache): $MANAGED_CANONICAL_MODEL_PATH"
+                    fi
+                    return 2
+                fi
+            fi
+            AUTO_MODEL_FAILURE_REASON="target user $TARGET_USER cannot read verified canonical model at $MANAGED_CANONICAL_MODEL_PATH (preserving existing file)"
+            return 2
+        fi
+        if [ "$verify_status" -eq 2 ]; then
+            AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+            return 2
+        fi
+    fi
+
+    dir_status=0
+    find_reusable_canonical_model_in_dir "$MANAGED_MODELS_DIR" "$managed_uid" true || dir_status=$?
+    if [ "$dir_status" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$dir_status" -eq 2 ]; then
+        AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+        return 2
+    fi
+
+    if [ "$SERVICE_SCOPE" != system ]; then
+        if [ "$TARGET_HOME/.arc/models" != "$MANAGED_MODELS_DIR" ]; then
+            dir_status=0
+            find_reusable_canonical_model_in_dir "$TARGET_HOME/.arc/models" "$TARGET_UID" false || dir_status=$?
+            if [ "$dir_status" -eq 0 ]; then
+                return 0
+            fi
+            if [ "$dir_status" -eq 2 ] && [ -z "$deferred_error" ]; then
+                deferred_error="$CANONICAL_MODEL_VERIFY_ERROR"
+            fi
+        fi
+        dir_status=0
+        find_reusable_canonical_model_in_dir "$TARGET_HOME/.arc-models" "$TARGET_UID" false || dir_status=$?
+        if [ "$dir_status" -eq 0 ]; then
+            return 0
+        fi
+        if [ "$dir_status" -eq 2 ] && [ -z "$deferred_error" ]; then
+            deferred_error="$CANONICAL_MODEL_VERIFY_ERROR"
+        fi
+    fi
+
+    for search_dir in /opt/arc/models /opt/arc /var/lib/arc/models /var/lib/arc; do
+        [ "$search_dir" != "$MANAGED_MODELS_DIR" ] || continue
+        dir_status=0
+        find_reusable_canonical_model_in_dir "$search_dir" 0 false || dir_status=$?
+        if [ "$dir_status" -eq 0 ]; then
+            return 0
+        fi
+        if [ "$dir_status" -eq 2 ] && [ -z "$deferred_error" ]; then
+            deferred_error="$CANONICAL_MODEL_VERIFY_ERROR"
+        fi
+    done
+
+    if [ -n "$deferred_error" ]; then
+        AUTO_MODEL_FAILURE_REASON="$deferred_error"
+        return 2
+    fi
+    return 1
+}
+
+ensure_private_managed_model_dir() {
+    local target_dir="$1" expected_uid="$2"
+    local dir_uid dir_mode dir_permissions dir_kind dir_use_owner=false ancestor_status=0
+    case "$target_dir" in
+        "$MANAGED_MODELS_DIR"/*) dir_use_owner=true ;;
+    esac
+    validate_safe_model_ancestor_chain "$target_dir" "$expected_uid" true || ancestor_status=$?
+    if [ "$ancestor_status" -eq 2 ]; then
+        AUTO_MODEL_FAILURE_REASON="could not inspect ancestor directory chain as install owner for $target_dir"
+        return 1
+    fi
+    if [ "$ancestor_status" -ne 0 ]; then
+        AUTO_MODEL_FAILURE_REASON="unsafe ancestor directory chain for $target_dir"
+        return 1
+    fi
+    dir_kind="$(inspect_path_kind "$target_dir" "$dir_use_owner")" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect managed models path as install owner: $target_dir"
+        return 1
+    }
+    if [ "$dir_kind" != absent ] && [ "$dir_kind" != dir ]; then
+        AUTO_MODEL_FAILURE_REASON="managed models path is not a regular directory: $target_dir"
+        return 1
+    fi
+    if [ "$SERVICE_SCOPE" = system ]; then
+        if ! as_root mkdir -p -- "$target_dir" \
+            || ! as_root chown "root:$TARGET_GROUP" "$target_dir" \
+            || ! as_root chmod 750 "$target_dir"; then
+            AUTO_MODEL_FAILURE_REASON="could not create private system models directory: $target_dir"
+            return 1
+        fi
+    else
+        if ! ensure_private_dir "$target_dir"; then
+            AUTO_MODEL_FAILURE_REASON="could not create private models directory: $target_dir"
+            return 1
+        fi
+    fi
+    dir_kind="$(inspect_path_kind "$target_dir" "$dir_use_owner")" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect managed models directory as install owner: $target_dir"
+        return 1
+    }
+    if [ "$dir_kind" != dir ]; then
+        AUTO_MODEL_FAILURE_REASON="managed models path changed unexpectedly: $target_dir"
+        return 1
+    fi
+    dir_uid="$(portable_file_uid "$target_dir" "$dir_use_owner" 2>/dev/null || true)"
+    dir_mode="$(portable_file_mode "$target_dir" "$dir_use_owner" 2>/dev/null || true)"
+    if ! canonical_uint "$dir_uid" || [ "$dir_uid" -ne "$expected_uid" ]; then
+        AUTO_MODEL_FAILURE_REASON="managed models directory has unexpected owner: $target_dir"
+        return 1
+    fi
+    case "$dir_mode" in
+        ''|*[!0-7]*)
+            AUTO_MODEL_FAILURE_REASON="could not inspect managed models directory permissions: $target_dir"
+            return 1 ;;
+    esac
+    dir_permissions=$((8#$dir_mode))
+    if [ "$SERVICE_SCOPE" = system ]; then
+        if [ $((dir_permissions & 0027)) -ne 0 ]; then
+            AUTO_MODEL_FAILURE_REASON="managed models directory must be private and not group/world writable: $target_dir"
+            return 1
+        fi
+    elif [ $((dir_permissions & 0077)) -ne 0 ]; then
+        AUTO_MODEL_FAILURE_REASON="managed models directory must be owner-private (0700): $target_dir"
+        return 1
+    fi
+    if ! as_target test -x "$target_dir"; then
+        AUTO_MODEL_FAILURE_REASON="target user $TARGET_USER cannot access managed models directory: $target_dir"
+        return 1
+    fi
+    return 0
+}
+
+ensure_managed_models_dir() {
+    local expected_uid
+    if [ "$SERVICE_SCOPE" = system ]; then expected_uid=0
+    else expected_uid="$TARGET_UID"
+    fi
+    ensure_private_managed_model_dir "$MANAGED_MODELS_DIR" "$expected_uid" || return 1
+    ensure_private_managed_model_dir "$MANAGED_CANONICAL_CACHE_DIR" "$expected_uid" || return 1
+    return 0
+}
+
+check_canonical_model_disk_space() {
+    local partial_size="$1" remaining_bytes required_bytes avail_bytes
+    remaining_bytes=$((CANONICAL_MODEL_SIZE_BYTES - partial_size))
+    required_bytes=$((remaining_bytes + CANONICAL_MODEL_DISK_MARGIN_BYTES))
+    avail_bytes="$(available_disk_bytes "$MANAGED_CANONICAL_CACHE_DIR" true 2>/dev/null || true)"
+    if ! canonical_uint "$avail_bytes"; then
+        AUTO_MODEL_FAILURE_REASON="could not inspect available disk space in $MANAGED_CANONICAL_CACHE_DIR"
+        return 1
+    fi
+    if [ "$avail_bytes" -lt "$required_bytes" ]; then
+        AUTO_MODEL_FAILURE_REASON="insufficient free disk space in $MANAGED_CANONICAL_CACHE_DIR (available=${avail_bytes} bytes, required=${required_bytes} bytes including 512 MiB margin and ${partial_size}-byte valid partial)"
+        return 1
+    fi
+    return 0
+}
+
+ensure_canonical_model_disk_space() {
+    local partial_size="$1" expected_uid="$2"
+    local q_kind marker_status=0
+    if check_canonical_model_disk_space "$partial_size"; then
+        return 0
+    fi
+    q_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_QUARANTINE" true 2>/dev/null || printf error)"
+    if [ "$q_kind" != absent ] && [ "$q_kind" != error ]; then
+        managed_canonical_cache_marker_status "$expected_uid" || marker_status=$?
+        if [ "$marker_status" -eq 0 ]; then
+            warn "Removing quarantined corrupt managed canonical model to reclaim space for recovery: $MANAGED_CANONICAL_MODEL_QUARANTINE"
+            remove_owned_regular_quarantine "$expected_uid" || return 1
+            check_canonical_model_disk_space "$partial_size" || return 1
+            return 0
+        fi
+    fi
+    return 1
+}
+
+download_canonical_model_attempt() {
+    local partial_path="$1" resume_existing="$2" http_code_file="$3"
+    local curl_status=0
+    local args=(
+        --disable
+        --fail
+        --silent
+        --show-error
+        --location
+        --proto '=https'
+        --proto-redir '=https'
+        --tlsv1.2
+        --max-redirs "$CANONICAL_MODEL_MAX_REDIRS"
+        --connect-timeout "$CANONICAL_MODEL_CONNECT_TIMEOUT_SECS"
+        --speed-time "$CANONICAL_MODEL_SPEED_TIME_SECS"
+        --speed-limit "$CANONICAL_MODEL_SPEED_LIMIT_BPS"
+        --max-time "$CANONICAL_MODEL_ATTEMPT_MAX_TIME_SECS"
+        --max-filesize "$CANONICAL_MODEL_SIZE_BYTES"
+        --header 'User-Agent: arc-chain-installer'
+        --write-out '%{http_code}'
+        --output "$partial_path"
+    )
+    if [ "$resume_existing" = true ]; then
+        args+=(-C -)
+    fi
+    LAST_MODEL_DOWNLOAD_HTTP_CODE=""
+    : > "$http_code_file"
+    (
+        umask 077
+        unset GITHUB_TOKEN GH_TOKEN CURL_HOME HF_TOKEN HUGGING_FACE_HUB_TOKEN
+        install_root_as_owner curl "${args[@]}" "$CANONICAL_MODEL_URL"
+    ) > "$http_code_file" || curl_status=$?
+    LAST_MODEL_DOWNLOAD_HTTP_CODE="$(tr -dc '0-9' < "$http_code_file" 2>/dev/null || true)"
+    return "$curl_status"
+}
+
+prepare_automatic_canonical_model() {
+    local expected_uid partial_uid partial_mode partial_permissions partial_size
+    local attempt max_attempts="$CANONICAL_MODEL_MAX_ATTEMPTS" curl_status resume_flag
+    local actual_size actual_sha256 marker_preexisted=false
+    local reuse_status=0 dest_kind partial_kind marker_status=0 mv_status=0
+    local http_code_file="$TMP_DIR/model-download-http-code" http_detail=""
+    PREPARED_AUTO_MODEL_PATH=""
+    AUTO_MODEL_FAILURE_REASON=""
+    AUTO_MODEL_VERIFY_TRANSIENT=false
+
+    find_reusable_canonical_model || reuse_status=$?
+    if [ "$reuse_status" -eq 0 ]; then
+        PREPARED_AUTO_MODEL_PATH="$REUSABLE_CANONICAL_MODEL_PATH"
+        info "Verified existing canonical model at $PREPARED_AUTO_MODEL_PATH"
+        return 0
+    fi
+    if [ "$reuse_status" -eq 2 ]; then
+        AUTO_MODEL_VERIFY_TRANSIENT=true
+        return 1
+    fi
+
+    if ! ensure_managed_models_dir; then
+        return 1
+    fi
+
+    if [ "$SERVICE_SCOPE" = system ]; then expected_uid=0
+    else expected_uid="$TARGET_UID"
+    fi
+
+    prevalidate_managed_canonical_cache_marker "$expected_uid" || return 1
+
+    dest_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PATH" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect managed canonical model destination as install owner: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    }
+    if [ "$dest_kind" != absent ]; then
+        if ! quarantine_corrupt_managed_canonical_model "$expected_uid"; then
+            return 1
+        fi
+    fi
+
+    partial_size=0
+    partial_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PARTIAL" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect partial model path as install owner: $MANAGED_CANONICAL_MODEL_PARTIAL"
+        return 1
+    }
+    if [ "$partial_kind" != absent ]; then
+        if [ "$partial_kind" != file ]; then
+            AUTO_MODEL_FAILURE_REASON="refusing non-regular or symlinked partial model file: $MANAGED_CANONICAL_MODEL_PARTIAL"
+            return 1
+        fi
+        partial_uid="$(portable_file_uid "$MANAGED_CANONICAL_MODEL_PARTIAL" true 2>/dev/null || true)"
+        partial_mode="$(portable_file_mode "$MANAGED_CANONICAL_MODEL_PARTIAL" true 2>/dev/null || true)"
+        if ! canonical_uint "$partial_uid" || [ "$partial_uid" -ne "$expected_uid" ]; then
+            AUTO_MODEL_FAILURE_REASON="partial model file has unexpected owner: $MANAGED_CANONICAL_MODEL_PARTIAL"
+            return 1
+        fi
+        case "$partial_mode" in
+            ''|*[!0-7]*)
+                AUTO_MODEL_FAILURE_REASON="could not inspect partial model file permissions: $MANAGED_CANONICAL_MODEL_PARTIAL"
+                return 1 ;;
+        esac
+        partial_permissions=$((8#$partial_mode))
+        if [ $((partial_permissions & 0022)) -ne 0 ]; then
+            AUTO_MODEL_FAILURE_REASON="partial model file must not be group/world writable: $MANAGED_CANONICAL_MODEL_PARTIAL"
+            return 1
+        fi
+        partial_size="$(portable_file_size "$MANAGED_CANONICAL_MODEL_PARTIAL" true 2>/dev/null || true)"
+        if ! canonical_uint "$partial_size"; then
+            AUTO_MODEL_FAILURE_REASON="could not inspect partial model size: $MANAGED_CANONICAL_MODEL_PARTIAL"
+            return 1
+        fi
+        if [ "$partial_size" -gt "$CANONICAL_MODEL_SIZE_BYTES" ]; then
+            warn "Removing oversized partial canonical model ($partial_size bytes > $CANONICAL_MODEL_SIZE_BYTES bytes): $MANAGED_CANONICAL_MODEL_PARTIAL"
+            install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_PARTIAL" || {
+                AUTO_MODEL_FAILURE_REASON="could not remove oversized partial model file: $MANAGED_CANONICAL_MODEL_PARTIAL"
+                return 1
+            }
+            partial_size=0
+        fi
+    fi
+
+    ensure_canonical_model_disk_space "$partial_size" "$expected_uid" || return 1
+
+    if [ "$partial_size" -lt "$CANONICAL_MODEL_SIZE_BYTES" ]; then
+        info "Preparing canonical model ($CANONICAL_MODEL_FILENAME, $CANONICAL_MODEL_SIZE_BYTES bytes) in $MANAGED_CANONICAL_CACHE_DIR"
+        attempt=1
+        while [ "$attempt" -le "$max_attempts" ]; do
+            resume_flag=false
+            partial_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PARTIAL" true)" || {
+                AUTO_MODEL_FAILURE_REASON="could not inspect partial model file before attempt $attempt"
+                return 1
+            }
+            if [ "$partial_kind" = file ]; then
+                partial_size="$(portable_file_size "$MANAGED_CANONICAL_MODEL_PARTIAL" true 2>/dev/null || true)"
+                if ! canonical_uint "$partial_size"; then
+                    AUTO_MODEL_FAILURE_REASON="could not inspect partial model size before attempt $attempt"
+                    return 1
+                fi
+                if [ "$partial_size" -gt "$CANONICAL_MODEL_SIZE_BYTES" ]; then
+                    install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_PARTIAL" || true
+                    partial_size=0
+                    ensure_canonical_model_disk_space 0 "$expected_uid" || return 1
+                elif [ "$partial_size" -gt 0 ] && [ "$partial_size" -lt "$CANONICAL_MODEL_SIZE_BYTES" ]; then
+                    resume_flag=true
+                elif [ "$partial_size" -eq "$CANONICAL_MODEL_SIZE_BYTES" ]; then
+                    break
+                fi
+            elif [ "$partial_kind" = absent ]; then
+                partial_size=0
+            else
+                AUTO_MODEL_FAILURE_REASON="refusing non-regular or symlinked partial model file: $MANAGED_CANONICAL_MODEL_PARTIAL"
+                return 1
+            fi
+
+            curl_status=0
+            download_canonical_model_attempt "$MANAGED_CANONICAL_MODEL_PARTIAL" "$resume_flag" "$http_code_file" || curl_status=$?
+
+            partial_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PARTIAL" true)" || {
+                AUTO_MODEL_FAILURE_REASON="could not inspect partial model file after download attempt $attempt"
+                return 1
+            }
+            if [ "$partial_kind" = symlink ]; then
+                AUTO_MODEL_FAILURE_REASON="partial model file became a symlink during download: $MANAGED_CANONICAL_MODEL_PARTIAL"
+                return 1
+            fi
+
+            if [ "$curl_status" -eq 0 ]; then
+                actual_size="$(portable_file_size "$MANAGED_CANONICAL_MODEL_PARTIAL" true 2>/dev/null || true)"
+                if canonical_uint "$actual_size" && [ "$actual_size" -eq "$CANONICAL_MODEL_SIZE_BYTES" ]; then
+                    break
+                fi
+                warn "Canonical model download ended with unexpected size (${actual_size:-unknown} bytes != $CANONICAL_MODEL_SIZE_BYTES bytes); discarding invalid partial"
+                install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_PARTIAL" || true
+                if [ "$attempt" -ge "$max_attempts" ]; then
+                    AUTO_MODEL_FAILURE_REASON="canonical model download ended with unexpected size (${actual_size:-unknown} bytes != $CANONICAL_MODEL_SIZE_BYTES bytes)"
+                    return 1
+                fi
+                ensure_canonical_model_disk_space 0 "$expected_uid" || return 1
+                attempt=$((attempt + 1))
+                continue
+            fi
+
+            if [ "$curl_status" -eq 63 ]; then
+                install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_PARTIAL" || true
+                AUTO_MODEL_FAILURE_REASON="canonical model origin exceeded pinned size limit ($CANONICAL_MODEL_SIZE_BYTES bytes)"
+                return 1
+            fi
+
+            if [ "$resume_flag" = true ] \
+                && { [ "$curl_status" -eq 33 ] \
+                    || { [ "$curl_status" -eq 22 ] && [ "$LAST_MODEL_DOWNLOAD_HTTP_CODE" = 416 ]; }; }; then
+                install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_PARTIAL" || true
+                if [ "$attempt" -ge "$max_attempts" ]; then
+                    AUTO_MODEL_FAILURE_REASON="canonical model origin rejected byte-range resume on final attempt $attempt/$max_attempts (curl exit $curl_status, HTTP ${LAST_MODEL_DOWNLOAD_HTTP_CODE:-unknown}); discarded rejected partial"
+                    return 1
+                fi
+                warn "Canonical model origin rejected byte-range resume (curl exit $curl_status, HTTP ${LAST_MODEL_DOWNLOAD_HTTP_CODE:-unknown}); restarting clean download"
+                ensure_canonical_model_disk_space 0 "$expected_uid" || return 1
+                attempt=$((attempt + 1))
+                continue
+            fi
+
+            if [ "$partial_kind" = file ]; then
+                actual_size="$(portable_file_size "$MANAGED_CANONICAL_MODEL_PARTIAL" true 2>/dev/null || true)"
+                if canonical_uint "$actual_size" && [ "$actual_size" -gt "$CANONICAL_MODEL_SIZE_BYTES" ]; then
+                    install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_PARTIAL" || true
+                fi
+            fi
+
+            http_detail=""
+            if [ -n "$LAST_MODEL_DOWNLOAD_HTTP_CODE" ] && [ "$LAST_MODEL_DOWNLOAD_HTTP_CODE" != 000 ]; then
+                http_detail=", HTTP $LAST_MODEL_DOWNLOAD_HTTP_CODE"
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+                AUTO_MODEL_FAILURE_REASON="canonical model download failed after $max_attempts attempts (curl exit ${curl_status}${http_detail})"
+                return 1
+            fi
+            warn "Canonical model download attempt $attempt/$max_attempts interrupted (curl exit ${curl_status}${http_detail}); retrying with resume"
+            attempt=$((attempt + 1))
+        done
+    fi
+
+    partial_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PARTIAL" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect downloaded partial model as install owner: $MANAGED_CANONICAL_MODEL_PARTIAL"
+        return 1
+    }
+    if [ "$partial_kind" != file ]; then
+        AUTO_MODEL_FAILURE_REASON="downloaded partial model is missing or not a regular file: $MANAGED_CANONICAL_MODEL_PARTIAL"
+        return 1
+    fi
+    actual_size="$(portable_file_size "$MANAGED_CANONICAL_MODEL_PARTIAL" true 2>/dev/null || true)"
+    if ! canonical_uint "$actual_size" || [ "$actual_size" -ne "$CANONICAL_MODEL_SIZE_BYTES" ]; then
+        install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_PARTIAL" || true
+        AUTO_MODEL_FAILURE_REASON="downloaded canonical model size mismatch (${actual_size:-unknown} bytes != $CANONICAL_MODEL_SIZE_BYTES bytes)"
+        return 1
+    fi
+    info "Verifying canonical model SHA-256"
+    if ! actual_sha256="$(sha256_file_as_install_owner "$MANAGED_CANONICAL_MODEL_PARTIAL")"; then
+        AUTO_MODEL_FAILURE_REASON="could not compute SHA-256 of downloaded partial model as install owner (preserving partial for retry): $MANAGED_CANONICAL_MODEL_PARTIAL"
+        return 1
+    fi
+    if [ "$actual_sha256" != "$CANONICAL_MODEL_SHA256" ]; then
+        install_root_as_owner rm -f -- "$MANAGED_CANONICAL_MODEL_PARTIAL" || true
+        AUTO_MODEL_FAILURE_REASON="downloaded canonical model SHA-256 mismatch (got $actual_sha256, expected $CANONICAL_MODEL_SHA256)"
+        return 1
+    fi
+
+    dest_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PATH" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect canonical model destination before atomic publication: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    }
+    if [ "$dest_kind" != absent ]; then
+        AUTO_MODEL_FAILURE_REASON="canonical model path appeared concurrently before atomic publication: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    fi
+    if [ "$SERVICE_SCOPE" = system ]; then
+        as_root chown "root:$TARGET_GROUP" "$MANAGED_CANONICAL_MODEL_PARTIAL" || {
+            AUTO_MODEL_FAILURE_REASON="could not set ownership on verified canonical model"
+            return 1
+        }
+        as_root chmod 640 "$MANAGED_CANONICAL_MODEL_PARTIAL" || {
+            AUTO_MODEL_FAILURE_REASON="could not set permissions on verified canonical model"
+            return 1
+        }
+    else
+        install_root_as_owner chmod 600 "$MANAGED_CANONICAL_MODEL_PARTIAL" || {
+            AUTO_MODEL_FAILURE_REASON="could not set permissions on verified canonical model"
+            return 1
+        }
+    fi
+    sync
+    marker_preexisted=false
+    marker_status=0
+    managed_canonical_cache_marker_status "$expected_uid" || marker_status=$?
+    if [ "$marker_status" -eq 2 ]; then
+        AUTO_MODEL_FAILURE_REASON="$CANONICAL_MODEL_VERIFY_ERROR"
+        return 1
+    fi
+    if [ "$marker_status" -eq 0 ]; then
+        marker_preexisted=true
+    fi
+    dest_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PATH" true)" || {
+        AUTO_MODEL_FAILURE_REASON="could not inspect canonical model destination before atomic publication: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    }
+    if [ "$dest_kind" != absent ]; then
+        AUTO_MODEL_FAILURE_REASON="canonical model path appeared concurrently before atomic publication: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    fi
+    write_managed_canonical_cache_marker "$expected_uid" || return 1
+    mv_status=0
+    install_root_as_owner mv -n -- "$MANAGED_CANONICAL_MODEL_PARTIAL" "$MANAGED_CANONICAL_MODEL_PATH" || mv_status=$?
+    partial_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PARTIAL" true 2>/dev/null || printf error)"
+    dest_kind="$(inspect_path_kind "$MANAGED_CANONICAL_MODEL_PATH" true 2>/dev/null || printf error)"
+    if [ "$mv_status" -ne 0 ] || [ "$partial_kind" != absent ] || [ "$dest_kind" != file ]; then
+        if [ "$marker_preexisted" = false ] \
+            && { [ "$mv_status" -ne 0 ] || [ "$partial_kind" = file ]; }; then
+            install_root_as_owner rm -f -- "$MANAGED_CANONICAL_CACHE_MARKER" || true
+            sync
+        fi
+        AUTO_MODEL_FAILURE_REASON="atomic publication of canonical model failed: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    fi
+    sync
+    if [ "$marker_preexisted" = true ]; then
+        remove_owned_regular_quarantine "$expected_uid" || true
+    fi
+    if ! as_target test -r "$MANAGED_CANONICAL_MODEL_PATH"; then
+        AUTO_MODEL_FAILURE_REASON="target user $TARGET_USER cannot read published canonical model: $MANAGED_CANONICAL_MODEL_PATH"
+        return 1
+    fi
+    PREPARED_AUTO_MODEL_PATH="$MANAGED_CANONICAL_MODEL_PATH"
+    ok "Verified and published canonical model at $PREPARED_AUTO_MODEL_PATH"
+    return 0
+}
+
+require_guarded_observer_version() {
+    if [ "$(version_compare "$VERSION" "$OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION")" -lt 0 ]; then
+        die "Authenticated release v$VERSION predates v$OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION (--no-model-autodiscovery); refusing unguarded observer install that could auto-discover a GGUF from default paths. Install v$OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION or newer for guarded observer mode, pass --model /absolute/model.gguf for worker mode on pinned older releases, or use v$VERSION's matching install.sh."
+    fi
+}
+
 qualify_shard_worker_preflight() {
+    local model_path="${1:-$ACTIVE_MODEL_PATH}"
     qualify_shard_binary_check_only "$TMP_DIR/$NODE_ASSET" \
         "$TMP_DIR/shard-worker-check-only.json" \
-        "$TMP_DIR/shard-worker-check-only.err"
+        "$TMP_DIR/shard-worker-check-only.err" \
+        "$model_path"
 }
 
 resolve_worker_runtime_mode() {
-    if [ -z "$MODEL_PATH" ]; then
-        if [ "$CONFIGURED_WORKER_MODE" = shard ]; then
-            die "--worker-mode shard requires --model /absolute/model.gguf"
-        fi
+    ACTIVE_MODEL_PATH=""
+    MODEL_SOURCE=none
+    AUTO_MODEL_STATUS=not_applicable
+    AUTO_MODEL_PREP_FAILED=false
+    AUTO_MODEL_FAILURE_REASON=""
+
+    if [ "$COMPUTE_ENABLED" = false ]; then
+        require_guarded_observer_version
         RESOLVED_WORKER_MODE=observer
+        MODEL_SOURCE=none
+        AUTO_MODEL_STATUS=not_applicable
+        ACTIVE_MODEL_PATH=""
         return 0
     fi
-    if [ "$CONFIGURED_WORKER_MODE" = full ]; then
+
+    if [ -n "$MODEL_PATH" ]; then
+        ACTIVE_MODEL_PATH="$MODEL_PATH"
+        MODEL_SOURCE=explicit
+        AUTO_MODEL_STATUS=not_applicable
+        if [ "$CONFIGURED_WORKER_MODE" = full ]; then
+            RESOLVED_WORKER_MODE=full
+            return 0
+        fi
+        if qualify_shard_host_memory && qualify_shard_worker_preflight "$ACTIVE_MODEL_PATH"; then
+            RESOLVED_WORKER_MODE=shard
+            return 0
+        fi
+        if [ "$CONFIGURED_WORKER_MODE" = shard ]; then
+            die "Shard worker preflight failed: $SHARD_QUALIFICATION_REASON"
+        fi
+        warn "Partial-shard preflight did not qualify ($SHARD_QUALIFICATION_REASON); falling back to whole-model worker mode"
         RESOLVED_WORKER_MODE=full
         return 0
     fi
-    if qualify_shard_host_memory && qualify_shard_worker_preflight; then
-        RESOLVED_WORKER_MODE=shard
+
+    if [ "$CONFIGURED_WORKER_MODE" = shard ]; then
+        die "--worker-mode shard requires --model /absolute/model.gguf"
+    fi
+    if [ "$CONFIGURED_WORKER_MODE" = full ]; then
+        die "--worker-mode full requires --model /absolute/model.gguf"
+    fi
+
+    if ! qualify_shard_host_memory; then
+        require_guarded_observer_version
+        warn "Host memory does not currently qualify for automatic partial-shard compute ($SHARD_QUALIFICATION_REASON); staying in guarded observer mode and retrying automatically on later updates"
+        RESOLVED_WORKER_MODE=observer
+        MODEL_SOURCE=none
+        AUTO_MODEL_STATUS=pending
+        ACTIVE_MODEL_PATH=""
         return 0
     fi
-    if [ "$CONFIGURED_WORKER_MODE" = shard ]; then
-        die "Shard worker preflight failed: $SHARD_QUALIFICATION_REASON"
+
+    if ! prepare_automatic_canonical_model; then
+        AUTO_MODEL_PREP_FAILED=true
+        if observer_runtime_already_matches; then
+            die "Automatic canonical model preparation failed ($AUTO_MODEL_FAILURE_REASON); existing guarded observer service was left untouched and will retry automatically on later updates"
+        fi
+        if [ "$UPDATE_ONLY" = true ] && [ "$SAVED_RESOLVED_WORKER_MODE" = shard ] \
+            && [ "$AUTO_MODEL_VERIFY_TRANSIENT" = true ]; then
+            die "Automatic canonical model verification failed ($AUTO_MODEL_FAILURE_REASON); existing shard service was left untouched and will retry automatically on later updates"
+        fi
+        require_guarded_observer_version
+        warn "Automatic canonical model preparation failed ($AUTO_MODEL_FAILURE_REASON); installing guarded observer mode and retrying automatically on later updates"
+        RESOLVED_WORKER_MODE=observer
+        MODEL_SOURCE=none
+        AUTO_MODEL_STATUS=pending
+        ACTIVE_MODEL_PATH=""
+        return 0
     fi
-    warn "Partial-shard preflight did not qualify ($SHARD_QUALIFICATION_REASON); falling back to whole-model worker mode"
-    RESOLVED_WORKER_MODE=full
+
+    if qualify_shard_host_memory && qualify_shard_worker_preflight "$PREPARED_AUTO_MODEL_PATH"; then
+        RESOLVED_WORKER_MODE=shard
+        MODEL_SOURCE=auto
+        AUTO_MODEL_STATUS=ready
+        ACTIVE_MODEL_PATH="$PREPARED_AUTO_MODEL_PATH"
+        return 0
+    fi
+
+    AUTO_MODEL_PREP_FAILED=true
+    AUTO_MODEL_FAILURE_REASON="post-preparation shard admission failed ($SHARD_QUALIFICATION_REASON); refusing full-model fallback for auto-provisioned canonical model"
+    if observer_runtime_already_matches; then
+        die "Automatic compute promotion aborted: $AUTO_MODEL_FAILURE_REASON; existing guarded observer service was left untouched and will retry automatically on later updates"
+    fi
+    require_guarded_observer_version
+    warn "Automatic compute promotion deferred: $AUTO_MODEL_FAILURE_REASON; remaining in guarded observer mode and retrying automatically on later updates"
+    RESOLVED_WORKER_MODE=observer
+    MODEL_SOURCE=none
+    AUTO_MODEL_STATUS=pending
+    ACTIVE_MODEL_PATH=""
+    return 0
 }
 
 if [ "$SERVICE_SCOPE" = system ]; then PROGRAM_MODE=755; CONFIG_MODE=644
@@ -5528,7 +6914,7 @@ NODE_ARGS=(
 )
 case "$RESOLVED_WORKER_MODE" in
     observer)
-        NODE_ARGS+=(--community-mode)
+        NODE_ARGS+=(--community-mode --no-model-autodiscovery)
         for origin in "${COMMUNITY_RPC_ORIGINS[@]}"; do
             NODE_ARGS+=(--community-rpc-url "$origin")
         done
@@ -5538,7 +6924,7 @@ case "$RESOLVED_WORKER_MODE" in
         for origin in "${COMMUNITY_RPC_ORIGINS[@]}"; do
             NODE_ARGS+=(--community-rpc-url "$origin")
         done
-        NODE_ARGS+=(--model "$MODEL_PATH" --full-integer-worker)
+        NODE_ARGS+=(--model "$ACTIVE_MODEL_PATH" --full-integer-worker)
         ;;
     shard)
         NODE_ARGS+=(
@@ -5549,7 +6935,7 @@ case "$RESOLVED_WORKER_MODE" in
             --community-shard-transaction-domain "$SHARD_TRANSACTION_DOMAIN"
             --community-shard-expected-model-id "$SHARD_EXPECTED_MODEL_ID"
             --community-shard-max-working-set-bytes "$SHARD_MAX_WORKING_SET_BYTES"
-            --model "$MODEL_PATH"
+            --model "$ACTIVE_MODEL_PATH"
         )
         ;;
     *)
@@ -5558,7 +6944,7 @@ case "$RESOLVED_WORKER_MODE" in
 esac
 
 {
-    printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail'
+    printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL'
     printf 'exec'
     for argument in "${NODE_ARGS[@]}"; do printf ' %q' "$argument"; done
     printf ' "$@"\n'
@@ -5577,12 +6963,15 @@ transactional_copy "$TMP_DIR/run-arc-node" "$ARC_DIR/bin/run-arc-node" "$PROGRAM
 transactional_copy "$TMP_DIR/install.conf" "$CONFIG_FILE" "$CONFIG_MODE" root
 
 {
-    printf '%s\n' '# ARC worker policy v1'
+    printf '%s\n' '# ARC worker policy v2'
     printf 'policy_revision=%s\n' "$CURRENT_WORKER_POLICY_REVISION"
     printf 'installer_sha256=%s\n' "$RUNNING_INSTALLER_SHA256"
+    printf 'compute_enabled=%s\n' "$COMPUTE_ENABLED"
     printf 'configured_worker_mode=%s\n' "$CONFIGURED_WORKER_MODE"
     printf 'resolved_worker_mode=%s\n' "$RESOLVED_WORKER_MODE"
-    printf 'model_path=%s\n' "$MODEL_PATH"
+    printf 'model_source=%s\n' "$MODEL_SOURCE"
+    printf 'auto_model_status=%s\n' "$AUTO_MODEL_STATUS"
+    printf 'model_path=%s\n' "$ACTIVE_MODEL_PATH"
 } > "$TMP_DIR/worker-policy.conf"
 transactional_copy "$TMP_DIR/worker-policy.conf" "$WORKER_POLICY_FILE" "$CONFIG_MODE" root
 
@@ -6026,7 +7415,7 @@ if [ "$SERVICE_SCOPE" != none ]; then
 
     if [ "$EXPECT_NODE_HEALTH" = true ]; then
         HEALTH_TIMEOUT="${ARC_HEALTH_TIMEOUT:-180}"
-        if [ -n "$MODEL_PATH" ] && [ "${ARC_HEALTH_TIMEOUT+x}" != x ]; then HEALTH_TIMEOUT=600; fi
+        if [ -n "$ACTIVE_MODEL_PATH" ] && [ "${ARC_HEALTH_TIMEOUT+x}" != x ]; then HEALTH_TIMEOUT=600; fi
         case "$HEALTH_TIMEOUT" in ''|*[!0-9]*) rollback_and_die "ARC_HEALTH_TIMEOUT must be an integer" ;; esac
         info "Waiting up to ${HEALTH_TIMEOUT}s for http://127.0.0.1:$RPC_PORT/health"
         health_ready=false
@@ -6089,19 +7478,25 @@ else
     printf '  Service:     %s\n' "$SERVICE_SCOPE"
 fi
 printf '  Identity:    %s (preserved on upgrades; key material never printed)\n' "$KEY_FILE"
-if [ -z "$MODEL_PATH" ]; then
-    printf '  Inference:   observer/router only; rerun with --model /absolute/model.gguf to serve local inference\n'
+if [ "$RESOLVED_WORKER_MODE" = observer ]; then
+    if [ "$COMPUTE_ENABLED" = false ]; then
+        printf '  Inference:   observer/router only (--observer-only); rerun with --enable-compute or --model /absolute/model.gguf to serve local inference\n'
+    elif [ "$AUTO_MODEL_PREP_FAILED" = true ]; then
+        printf '  Inference:   observer/router only (automatic compute pending: %s; retries automatically on updates)\n' "$AUTO_MODEL_FAILURE_REASON"
+    else
+        printf '  Inference:   observer/router only (automatic compute deferred until host memory qualifies; retries automatically on updates)\n'
+    fi
 elif [ "$NODE_STAGED_STOPPED" = true ]; then
-    printf '  Model:       %s\n' "$MODEL_PATH"
+    printf '  Model:       %s\n' "$ACTIVE_MODEL_PATH"
     if [ "$RESOLVED_WORKER_MODE" = shard ]; then
-        printf '  Worker mode: partial-shard (staged stopped, not serving; %s, configured=%s)\n' "$SHARD_COORDINATOR_URL" "$CONFIGURED_WORKER_MODE"
+        printf '  Worker mode: partial-shard (staged stopped, not serving; %s, configured=%s, source=%s)\n' "$SHARD_COORDINATOR_URL" "$CONFIGURED_WORKER_MODE" "$MODEL_SOURCE"
     else
         printf '  Worker mode: full-integer-worker (staged stopped, not serving; configured=%s)\n' "$CONFIGURED_WORKER_MODE"
     fi
 elif [ "$RESOLVED_WORKER_MODE" = shard ]; then
-    printf '  Model:       %s\n' "$MODEL_PATH"
-    printf '  Worker mode: partial-shard (%s, configured=%s)\n' "$SHARD_COORDINATOR_URL" "$CONFIGURED_WORKER_MODE"
+    printf '  Model:       %s\n' "$ACTIVE_MODEL_PATH"
+    printf '  Worker mode: partial-shard (%s, configured=%s, source=%s)\n' "$SHARD_COORDINATOR_URL" "$CONFIGURED_WORKER_MODE" "$MODEL_SOURCE"
 else
-    printf '  Model:       %s\n' "$MODEL_PATH"
+    printf '  Model:       %s\n' "$ACTIVE_MODEL_PATH"
     printf '  Worker mode: full-integer-worker (configured=%s)\n' "$CONFIGURED_WORKER_MODE"
 fi

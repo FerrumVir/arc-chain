@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import datetime
 import errno
@@ -154,6 +156,8 @@ class TerminationSignalGuard:
         self.received_signal: int | None = None
         self.received_signal_name: str | None = None
         self.additional_signals: list[int] = []
+        self._defer_depth = 0
+        self._interruption_raised = False
 
     def _handle_signal(self, signum: int, _frame: Any) -> None:
         if self.received_signal is None:
@@ -162,8 +166,26 @@ class TerminationSignalGuard:
                 self.received_signal_name = signal.Signals(signum).name
             except ValueError:
                 self.received_signal_name = f"SIG{signum}"
-            raise QualificationInterrupted(signum)
-        self.additional_signals.append(signum)
+        else:
+            self.additional_signals.append(signum)
+        if self._defer_depth == 0 and not self._interruption_raised:
+            self._interruption_raised = True
+            raise QualificationInterrupted(self.received_signal)
+
+    @contextmanager
+    def defer_interruptions(self) -> Iterator[None]:
+        self._defer_depth += 1
+        try:
+            yield
+        finally:
+            self._defer_depth -= 1
+            if (
+                self._defer_depth == 0
+                and self.received_signal is not None
+                and not self._interruption_raised
+            ):
+                self._interruption_raised = True
+                raise QualificationInterrupted(self.received_signal)
 
     def __enter__(self) -> TerminationSignalGuard:
         if threading.current_thread() is not threading.main_thread():

@@ -38,8 +38,8 @@ DESKTOP_DISTRIBUTION="$REPO_ROOT/desktop/DISTRIBUTION.md"
 DESKTOP_GAPS="$REPO_ROOT/desktop/PRODUCTION_GAPS.md"
 CLAUDE_GUIDE="$REPO_ROOT/CLAUDE.md"
 RELEASE_WORKFLOW="$REPO_ROOT/.github/workflows/release.yml"
-CANDIDATE_VERSION=0.8.28
-CANDIDATE_SNAPSHOT_DATE=2026-11-28
+CANDIDATE_VERSION=0.8.29
+CANDIDATE_SNAPSHOT_DATE=2026-11-29
 PUBLISHED_VERSION=0.8.28
 PUBLISHED_INSTALLER_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
 PUBLISHED_RELEASE_PROFILE=desktop-update-existing-validators-v1
@@ -685,6 +685,8 @@ factual_candidate_copy_matches_source_and_release_gates() {
         'desktop README does not carry the audited Playwright test inventory' || return 1
     require_literal "$DESKTOP_README" '35 files.' \
         'desktop README does not carry the audited Playwright file inventory' || return 1
+    require_literal "$REPO_ROOT/.github/workflows/linux-candidate.yml" "= '484 tests in 35 files'" \
+        'desktop UI qualification must use the same Playwright inventory as the documentation contract' || return 1
     if grep -Eq '176 tests|68[[:space:]]+native tests' "$DESKTOP_README"; then
         printf 'desktop README retains a stale hard-coded test inventory\n'
         return 1

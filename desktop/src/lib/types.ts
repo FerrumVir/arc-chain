@@ -158,13 +158,6 @@ export interface PreviousInstallNotice {
   setAsideAt: number;
 }
 
-export interface LegacyComputeQuestion {
-  previousRole: string;
-  previousModelPath: string | null;
-  detectedBy: string;
-  recordedUnixMs: number;
-}
-
 export interface Identity {
   address: string;
   publicKey: string;

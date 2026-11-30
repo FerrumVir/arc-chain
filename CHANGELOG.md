@@ -18,6 +18,40 @@ All notable changes to ARC Chain are tracked here. This project follows
 >   which was merged to main only on 2026-06-16 (f6bee03).
 > - **Nothing on the live network runs v0.7.11.**
 
+## v0.8.29 - Release-preparation snapshot (2026-11-29)
+
+> **Candidate note:** This entry records source under qualification. It does not
+> claim publication, completed fleet recovery, or 100 active operators.
+
+- Model-free launches explicitly disable model auto-discovery. The desktop
+  guards observer and recovery launches while retaining explicit whole-model
+  and partial-shard worker behavior and saved compute choices. Conflicting
+  model-loading and native inference roles are rejected.
+- Desktop capability probes bound output and execution time, accept only
+  successful standard output, and invalidate cached capabilities when the
+  binary changes. Installer launch policy binds the authenticated version.
+- Automatic-update acknowledgement reads wait for the exact current request
+  when a valid older reply remains on disk. Invalid private files, malformed
+  replies, and unmatched replies at the deadline still refuse the handoff.
+- Native Quit, tray Quit and closing without a tray share a managed shutdown
+  boundary. Duplicate requests collapse while the node drains; failed shutdown
+  keeps ownership and recovery evidence available for retry.
+- Legacy home-relative model paths expand for launch without rewriting saved
+  settings. Background reconciliation remains scheduled while compute is
+  inactive, so a later enrollment or resource change can resume preparation.
+- Existing eligible desktop installations without a saved compute choice are
+  enrolled automatically, without the old upgrade opt-in dialog. Explicit
+  opt-outs remain off, and selected models are verified before worker launch.
+- Headless default enrollment prepares the pinned canonical model before
+  transactional service replacement. Persistent `--observer-only` and
+  `--enable-compute` controls preserve operator choices; automatic model
+  preparation never falls back to whole-model execution after failed shard
+  admission. Pending preparation retries through the installed updater.
+- Linux qualification adds a separate model-free observer run with the pinned
+  model present at a default discovery path. It checks model access, external
+  traffic, shutdown ownership, and evidence privacy; its test identities do
+  not establish live operator participation.
+
 ## v0.8.28 - Release-preparation snapshot (2026-11-28)
 
 > **Candidate note:** This entry records the v0.8.28 release-preparation

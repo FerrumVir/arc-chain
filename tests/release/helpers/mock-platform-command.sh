@@ -20,6 +20,112 @@ case "$command_name" in
         printf '              total        used        free\n'
         printf 'Mem:             16           1          15\n'
         ;;
+    df)
+        if [ "${MOCK_DF_FAIL:-false}" = true ]; then
+            exit 1
+        fi
+        if [ -n "${MOCK_ROOT_ONLY_MODEL_PREFIX:-}" ] \
+            && [ "${MOCK_CURRENT_UID:-1000}" -ne 0 ] \
+            && [ "${MOCK_EXECUTING_AS_ROOT:-false}" != true ]; then
+            for df_arg in "$@"; do
+                case "$df_arg" in
+                    "${MOCK_ROOT_ONLY_MODEL_PREFIX}/"*)
+                        printf 'df: %s: Permission denied\n' "$df_arg" >&2
+                        exit 1
+                        ;;
+                esac
+            done
+        fi
+        df_avail_kib="${MOCK_DF_AVAIL_KIB:-20971520}"
+        if [ -n "${MOCK_DF_RECLAIM_WHEN_ABSENT_PATH:-}" ] \
+            && [ ! -e "$MOCK_DF_RECLAIM_WHEN_ABSENT_PATH" ] \
+            && [ ! -L "$MOCK_DF_RECLAIM_WHEN_ABSENT_PATH" ]; then
+            df_avail_kib="${MOCK_DF_AVAIL_KIB_AFTER_RECLAIM:-$df_avail_kib}"
+        fi
+        printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+        printf 'mockfs 104857600 1048576 %s 1%% /\n' "$df_avail_kib"
+        ;;
+    cmp)
+        if [ -n "${MOCK_ROOT_ONLY_MODEL_PREFIX:-}" ] \
+            && [ "${MOCK_CURRENT_UID:-1000}" -ne 0 ] \
+            && [ "${MOCK_EXECUTING_AS_ROOT:-false}" != true ]; then
+            for cmp_arg in "$@"; do
+                case "$cmp_arg" in
+                    "${MOCK_ROOT_ONLY_MODEL_PREFIX}/"*)
+                        printf 'cmp: %s: Permission denied\n' "$cmp_arg" >&2
+                        exit 2
+                        ;;
+                esac
+            done
+        fi
+        if [ -x /usr/bin/cmp ]; then
+            exec /usr/bin/cmp "$@"
+        elif [ -x /bin/cmp ]; then
+            exec /bin/cmp "$@"
+        else
+            exit 127
+        fi
+        ;;
+    sha256sum)
+        if [ -n "${MOCK_SHA256_LOG:-}" ]; then
+            printf 'as_root=%s uid=%s args=%s\n' \
+                "${MOCK_EXECUTING_AS_ROOT:-false}" \
+                "${MOCK_CURRENT_UID:-1000}" \
+                "$*" >>"$MOCK_SHA256_LOG"
+        fi
+        if [ -n "${MOCK_ROOT_ONLY_MODEL_PREFIX:-}" ] \
+            && [ "${MOCK_CURRENT_UID:-1000}" -ne 0 ] \
+            && [ "${MOCK_EXECUTING_AS_ROOT:-false}" != true ]; then
+            case "${1:-}" in
+                "${MOCK_ROOT_ONLY_MODEL_PREFIX}/"*)
+                    printf 'sha256sum: %s: Permission denied\n' "$1" >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+        if [ "${MOCK_ROOT_ONLY_PARTIAL_READ:-false}" = true ] \
+            && [ "${MOCK_CURRENT_UID:-1000}" -ne 0 ] \
+            && [ "${MOCK_EXECUTING_AS_ROOT:-false}" != true ]; then
+            case "${1:-}" in
+                *.part)
+                    printf 'sha256sum: %s: Permission denied\n' "$1" >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+        if [ -n "${MOCK_SHA256_FAIL_ONCE_PATH:-}" ] \
+            && [ "${1:-}" = "$MOCK_SHA256_FAIL_ONCE_PATH" ]; then
+            sha_fail_marker="${MOCK_SHA256_FAIL_ONCE_FILE:?MOCK_SHA256_FAIL_ONCE_FILE is required when sha256 failure injection is active}"
+            if [ ! -e "$sha_fail_marker" ]; then
+                : >"$sha_fail_marker"
+                printf 'sha256sum: %s: Input/output error\n' "$1" >&2
+                exit 1
+            fi
+        fi
+        if [ "${MOCK_TINY_CANONICAL_MODEL:-false}" = true ] \
+            && [ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ]; then
+            tiny_header="$(sed -n '1p' "$1" 2>/dev/null || true)"
+            case "$tiny_header" in
+                ARC_MOCK_CANONICAL_SHARD_MODEL_V1)
+                    printf '08a5566d61d7cb6b420c3e4387a39e0078e1f2fe5f055f3a03887385304d4bfa  %s\n' "$1"
+                    exit 0
+                    ;;
+                ARC_MOCK_MODEL_WRONG_HASH_V1)
+                    printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  %s\n' "$1"
+                    exit 0
+                    ;;
+            esac
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+            /usr/bin/sha256sum "$@"
+        elif [ -x /bin/sha256sum ]; then
+            /bin/sha256sum "$@"
+        elif [ -x /usr/bin/shasum ]; then
+            /usr/bin/shasum -a 256 "$@"
+        else
+            exit 127
+        fi
+        ;;
     sysctl)
         printf '%s\n' "${MOCK_SYSCTL_MEMSIZE:-17179869184}"
         ;;
@@ -91,6 +197,47 @@ case "$command_name" in
         ;;
     stat)
         last_argument="${!#}"
+        if [ -n "${MOCK_ROOT_ONLY_MODEL_PREFIX:-}" ] \
+            && [ "${MOCK_CURRENT_UID:-1000}" -ne 0 ] \
+            && [ "${MOCK_EXECUTING_AS_ROOT:-false}" != true ]; then
+            case "$last_argument" in
+                "${MOCK_ROOT_ONLY_MODEL_PREFIX}/"*)
+                    printf 'stat: cannot stat %s: Permission denied\n' "$last_argument" >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+        if [ -n "${MOCK_MODEL_PATH_MATCH:-}" ] \
+            && [ "$last_argument" = "$MOCK_MODEL_PATH_MATCH" ]; then
+            case " $* " in
+                *' %u '*)
+                    printf '%s\n' "${MOCK_MODEL_PATH_UID:-99999}"
+                    exit 0
+                    ;;
+            esac
+        fi
+        if [ "${MOCK_TINY_CANONICAL_MODEL:-false}" = true ] \
+            && [ -f "$last_argument" ] && [ ! -L "$last_argument" ]; then
+            case " $* " in
+                *' -c %s '*|*' -f %z '*)
+                    tiny_header="$(sed -n '1p' "$last_argument" 2>/dev/null || true)"
+                    case "$tiny_header" in
+                        ARC_MOCK_CANONICAL_SHARD_MODEL_V1|ARC_MOCK_MODEL_WRONG_HASH_V1)
+                            printf '4081004224\n'
+                            exit 0
+                            ;;
+                        ARC_MOCK_MODEL_PARTIAL_BYTES=*)
+                            printf '%s\n' "${tiny_header#ARC_MOCK_MODEL_PARTIAL_BYTES=}"
+                            exit 0
+                            ;;
+                        ARC_MOCK_MODEL_WRONG_SIZE_BYTES=*)
+                            printf '%s\n' "${tiny_header#ARC_MOCK_MODEL_WRONG_SIZE_BYTES=}"
+                            exit 0
+                            ;;
+                    esac
+                    ;;
+            esac
+        fi
         if [ "${MOCK_ROOT_OWNED_ANCESTORS:-false}" = true ] && [ -n "${MOCK_ROOT_OWNED_PREFIX:-}" ]; then
             case "${MOCK_ROOT_OWNED_PREFIX}/" in
                 "${last_argument%/}/"*)
@@ -156,7 +303,9 @@ case "$command_name" in
     sudo)
         printf '%s %s\n' "$command_name" "$*" >>"${MOCK_SERVICE_LOG:?MOCK_SERVICE_LOG is required}"
         if [ "${1:-}" = -v ]; then exit 0; fi
+        sudo_as_root=true
         if [ "${1:-}" = -u ] && [ "$#" -ge 3 ]; then
+            sudo_as_root=false
             sudo_target="${2:-}"
             shift 2
             [ "${1:-}" != -- ] || shift
@@ -179,7 +328,19 @@ case "$command_name" in
             fi
             export MOCK_EXECUTING_AS_USER="$sudo_target"
         fi
+        if [ -n "${MOCK_SUDO_FAIL_ONCE_COMMAND:-}" ] \
+            && [ "${1:-}" = "$MOCK_SUDO_FAIL_ONCE_COMMAND" ]; then
+            sudo_fail_marker="${MOCK_SUDO_FAIL_ONCE_FILE:?MOCK_SUDO_FAIL_ONCE_FILE is required when sudo failure injection is active}"
+            if [ ! -e "$sudo_fail_marker" ]; then
+                : >"$sudo_fail_marker"
+                printf 'sudo: a password is required\n' >&2
+                exit 1
+            fi
+        fi
         if [ "${MOCK_SUDO_EXECUTE:-false}" = true ]; then
+            if [ "$sudo_as_root" = true ]; then
+                export MOCK_EXECUTING_AS_ROOT=true
+            fi
             "$@"
         else
             exit 0
