@@ -76,7 +76,7 @@ new_sandbox() {
     cp "$TEST_DIR/helpers/mock-curl.sh" "$mock_bin/curl"
     cp "$TEST_DIR/helpers/mock-platform-command.sh" "$mock_bin/platform-command"
     chmod +x "$mock_bin/curl" "$mock_bin/platform-command"
-    for command_name in uname sleep free sysctl vm_stat openssl ssh-keygen hostname id getent chown stat runuser sudo systemctl launchctl ps; do
+    for command_name in uname sleep free df sysctl vm_stat openssl ssh-keygen hostname id getent chown stat runuser sudo systemctl launchctl ps; do
         ln -s platform-command "$mock_bin/$command_name"
     done
     NEW_SANDBOX="$sandbox"
@@ -219,18 +219,24 @@ write_canonical_model() {
 desktop_pin_and_nominal_ram_parity_contract() {
     python3 - "$INSTALLER" \
         "$REPO_ROOT/desktop/src-tauri/src/node_manager.rs" \
-        "$REPO_ROOT/desktop/src-tauri/src/hardware.rs" <<'PY'
+        "$REPO_ROOT/desktop/src-tauri/src/hardware.rs" \
+        "$REPO_ROOT/desktop/src-tauri/src/commands.rs" \
+        "$REPO_ROOT/crates/arc-node/src/main.rs" <<'PY'
 import re
 import subprocess
 import sys
 
-installer_path, node_manager_path, hardware_path = sys.argv[1:]
+installer_path, node_manager_path, hardware_path, commands_path, main_rs_path = sys.argv[1:]
 with open(installer_path, encoding="utf-8") as handle:
     installer = handle.read()
 with open(node_manager_path, encoding="utf-8") as handle:
     node_manager = handle.read()
 with open(hardware_path, encoding="utf-8") as handle:
     hardware = handle.read()
+with open(commands_path, encoding="utf-8") as handle:
+    commands_rs = handle.read()
+with open(main_rs_path, encoding="utf-8") as handle:
+    main_rs = handle.read()
 
 
 def shell_scalar(name):
@@ -264,6 +270,33 @@ for shell_key, rust_key in (
     rhs = rust_pin_field(rust_key)
     if lhs != rhs:
         raise SystemExit(f"{shell_key} ({lhs}) != desktop {rust_key} ({rhs})")
+
+tier_block = re.search(
+    r"const\s+MODEL_TIERS:\s*&\[ModelTierSpec\]\s*=\s*&\[ModelTierSpec\s*\{([^}]+)\}\];",
+    commands_rs,
+    re.DOTALL,
+)
+if not tier_block:
+    raise SystemExit("could not locate MODEL_TIERS canonical pin in desktop commands.rs")
+tier_url = re.search(r'\burl:\s*"([^"]+)"', tier_block.group(1))
+tier_sha = re.search(r'\bsha256:\s*"([^"]+)"', tier_block.group(1))
+tier_size = re.search(r"\bsize_bytes:\s*([0-9_]+)", tier_block.group(1))
+if not (tier_url and tier_sha and tier_size):
+    raise SystemExit("MODEL_TIERS is missing url, sha256, or size_bytes")
+node_sha = re.search(r'const\s+TESTNET_MODEL_SHA256:\s*&str\s*=\s*"([^"]+)";', main_rs)
+node_url = re.search(r'const\s+DEFAULT_MODEL_SOURCES:\s*&\[&str\]\s*=\s*&\[\s*"([^"]+)"', main_rs, re.DOTALL)
+if not (node_sha and node_url):
+    raise SystemExit("could not locate canonical model constants in crates/arc-node/src/main.rs")
+if shell_scalar("CANONICAL_MODEL_URL") != tier_url.group(1) or shell_scalar("CANONICAL_MODEL_URL") != node_url.group(1):
+    raise SystemExit("CANONICAL_MODEL_URL drifted from desktop/node canonical pin")
+if shell_scalar("CANONICAL_MODEL_SHA256") != tier_sha.group(1) or shell_scalar("CANONICAL_MODEL_SHA256") != node_sha.group(1):
+    raise SystemExit("CANONICAL_MODEL_SHA256 drifted from desktop/node canonical pin")
+if shell_scalar("CANONICAL_MODEL_SIZE_BYTES") != tier_size.group(1).replace("_", ""):
+    raise SystemExit("CANONICAL_MODEL_SIZE_BYTES drifted from desktop MODEL_TIERS")
+if shell_scalar("CANONICAL_MODEL_FILENAME") != tier_url.group(1).rsplit("/", 1)[-1]:
+    raise SystemExit("CANONICAL_MODEL_FILENAME drifted from canonical URL basename")
+if shell_scalar("CANONICAL_MODEL_DISK_MARGIN_BYTES") != "536870912":
+    raise SystemExit("CANONICAL_MODEL_DISK_MARGIN_BYTES must stay pinned to 536870912 (512 MiB)")
 
 min_ram = re.search(r"pub const WORKER_MIN_NOMINAL_RAM_GB:\s*u64\s*=\s*(\d+);", hardware)
 max_reserved = re.search(r"const MAX_RESERVED_PERCENT:\s*u64\s*=\s*(\d+);", hardware)
@@ -490,28 +523,36 @@ observer_and_explicit_full_modes_persist_across_updates() {
     new_sandbox
     sandbox="$NEW_SANDBOX"
     MOCK_INSTALL_SH_SOURCE_FILE_UNDER_TEST="$INSTALLER"
-    ARC_NODE_VERSION_UNDER_TEST=0.8.0
+    ARC_NODE_VERSION_UNDER_TEST=0.8.29
     invoke_shard_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.0.json" 0.8.0 \
-        --no-service >"$sandbox/observer-080.out" 2>&1 || {
-            cat "$sandbox/observer-080.out"
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 \
+        --observer-only --no-service >"$sandbox/observer-0829.out" 2>&1 || {
+            cat "$sandbox/observer-0829.out"
             reset_shard_test_env
             return 1
         }
     assert_file_contains "$sandbox/arc/worker-policy.conf" '^resolved_worker_mode=observer$' \
         'observer install did not persist resolved_worker_mode=observer' || return 1
-    assert_file_not_contains "$sandbox/arc/bin/run-arc-node" '--community-shard-worker|--full-integer-worker|--model' \
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '--no-model-autodiscovery' \
+        'observer runner omitted --no-model-autodiscovery' || return 1
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '--community-mode' \
+        'observer runner omitted intentional --community-mode relay presence' || return 1
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '^unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL$' \
+        'observer runner did not scrub inherited community/model environment variables' || return 1
+    assert_file_not_contains "$sandbox/arc/bin/run-arc-node" '--community-shard-worker|--full-integer-worker|--model([[:space:]]|$)' \
         'observer runner included worker or model flags' || return 1
-    ARC_NODE_VERSION_UNDER_TEST=0.8.23
+    ARC_NODE_VERSION_UNDER_TEST=0.8.30
     invoke_shard_installer "$sandbox" Linux x86_64 \
-        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
-        --no-service >"$sandbox/observer-0823.out" 2>&1 || {
-            cat "$sandbox/observer-0823.out"
+        "$TEST_DIR/fixtures/release-v0.8.30.json" 0.8.30 \
+        --no-service >"$sandbox/observer-0830.out" 2>&1 || {
+            cat "$sandbox/observer-0830.out"
             reset_shard_test_env
             return 1
         }
     assert_file_contains "$sandbox/arc/worker-policy.conf" '^resolved_worker_mode=observer$' \
         'observer update changed resolved_worker_mode' || return 1
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '--no-model-autodiscovery' \
+        'observer update dropped --no-model-autodiscovery' || return 1
 
     reset_shard_test_env
     new_sandbox
@@ -544,8 +585,8 @@ observer_and_explicit_full_modes_persist_across_updates() {
         'update lost saved configured_worker_mode=full' || return 1
     assert_file_contains "$sandbox/arc/bin/run-arc-node" '--full-integer-worker' \
         'update switched explicit full worker into shard mode' || return 1
-    assert_file_not_contains "$sandbox/arc/bin/run-arc-node" '--community-shard-worker' \
-        'explicit full worker gained --community-shard-worker' || return 1
+    assert_file_not_contains "$sandbox/arc/bin/run-arc-node" '--community-shard-worker|--no-model-autodiscovery' \
+        'explicit full worker gained --community-shard-worker or --no-model-autodiscovery' || return 1
 }
 
 ineligible_preflight_and_memory_auto_fallback_vs_explicit_shard_fail_closed() {
@@ -953,7 +994,7 @@ new_system_sandbox() {
     cp "$TEST_DIR/helpers/mock-curl.sh" "$mock_bin/curl"
     cp "$TEST_DIR/helpers/mock-platform-command.sh" "$mock_bin/platform-command"
     chmod +x "$mock_bin/curl" "$mock_bin/platform-command"
-    for command_name in uname sleep free sysctl vm_stat openssl ssh-keygen hostname id getent chown stat runuser sudo systemctl launchctl ps; do
+    for command_name in uname sleep free df sysctl vm_stat openssl ssh-keygen hostname id getent chown stat runuser sudo systemctl launchctl ps; do
         ln -s platform-command "$mock_bin/$command_name"
     done
     NEW_SANDBOX="$sandbox"
@@ -1418,12 +1459,448 @@ transaction_rollback_restores_or_removes_worker_policy_atomically() {
         'rollback from absent worker-policy.conf did not restore prior run-arc-node' || return 1
 }
 
+assert_runner_scrubs_polluted_env() {
+    local runner_path="$1" env_log="$2" args_log="$3"
+    local expected_arg_pattern="$4" forbidden_arg_pattern="$5" label="$6"
+    : >"$env_log"
+    : >"$args_log"
+    env -i \
+        PATH="/usr/bin:/bin" \
+        ARC_COMMUNITY_RPC_URLS="https://polluted.invalid" \
+        ARC_MODEL_URL="https://polluted.invalid/model.gguf" \
+        ARC_TEST_NODE_ENV_LOG="$env_log" \
+        ARC_TEST_NODE_ARGS_LOG="$args_log" \
+        "$runner_path" || {
+            printf '%s: executing rendered runner failed\n' "$label"
+            return 1
+        }
+    assert_equals 'comm=UNSET;model=UNSET' "$(cat "$env_log")" \
+        "$label: runner leaked inherited ARC_COMMUNITY_RPC_URLS or ARC_MODEL_URL to arc-node" || return 1
+    assert_file_contains "$args_log" "$expected_arg_pattern" \
+        "$label: executed runner omitted expected CLI flags" || return 1
+    if [ -n "$forbidden_arg_pattern" ]; then
+        assert_file_not_contains "$args_log" "$forbidden_arg_pattern" \
+            "$label: executed runner passed forbidden CLI flags" || return 1
+    fi
+}
+
+observer_model_autodiscovery_guard_renders_reconciles_and_fails_closed_when_missing() {
+    local sandbox model_path output runner_before policy_before status origin_count
+    local worker_mode expected_flag forbidden_flag
+    reset_shard_test_env
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    MOCK_INSTALL_SH_SOURCE_FILE_UNDER_TEST="$INSTALLER"
+    ARC_NODE_VERSION_UNDER_TEST=0.8.23
+    output="$sandbox/fresh-older-observer.out"
+    invoke_shard_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --observer-only --no-service >"$output" 2>&1
+    status=$?
+    [ "$status" -ne 0 ] || {
+        printf 'observer install succeeded on pre-0.8.29 release v0.8.23\n'
+        reset_shard_test_env
+        return 1
+    }
+    assert_file_contains "$output" 'predates v0\.8\.29' \
+        'pre-0.8.29 observer refusal did not name v0.8.29 minimum version' || {
+            reset_shard_test_env
+            return 1
+        }
+    assert_file_contains "$output" '--no-model-autodiscovery' \
+        'pre-0.8.29 observer refusal did not name --no-model-autodiscovery' || {
+            reset_shard_test_env
+            return 1
+        }
+    [ ! -e "$sandbox/arc/bin/run-arc-node" ] || {
+        printf 'refused pre-0.8.29 observer install wrote run-arc-node\n'
+        reset_shard_test_env
+        return 1
+    }
+
+    model_path="$sandbox/canonical.gguf"
+    write_canonical_model "$model_path"
+    output="$sandbox/older-pinned-full-worker.out"
+    invoke_shard_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --no-service --model "$model_path" --worker-mode full >"$output" 2>&1 || {
+            cat "$output"
+            reset_shard_test_env
+            return 1
+        }
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '--full-integer-worker' \
+        'pinned v0.8.23 explicit full worker failed to emit --full-integer-worker' || {
+            reset_shard_test_env
+            return 1
+        }
+    assert_file_not_contains "$sandbox/arc/bin/run-arc-node" '--no-model-autodiscovery' \
+        'explicit full worker unexpectedly emitted --no-model-autodiscovery' || {
+            reset_shard_test_env
+            return 1
+        }
+    : >"$sandbox/control-env.log"
+    : >"$sandbox/control-args.log"
+    env -i \
+        PATH="/usr/bin:/bin" \
+        ARC_COMMUNITY_RPC_URLS="https://polluted.invalid" \
+        ARC_MODEL_URL="https://polluted.invalid/model.gguf" \
+        ARC_TEST_NODE_ENV_LOG="$sandbox/control-env.log" \
+        ARC_TEST_NODE_ARGS_LOG="$sandbox/control-args.log" \
+        "$sandbox/arc/bin/arc-node" --control-probe || {
+            printf 'direct mock arc-node control invocation failed\n'
+            reset_shard_test_env
+            return 1
+        }
+    assert_equals 'comm=https://polluted.invalid;model=https://polluted.invalid/model.gguf' \
+        "$(cat "$sandbox/control-env.log")" \
+        'unscrubbed control did not observe polluted ARC_COMMUNITY_RPC_URLS and ARC_MODEL_URL' || {
+            reset_shard_test_env
+            return 1
+        }
+    assert_runner_scrubs_polluted_env "$sandbox/arc/bin/run-arc-node" \
+        "$sandbox/older-full-env.log" "$sandbox/older-full-args.log" \
+        '--full-integer-worker' '--no-model-autodiscovery|--community-shard-worker' \
+        'pinned v0.8.23 full worker' || {
+            reset_shard_test_env
+            return 1
+        }
+
+    reset_shard_test_env
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    MOCK_INSTALL_SH_SOURCE_FILE_UNDER_TEST="$INSTALLER"
+    MOCK_HEALTH_PORT_UNDER_TEST=18444
+    ARC_NODE_VERSION_UNDER_TEST=0.8.29
+    output="$sandbox/guarded-observer.out"
+    invoke_shard_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 \
+        --observer-only --user-service --port 18444 >"$output" 2>&1 || {
+            cat "$output"
+            reset_shard_test_env
+            return 1
+        }
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '--community-mode' \
+        'guarded observer omitted --community-mode' || return 1
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '--no-model-autodiscovery' \
+        'guarded observer omitted --no-model-autodiscovery' || return 1
+    assert_file_contains "$sandbox/arc/bin/run-arc-node" '^unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL$' \
+        'guarded observer omitted env scrubbing' || return 1
+    origin_count="$(grep -o -- '--community-rpc-url' "$sandbox/arc/bin/run-arc-node" | wc -l | tr -d ' ')"
+    assert_equals '6' "$origin_count" \
+        'guarded observer did not retain all six community relay origins' || return 1
+    assert_runner_scrubs_polluted_env "$sandbox/arc/bin/run-arc-node" \
+        "$sandbox/observer-env.log" "$sandbox/observer-args.log" \
+        '--community-mode --no-model-autodiscovery' '--full-integer-worker|--community-shard-worker|--model([[:space:]]|$)' \
+        'guarded v0.8.29 observer' || {
+            reset_shard_test_env
+            return 1
+        }
+
+    runner_before="$(file_sha256 "$sandbox/arc/bin/run-arc-node")"
+    policy_before="$(file_sha256 "$sandbox/arc/worker-policy.conf")"
+    INSTALLER_OVERRIDE_UNDER_TEST="$sandbox/arc/bin/arc-installer"
+    ARC_NODE_VERSION_UNDER_TEST=""
+    MOCK_SYSTEMD_NODE_ACTIVE_UNDER_TEST=true
+    MOCK_SYSTEMD_NODE_ENABLED_UNDER_TEST=true
+    MOCK_SYSTEMD_UPDATER_ACTIVE_UNDER_TEST=true
+    MOCK_SYSTEMD_UPDATER_ENABLED_UNDER_TEST=true
+
+    grep -Fv -- 'unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL' "$sandbox/arc/bin/run-arc-node" \
+        | sed 's/ --no-model-autodiscovery//g' >"$sandbox/run-pre-guard.tmp"
+    mv "$sandbox/run-pre-guard.tmp" "$sandbox/arc/bin/run-arc-node"
+    chmod 700 "$sandbox/arc/bin/run-arc-node"
+    assert_file_not_contains "$sandbox/arc/bin/run-arc-node" '--no-model-autodiscovery|unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL' \
+        'test setup failed to strip guard and env scrub from observer runner' || return 1
+
+    output="$sandbox/reconcile-observer.out"
+    invoke_shard_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 \
+        --update-only >"$output" 2>&1 || {
+            cat "$output"
+            reset_shard_test_env
+            return 1
+        }
+    assert_file_contains "$output" 'Reconciling headless worker launcher policy at v0\.8\.29' \
+        'same-version update-only did not reconcile unguarded observer runner' || return 1
+    assert_equals "$runner_before" "$(file_sha256 "$sandbox/arc/bin/run-arc-node")" \
+        'reconciled observer runner did not restore exact guarded runner contents' || return 1
+    assert_equals "$policy_before" "$(file_sha256 "$sandbox/arc/worker-policy.conf")" \
+        'reconciled observer runner changed worker-policy.conf unexpectedly' || return 1
+    assert_runner_scrubs_polluted_env "$sandbox/arc/bin/run-arc-node" \
+        "$sandbox/observer-reconciled-env.log" "$sandbox/observer-reconciled-args.log" \
+        '--community-mode --no-model-autodiscovery' '--full-integer-worker|--community-shard-worker|--model([[:space:]]|$)' \
+        'reconciled v0.8.29 observer' || {
+            reset_shard_test_env
+            return 1
+        }
+
+    : >"$sandbox/curl.log"
+    : >"$sandbox/service.log"
+    output="$sandbox/reconcile-observer-noop.out"
+    invoke_shard_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.29.json" 0.8.29 \
+        --update-only >"$output" 2>&1 || {
+            cat "$output"
+            reset_shard_test_env
+            return 1
+        }
+    assert_file_contains "$output" 'Already up to date at v0\.8\.29' \
+        'reconciled guarded observer did not no-op on subsequent update-only' || return 1
+    assert_file_not_contains "$sandbox/curl.log" '/releases/download/' \
+        'reconciled guarded observer re-downloaded release payloads' || return 1
+    assert_file_not_contains "$sandbox/service.log" 'restart arc-node\.service' \
+        'reconciled guarded observer restarted arc-node.service' || return 1
+
+    sed -i.bak 's/0\.8\.29/0.8.23/g' \
+        "$sandbox/arc/bin/arc-node" "$sandbox/arc/bin/arc-cli" "$sandbox/arc/install.conf"
+    rm -f "$sandbox/arc/bin/arc-node.bak" "$sandbox/arc/bin/arc-cli.bak" "$sandbox/arc/install.conf.bak"
+    : >"$sandbox/service.log"
+    output="$sandbox/update-older-observer-intact-runner.out"
+    invoke_shard_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --update-only >"$output" 2>&1
+    status=$?
+    [ "$status" -ne 0 ] || {
+        printf 'observer update-only accepted pre-0.8.29 v0.8.23 even with runner flags present\n'
+        reset_shard_test_env
+        return 1
+    }
+    assert_file_contains "$output" 'predates v0\.8\.29' \
+        'pre-0.8.29 observer update-only refusal did not name v0.8.29' || {
+            reset_shard_test_env
+            return 1
+        }
+    assert_file_not_contains "$sandbox/service.log" 'restart arc-node\.service' \
+        'pre-0.8.29 observer update-only refusal restarted arc-node.service' || {
+            reset_shard_test_env
+            return 1
+        }
+
+    grep -Fv -- 'unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL' "$sandbox/arc/bin/run-arc-node" \
+        | sed 's/ --no-model-autodiscovery//g' >"$sandbox/run-older-stripped.tmp"
+    mv "$sandbox/run-older-stripped.tmp" "$sandbox/arc/bin/run-arc-node"
+    chmod 700 "$sandbox/arc/bin/run-arc-node"
+    runner_before="$(file_sha256 "$sandbox/arc/bin/run-arc-node")"
+    : >"$sandbox/service.log"
+    output="$sandbox/update-older-observer-stripped.out"
+    invoke_shard_installer "$sandbox" Linux x86_64 \
+        "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+        --update-only >"$output" 2>&1
+    status=$?
+    [ "$status" -ne 0 ] || {
+        printf 'observer update-only reconciled pre-0.8.29 v0.8.23 stripped runner\n'
+        reset_shard_test_env
+        return 1
+    }
+    assert_file_contains "$output" 'predates v0\.8\.29' \
+        'stripped pre-0.8.29 observer refusal did not name v0.8.29' || {
+            reset_shard_test_env
+            return 1
+        }
+    assert_equals "$runner_before" "$(file_sha256 "$sandbox/arc/bin/run-arc-node")" \
+        'refused pre-0.8.29 observer update-only mutated run-arc-node' || {
+            reset_shard_test_env
+            return 1
+        }
+    assert_file_not_contains "$sandbox/service.log" 'restart arc-node\.service' \
+        'stripped pre-0.8.29 observer refusal restarted arc-node.service' || {
+            reset_shard_test_env
+            return 1
+        }
+
+    for worker_mode in full shard; do
+        reset_shard_test_env
+        new_sandbox
+        sandbox="$NEW_SANDBOX"
+        model_path="$sandbox/canonical.gguf"
+        write_canonical_model "$model_path"
+        MOCK_INSTALL_SH_SOURCE_FILE_UNDER_TEST="$INSTALLER"
+        MOCK_HEALTH_PORT_UNDER_TEST=18444
+        ARC_NODE_VERSION_UNDER_TEST=0.8.23
+        output="$sandbox/install-$worker_mode.out"
+        invoke_shard_installer "$sandbox" Linux x86_64 \
+            "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+            --user-service --port 18444 --model "$model_path" --worker-mode "$worker_mode" >"$output" 2>&1 || {
+                cat "$output"
+                reset_shard_test_env
+                return 1
+            }
+        if [ "$worker_mode" = full ]; then
+            expected_flag='--full-integer-worker'
+            forbidden_flag='--community-shard-worker|--no-model-autodiscovery'
+        else
+            expected_flag='--community-shard-worker'
+            forbidden_flag='--full-integer-worker|--no-model-autodiscovery|--community-mode'
+        fi
+        assert_runner_scrubs_polluted_env "$sandbox/arc/bin/run-arc-node" \
+            "$sandbox/$worker_mode-env.log" "$sandbox/$worker_mode-args.log" \
+            "$expected_flag" "$forbidden_flag" "fresh $worker_mode worker" || {
+                reset_shard_test_env
+                return 1
+            }
+        runner_before="$(file_sha256 "$sandbox/arc/bin/run-arc-node")"
+        policy_before="$(file_sha256 "$sandbox/arc/worker-policy.conf")"
+        grep -Fv -- 'unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL' "$sandbox/arc/bin/run-arc-node" >"$sandbox/run-no-scrub.tmp"
+        mv "$sandbox/run-no-scrub.tmp" "$sandbox/arc/bin/run-arc-node"
+        chmod 700 "$sandbox/arc/bin/run-arc-node"
+        [ -x "$sandbox/arc/bin/run-arc-node" ] || {
+            printf 'test setup failed to keep %s run-arc-node executable\n' "$worker_mode"
+            reset_shard_test_env
+            return 1
+        }
+        assert_file_not_contains "$sandbox/arc/bin/run-arc-node" 'unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL' \
+            "test setup failed to strip env scrub from $worker_mode runner" || {
+                reset_shard_test_env
+                return 1
+            }
+        INSTALLER_OVERRIDE_UNDER_TEST="$sandbox/arc/bin/arc-installer"
+        ARC_NODE_VERSION_UNDER_TEST=""
+        MOCK_SYSTEMD_NODE_ACTIVE_UNDER_TEST=true
+        MOCK_SYSTEMD_NODE_ENABLED_UNDER_TEST=true
+        MOCK_SYSTEMD_UPDATER_ACTIVE_UNDER_TEST=true
+        MOCK_SYSTEMD_UPDATER_ENABLED_UNDER_TEST=true
+        output="$sandbox/reconcile-$worker_mode.out"
+        invoke_shard_installer "$sandbox" Linux x86_64 \
+            "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+            --update-only >"$output" 2>&1 || {
+                cat "$output"
+                reset_shard_test_env
+                return 1
+            }
+        assert_file_contains "$output" 'Reconciling headless worker launcher policy at v0\.8\.23' \
+            "same-version update-only did not reconcile $worker_mode runner missing env scrub" || {
+                reset_shard_test_env
+                return 1
+            }
+        assert_equals "$runner_before" "$(file_sha256 "$sandbox/arc/bin/run-arc-node")" \
+            "reconciled $worker_mode runner did not restore exact env-scrubbed runner contents" || {
+                reset_shard_test_env
+                return 1
+            }
+        assert_equals "$policy_before" "$(file_sha256 "$sandbox/arc/worker-policy.conf")" \
+            "reconciled $worker_mode runner changed worker-policy.conf unexpectedly" || {
+                reset_shard_test_env
+                return 1
+            }
+        assert_runner_scrubs_polluted_env "$sandbox/arc/bin/run-arc-node" \
+            "$sandbox/$worker_mode-reconciled-env.log" "$sandbox/$worker_mode-reconciled-args.log" \
+            "$expected_flag" "$forbidden_flag" "reconciled $worker_mode worker" || {
+                reset_shard_test_env
+                return 1
+            }
+        : >"$sandbox/curl.log"
+        : >"$sandbox/service.log"
+        output="$sandbox/reconcile-$worker_mode-noop.out"
+        invoke_shard_installer "$sandbox" Linux x86_64 \
+            "$TEST_DIR/fixtures/release-v0.8.23.json" 0.8.23 \
+            --update-only >"$output" 2>&1 || {
+                cat "$output"
+                reset_shard_test_env
+                return 1
+            }
+        assert_file_contains "$output" 'Already up to date at v0\.8\.23' \
+            "reconciled $worker_mode runner did not no-op on subsequent update-only" || {
+                reset_shard_test_env
+                return 1
+            }
+        assert_file_not_contains "$sandbox/curl.log" '/releases/download/' \
+            "reconciled $worker_mode runner re-downloaded release payloads" || {
+                reset_shard_test_env
+                return 1
+            }
+        assert_file_not_contains "$sandbox/service.log" 'restart arc-node\.service' \
+            "reconciled $worker_mode runner restarted arc-node.service" || {
+                reset_shard_test_env
+                return 1
+            }
+    done
+    reset_shard_test_env
+}
+
+observer_isolation_cli_contract_matches_node_desktop_and_installer() {
+    python3 - \
+        "$REPO_ROOT/crates/arc-node/src/main.rs" \
+        "$REPO_ROOT/desktop/src-tauri/src/node_manager.rs" \
+        "$INSTALLER" <<'PY'
+import re
+import sys
+
+main_rs_path, node_manager_path, installer_path = sys.argv[1:]
+with open(main_rs_path, encoding="utf-8") as handle:
+    main_rs = handle.read()
+with open(node_manager_path, encoding="utf-8") as handle:
+    node_manager = handle.read()
+with open(installer_path, encoding="utf-8") as handle:
+    installer = handle.read()
+
+cli_struct = re.search(r"struct\s+Cli\s*\{(.*?)^\}", main_rs, re.MULTILINE | re.DOTALL)
+if not cli_struct or "no_model_autodiscovery: bool" not in cli_struct.group(1):
+    raise SystemExit("struct Cli is missing no_model_autodiscovery: bool")
+conflict_block = re.search(
+    r"conflicts_with_all\s*=\s*\[(.*?)\]\s*\)\]\s*no_model_autodiscovery:\s*bool",
+    cli_struct.group(1),
+    re.DOTALL,
+)
+if not conflict_block:
+    raise SystemExit("no_model_autodiscovery is missing conflicts_with_all block")
+for conflict_field in ("native_inference_runtime", "native_inference_artifact"):
+    if f'"{conflict_field}"' not in conflict_block.group(1):
+        raise SystemExit(
+            f"no_model_autodiscovery conflicts_with_all is missing {conflict_field}"
+        )
+policy_fn = re.search(
+    r"fn\s+validate_model_discovery_policy\s*\((.*?)\n\}",
+    main_rs,
+    re.DOTALL,
+)
+if not policy_fn:
+    raise SystemExit("main.rs is missing validate_model_discovery_policy")
+for policy_expr in ("!cli.native_inference_runtime", "cli.native_inference_artifact.is_none()"):
+    if policy_expr not in policy_fn.group(1):
+        raise SystemExit(f"validate_model_discovery_policy is missing {policy_expr}")
+if "fn should_auto_discover_model(" not in main_rs:
+    raise SystemExit("main.rs is missing checked helper should_auto_discover_model")
+if "if should_auto_discover_model(&cli)?" not in main_rs:
+    raise SystemExit("run_arc_node does not gate auto-discovery on should_auto_discover_model(&cli)?")
+if "fn resolve_community_networking(" not in main_rs:
+    raise SystemExit("main.rs is missing checked helper resolve_community_networking")
+
+if not re.search(
+    r'const\s+REQUIRED_OBSERVER_ISOLATION_FLAGS:\s*&\[&str\]\s*=\s*&\[\s*"--no-community",\s*"--no-model-autodiscovery",?\s*\];',
+    node_manager,
+):
+    raise SystemExit("node_manager.rs is missing REQUIRED_OBSERVER_ISOLATION_FLAGS")
+if not re.search(
+    r'const\s+INHERITED_UNMANAGED_NODE_ENV_VARS:\s*&\[&str\]\s*=\s*&\[\s*"ARC_COMMUNITY_RPC_URLS",\s*"ARC_MODEL_URL",?\s*\];',
+    node_manager,
+):
+    raise SystemExit("node_manager.rs is missing INHERITED_UNMANAGED_NODE_ENV_VARS")
+if "scrub_managed_node_env(cmd);" not in node_manager:
+    raise SystemExit("node_manager.rs does not call scrub_managed_node_env(cmd)")
+if "crate::bounded_probe::run_bounded_stdout_command(" not in node_manager:
+    raise SystemExit("node_manager.rs must run --help probes through bounded_probe::run_bounded_stdout_command")
+
+for literal in (
+    "OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION=0.8.29",
+    'version_compare "$VERSION" "$OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION"',
+    "NODE_ARGS+=(--community-mode --no-model-autodiscovery)",
+    "unset ARC_COMMUNITY_RPC_URLS ARC_MODEL_URL",
+):
+    if literal not in installer:
+        raise SystemExit(f"install.sh is missing observer isolation invariant: {literal}")
+if "binary_supports_cli_flag" in installer:
+    raise SystemExit("install.sh must not probe --help via an unbounded Bash subprocess")
+PY
+}
+
 run_test 'desktop release pins and nominal_ram_gb boundaries match install.sh' desktop_pin_and_nominal_ram_parity_contract
 run_test 'root CLI subcommand and preflight privilege contract matches arc-node source' cli_subcommand_contract_binds_root_community_shard_worker_without_operator_prefix
+run_test 'observer isolation CLI contract matches arc-node, desktop, and install.sh' observer_isolation_cli_contract_matches_node_desktop_and_installer
 run_test 'explicit shard mode succeeds end-to-end with early qualification helpers defined' explicit_shard_mode_succeeds_end_to_end_with_early_qualification_helpers
 run_test 'three-cycle updater migrates pre-shard whole worker on cycle 2 and no-ops on cycle 3' three_cycle_updater_reconciles_legacy_whole_worker_and_stamps_running_installer
 run_test 'version upgrade stamps running installer SHA-256 instead of replacement asset' upgrade_stamps_running_installer_not_replacement_until_next_cycle
 run_test 'observer and explicit full worker modes persist across updates' observer_and_explicit_full_modes_persist_across_updates
+run_test 'observer model auto-discovery guard renders, reconciles, and fails closed when missing' observer_model_autodiscovery_guard_renders_reconciles_and_fails_closed_when_missing
 run_test 'ineligible model/RAM/pressure/layers fall back in auto and fail before stop in explicit shard' ineligible_preflight_and_memory_auto_fallback_vs_explicit_shard_fail_closed
 run_test 'validated managed full-worker service RSS qualifies migration without stopping old node first' reclaimable_own_full_worker_rss_allows_migration_without_stopping_first
 run_test 'unmanaged, manual, inactive, wrong-UID, wrong-binary, and wrong-data-dir RSS is never credited' unmanaged_manual_and_foreign_worker_rss_is_never_credited

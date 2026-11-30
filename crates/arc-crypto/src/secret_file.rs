@@ -1845,6 +1845,12 @@ pub fn publish_desktop_worker_quiescence_response(
     data_dir: &Path,
     response: DesktopWorkerQuiescenceResponse,
 ) -> io::Result<()> {
+    if response.pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worker quiescence response has invalid pid",
+        ));
+    }
     let (_, path) = worker_quiescence_paths(data_dir)?;
     let status = match response.status {
         DesktopWorkerQuiescenceStatus::Quiesced => "quiesced",
@@ -1901,6 +1907,12 @@ pub fn read_desktop_worker_quiescence_response(
     let pid = worker_quiescence_field(&mut lines, "pid=")?
         .parse::<u32>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid worker quiescence pid"))?;
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker quiescence response has invalid pid",
+        ));
+    }
     let receipt_nonce =
         worker_quiescence_hex32(worker_quiescence_field(&mut lines, "nonce=")?, "nonce")?;
     let request_id = worker_quiescence_hex32(
@@ -1923,15 +1935,17 @@ pub fn read_desktop_worker_quiescence_response(
     let active_jobs = worker_quiescence_field(&mut lines, "active_jobs=")?
         .parse::<u64>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid active_jobs"))?;
-    if lines.next().is_some()
-        || pid != expected_pid
-        || !worker_quiescence_eq(&receipt_nonce, expected_nonce)
-        || !worker_quiescence_eq(&request_id, expected_request_id)
-    {
+    if lines.next().is_some() {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "worker quiescence response failed exact identity checks",
+            io::ErrorKind::InvalidData,
+            "worker quiescence response contains trailing fields",
         ));
+    }
+    let pid_matches = pid == expected_pid;
+    let nonce_matches = worker_quiescence_eq(&receipt_nonce, expected_nonce);
+    let request_id_matches = worker_quiescence_eq(&request_id, expected_request_id);
+    if !(pid_matches && nonce_matches && request_id_matches) {
+        return Ok(None);
     }
     Ok(Some(DesktopWorkerQuiescenceResponse {
         pid,
@@ -2650,28 +2664,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn desktop_worker_quiescence_control_is_separate_authenticated_and_request_bound() {
-        let dir = TestDir::new("worker-quiescence-control");
+    fn quiescence_test_dir(label: &str) -> (TestDir, PathBuf, PathBuf) {
+        let dir = TestDir::new(label);
         let data_dir = dir.0.join("data");
         secure_private_directory_tree(&data_dir).unwrap();
         let control_dir = data_dir.join(DESKTOP_SHUTDOWN_CONTROL_DIR_NAME);
         secure_private_directory_tree(&control_dir).unwrap();
-        let token = [0x31; 32];
-        let nonce = [0x42; 32];
-        let request_id = [0x53; 32];
-        let request = DesktopWorkerQuiescenceRequest {
-            pid: std::process::id(),
-            receipt_nonce: nonce,
+        (dir, data_dir, control_dir)
+    }
+
+    fn quiescence_request_fixture(
+        pid: u32,
+        receipt_nonce: [u8; 32],
+        request_id: [u8; 32],
+        action: DesktopWorkerQuiescenceAction,
+    ) -> DesktopWorkerQuiescenceRequest {
+        DesktopWorkerQuiescenceRequest {
+            pid,
+            receipt_nonce,
             request_id,
-            action: DesktopWorkerQuiescenceAction::Quiesce,
+            action,
             timeout_ms: 5_000,
             lease_deadline_unix_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64
-                + 5_000,
-        };
+                + 10_000,
+        }
+    }
+
+    fn distinct_nonzero_pid(pid: u32) -> u32 {
+        pid.checked_add(1).unwrap_or(1)
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_control_is_separate_authenticated_and_request_bound() {
+        let (_dir, data_dir, _) = quiescence_test_dir("worker-quiescence-control");
+        let token = [0x31; 32];
+        let nonce = [0x42; 32];
+        let request_id = [0x53; 32];
+        let request = quiescence_request_fixture(
+            std::process::id(),
+            nonce,
+            request_id,
+            DesktopWorkerQuiescenceAction::Quiesce,
+        );
 
         assert!(publish_desktop_worker_quiescence_request(&data_dir, &token, request).unwrap());
         assert!(!publish_desktop_worker_quiescence_request(&data_dir, &token, request).unwrap());
@@ -2709,14 +2746,503 @@ mod tests {
             .unwrap(),
             Some(response)
         );
-        assert!(
+        assert_eq!(
             read_desktop_worker_quiescence_response(
                 &data_dir,
                 std::process::id(),
                 &nonce,
                 &[0x99; 32],
             )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_sequential_requests_wait_for_exact_reply() {
+        let (_dir, data_dir, _) = quiescence_test_dir("worker-quiescence-sequential");
+        let pid = std::process::id();
+        let token = [0x31; 32];
+        let nonce = [0x42; 32];
+        let first_request_id = [0x51; 32];
+        let second_request_id = [0x52; 32];
+
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            None
+        );
+
+        let first_quiesce = quiescence_request_fixture(
+            pid,
+            nonce,
+            first_request_id,
+            DesktopWorkerQuiescenceAction::Quiesce,
+        );
+        assert!(
+            publish_desktop_worker_quiescence_request(&data_dir, &token, first_quiesce).unwrap()
+        );
+        assert_eq!(
+            take_desktop_worker_quiescence_request(&data_dir, pid, &token, &nonce).unwrap(),
+            Some(first_quiesce)
+        );
+        let first_quiesced = DesktopWorkerQuiescenceResponse {
+            pid,
+            receipt_nonce: nonce,
+            request_id: first_request_id,
+            status: DesktopWorkerQuiescenceStatus::Quiesced,
+            active_jobs: 0,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, first_quiesced).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            Some(first_quiesced)
+        );
+
+        let first_resume = quiescence_request_fixture(
+            pid,
+            nonce,
+            first_request_id,
+            DesktopWorkerQuiescenceAction::Resume,
+        );
+        assert!(
+            publish_desktop_worker_quiescence_request(&data_dir, &token, first_resume).unwrap()
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            Some(first_quiesced)
+        );
+        assert_eq!(
+            take_desktop_worker_quiescence_request(&data_dir, pid, &token, &nonce).unwrap(),
+            Some(first_resume)
+        );
+        let first_resumed = DesktopWorkerQuiescenceResponse {
+            pid,
+            receipt_nonce: nonce,
+            request_id: first_request_id,
+            status: DesktopWorkerQuiescenceStatus::Resumed,
+            active_jobs: 0,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, first_resumed).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            Some(first_resumed)
+        );
+
+        let second_quiesce = quiescence_request_fixture(
+            pid,
+            nonce,
+            second_request_id,
+            DesktopWorkerQuiescenceAction::Quiesce,
+        );
+        assert!(
+            publish_desktop_worker_quiescence_request(&data_dir, &token, second_quiesce).unwrap()
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            Some(first_resumed)
+        );
+        assert_eq!(
+            take_desktop_worker_quiescence_request(&data_dir, pid, &token, &nonce).unwrap(),
+            Some(second_quiesce)
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            None
+        );
+
+        let second_resume = quiescence_request_fixture(
+            pid,
+            nonce,
+            second_request_id,
+            DesktopWorkerQuiescenceAction::Resume,
+        );
+        assert!(
+            publish_desktop_worker_quiescence_request(&data_dir, &token, second_resume).unwrap()
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            None
+        );
+
+        let second_quiesced = DesktopWorkerQuiescenceResponse {
+            pid,
+            receipt_nonce: nonce,
+            request_id: second_request_id,
+            status: DesktopWorkerQuiescenceStatus::Quiesced,
+            active_jobs: 0,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, second_quiesced).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            Some(second_quiesced)
+        );
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &first_request_id)
+                .unwrap(),
+            None
+        );
+
+        assert_eq!(
+            take_desktop_worker_quiescence_request(&data_dir, pid, &token, &nonce).unwrap(),
+            Some(second_resume)
+        );
+        let second_resumed = DesktopWorkerQuiescenceResponse {
+            pid,
+            receipt_nonce: nonce,
+            request_id: second_request_id,
+            status: DesktopWorkerQuiescenceStatus::Resumed,
+            active_jobs: 2,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, second_resumed).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &second_request_id)
+                .unwrap(),
+            Some(second_resumed)
+        );
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_stale_lifecycle_identity_is_pending_and_preserves_receipt() {
+        let (dir, token, executable, genesis) =
+            shutdown_fixture("worker-quiescence-stale-lifecycle");
+        let arm = arm_desktop_shutdown_receipt(&dir.0, &token, &executable, &genesis).unwrap();
+        let current_pid = std::process::id();
+        let old_pid = distinct_nonzero_pid(current_pid);
+        let current_nonce = arm.nonce;
+        let mut old_nonce = current_nonce;
+        old_nonce[0] ^= 0xff;
+        let current_request_id = [0x61; 32];
+        let old_request_id = [0x62; 32];
+        let response_path = dir
+            .0
+            .join(DESKTOP_SHUTDOWN_CONTROL_DIR_NAME)
+            .join(DESKTOP_WORKER_QUIESCENCE_RESPONSE_FILE_NAME);
+
+        let stale_identities = [
+            (old_pid, current_nonce, current_request_id),
+            (current_pid, old_nonce, current_request_id),
+            (current_pid, current_nonce, old_request_id),
+            (old_pid, old_nonce, old_request_id),
+        ];
+        for (stale_pid, stale_nonce, stale_request_id) in stale_identities {
+            for status in [
+                DesktopWorkerQuiescenceStatus::Quiesced,
+                DesktopWorkerQuiescenceStatus::Resumed,
+            ] {
+                let stale = DesktopWorkerQuiescenceResponse {
+                    pid: stale_pid,
+                    receipt_nonce: stale_nonce,
+                    request_id: stale_request_id,
+                    status,
+                    active_jobs: 0,
+                };
+                publish_desktop_worker_quiescence_response(&dir.0, stale).unwrap();
+                assert_eq!(
+                    read_desktop_worker_quiescence_response(
+                        &dir.0,
+                        current_pid,
+                        &current_nonce,
+                        &current_request_id,
+                    )
+                    .unwrap(),
+                    None
+                );
+                assert!(response_path.is_file());
+                assert_eq!(
+                    read_desktop_worker_quiescence_response(
+                        &dir.0,
+                        stale_pid,
+                        &stale_nonce,
+                        &stale_request_id,
+                    )
+                    .unwrap(),
+                    Some(stale)
+                );
+            }
+        }
+
+        assert!(
+            validate_desktop_shutdown_receipt(&dir.0, &token, &arm.nonce, &executable, &genesis)
+                .unwrap()
+        );
+        assert_eq!(
+            desktop_shutdown_lifecycle_state(&dir.0).unwrap(),
+            DesktopShutdownLifecycleState::Armed
+        );
+
+        for (status, active_jobs) in [
+            (DesktopWorkerQuiescenceStatus::Busy, 3),
+            (DesktopWorkerQuiescenceStatus::Unsupported, 0),
+            (DesktopWorkerQuiescenceStatus::Error, 1),
+            (DesktopWorkerQuiescenceStatus::Quiesced, 0),
+            (DesktopWorkerQuiescenceStatus::Resumed, 0),
+        ] {
+            let exact = DesktopWorkerQuiescenceResponse {
+                pid: current_pid,
+                receipt_nonce: current_nonce,
+                request_id: current_request_id,
+                status,
+                active_jobs,
+            };
+            publish_desktop_worker_quiescence_response(&dir.0, exact).unwrap();
+            assert_eq!(
+                read_desktop_worker_quiescence_response(
+                    &dir.0,
+                    current_pid,
+                    &current_nonce,
+                    &current_request_id,
+                )
+                .unwrap(),
+                Some(exact)
+            );
+            for (wrong_pid, wrong_nonce, wrong_request_id) in stale_identities {
+                assert_eq!(
+                    read_desktop_worker_quiescence_response(
+                        &dir.0,
+                        wrong_pid,
+                        &wrong_nonce,
+                        &wrong_request_id,
+                    )
+                    .unwrap(),
+                    None
+                );
+            }
+        }
+
+        assert!(
+            validate_desktop_shutdown_receipt(&dir.0, &token, &arm.nonce, &executable, &genesis)
+                .unwrap()
+        );
+        assert_eq!(
+            desktop_shutdown_lifecycle_state(&dir.0).unwrap(),
+            DesktopShutdownLifecycleState::Armed
+        );
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_malformed_trailing_and_oversized_responses_fail_closed() {
+        let (_dir, data_dir, control_dir) = quiescence_test_dir("worker-quiescence-malformed");
+        let response_path = control_dir.join(DESKTOP_WORKER_QUIESCENCE_RESPONSE_FILE_NAME);
+        let expected_pid = std::process::id();
+        let other_pid = distinct_nonzero_pid(expected_pid);
+        let expected_nonce = [0x71; 32];
+        let other_nonce = [0x72; 32];
+        let expected_request_id = [0x73; 32];
+        let other_request_id = [0x74; 32];
+        let expected_nonce_hex = hex::encode(expected_nonce);
+        let other_nonce_hex = hex::encode(other_nonce);
+        let expected_request_hex = hex::encode(expected_request_id);
+        let other_request_hex = hex::encode(other_request_id);
+
+        let zero_pid_error = publish_desktop_worker_quiescence_response(
+            &data_dir,
+            DesktopWorkerQuiescenceResponse {
+                pid: 0,
+                receipt_nonce: expected_nonce,
+                request_id: expected_request_id,
+                status: DesktopWorkerQuiescenceStatus::Quiesced,
+                active_jobs: 0,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(zero_pid_error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!response_path.exists());
+
+        let exact_valid = format!(
+            "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={expected_pid}\nnonce={expected_nonce_hex}\nrequest_id={expected_request_hex}\nstatus=quiesced\nactive_jobs=0\n"
+        );
+        let stale_valid = format!(
+            "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+        );
+        let oversized_len = DESKTOP_WORKER_QUIESCENCE_MAX_BYTES as usize + 1;
+        let mut oversized = stale_valid.as_bytes().to_vec();
+        oversized.resize(oversized_len, b'a');
+
+        let invalid_payloads: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            format!(
+                "arc.desktop.worker-quiescence-response.v2\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid=not-a-pid\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid=0\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce=abcd\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id=zzzz\nstatus=resumed\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=draining\nactive_jobs=0\n"
+            )
+            .into_bytes(),
+            format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={other_pid}\nnonce={other_nonce_hex}\nrequest_id={other_request_hex}\nstatus=resumed\nactive_jobs=many\n"
+            )
+            .into_bytes(),
+            format!("{exact_valid}extra=1\n").into_bytes(),
+            format!("{stale_valid}extra=1\n").into_bytes(),
+            format!("{stale_valid}\n").into_bytes(),
+            vec![0xff, 0xfe, 0xfd],
+            oversized,
+        ];
+
+        for payload in invalid_payloads {
+            durably_replace_private(&response_path, &payload).unwrap();
+            let error = read_desktop_worker_quiescence_response(
+                &data_dir,
+                expected_pid,
+                &expected_nonce,
+                &expected_request_id,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+
+        let exact = DesktopWorkerQuiescenceResponse {
+            pid: expected_pid,
+            receipt_nonce: expected_nonce,
+            request_id: expected_request_id,
+            status: DesktopWorkerQuiescenceStatus::Quiesced,
+            active_jobs: 0,
+        };
+        publish_desktop_worker_quiescence_response(&data_dir, exact).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(
+                &data_dir,
+                expected_pid,
+                &expected_nonce,
+                &expected_request_id,
+            )
+            .unwrap(),
+            Some(exact)
+        );
+    }
+
+    #[test]
+    fn desktop_worker_quiescence_non_regular_response_path_fails_closed() {
+        let (_dir, data_dir, control_dir) = quiescence_test_dir("worker-quiescence-non-regular");
+        let response_path = control_dir.join(DESKTOP_WORKER_QUIESCENCE_RESPONSE_FILE_NAME);
+        let pid = std::process::id();
+        let nonce = [0x81; 32];
+        let request_id = [0x82; 32];
+
+        std::fs::create_dir(&response_path).unwrap();
+        assert!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id).is_err()
+        );
+        std::fs::remove_dir(&response_path).unwrap();
+
+        #[cfg(windows)]
+        {
+            let stale_pid = distinct_nonzero_pid(pid);
+            let stale_nonce = hex::encode([0x83; 32]);
+            let stale_request_id = hex::encode([0x84; 32]);
+            let stale_payload = format!(
+                "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={stale_pid}\nnonce={stale_nonce}\nrequest_id={stale_request_id}\nstatus=resumed\nactive_jobs=0\n"
+            );
+            std::fs::write(&response_path, stale_payload.as_bytes()).unwrap();
+            let error =
+                read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id)
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_worker_quiescence_unix_unsafe_response_file_and_directory_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let (dir, data_dir, control_dir) = quiescence_test_dir("worker-quiescence-unix-unsafe");
+        let response_path = control_dir.join(DESKTOP_WORKER_QUIESCENCE_RESPONSE_FILE_NAME);
+        let pid = std::process::id();
+        let nonce = [0x91; 32];
+        let request_id = [0x92; 32];
+        let stale = DesktopWorkerQuiescenceResponse {
+            pid: distinct_nonzero_pid(pid),
+            receipt_nonce: [0x93; 32],
+            request_id: [0x94; 32],
+            status: DesktopWorkerQuiescenceStatus::Resumed,
+            active_jobs: 0,
+        };
+
+        publish_desktop_worker_quiescence_response(&data_dir, stale).unwrap();
+        std::fs::set_permissions(&response_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mode_error =
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id)
+                .unwrap_err();
+        assert_eq!(mode_error.kind(), io::ErrorKind::PermissionDenied);
+
+        std::fs::set_permissions(&response_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id).unwrap(),
+            None
+        );
+
+        std::fs::set_permissions(&control_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let dir_error =
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id)
+                .unwrap_err();
+        assert_eq!(dir_error.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&control_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::fs::remove_file(&response_path).unwrap();
+        let external_target = dir.0.join("external-response");
+        let external_payload = format!(
+            "{DESKTOP_WORKER_QUIESCENCE_RESPONSE_SCHEMA}\npid={pid}\nnonce={}\nrequest_id={}\nstatus=quiesced\nactive_jobs=0\n",
+            hex::encode(nonce),
+            hex::encode(request_id),
+        );
+        durably_replace_private(&external_target, external_payload.as_bytes()).unwrap();
+        symlink(&external_target, &response_path).unwrap();
+
+        assert!(
+            read_desktop_worker_quiescence_response(&data_dir, pid, &nonce, &request_id).is_err()
+        );
+        assert!(
+            read_desktop_worker_quiescence_response(
+                &data_dir,
+                stale.pid,
+                &stale.receipt_nonce,
+                &stale.request_id,
+            )
             .is_err()
+        );
+        assert!(
+            std::fs::symlink_metadata(&response_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(&external_target).unwrap(),
+            external_payload.as_bytes()
         );
     }
 

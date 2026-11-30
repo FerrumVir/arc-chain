@@ -77,22 +77,22 @@ asset, and verifies all downloads with that release's `SHA256SUMS`. It does not
 walk backward through old tags: an incomplete release fails closed.
 
 Public v0.7.10 and v0.7.11 were desktop-only releases. The protected v0.8.0
-tag has no published assets; v0.8.27 is the current published update under
+tag has no published assets; v0.8.28 is the current published update under
 `desktop-update-existing-validators-v1`, while validators remain on v0.8.26. The
 commands below are release-shape examples, not a claim that GitHub's current
 `latest` release can install every platform today.
 
-The v0.8.27 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
+The v0.8.28 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.27/install.sh
-ARC_INSTALL_SHA256=3ff9c530ad3585a5916d84098fd05984b0d454355a3751dba8a05df54b5b3c22
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.28/install.sh
+ARC_INSTALL_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.27
+bash install.sh --version 0.8.28
 ```
 
 Without `--model`, the managed service launches observer/router mode with
@@ -192,14 +192,14 @@ ARC_COORDINATOR=http://127.0.0.1:9944 bash scripts/arc-verify.sh --latest
 
 **I want to join the network as a community node:**
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.27/install.sh
-ARC_INSTALL_SHA256=3ff9c530ad3585a5916d84098fd05984b0d454355a3751dba8a05df54b5b3c22
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.28/install.sh
+ARC_INSTALL_SHA256=7cb3d716172c0b31900cdf4d113c19c94ae70b3336161490941b6c0a49de5747
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.27
+bash install.sh --version 0.8.28
 ```
 
 **I want to reproduce the factual benchmark:**

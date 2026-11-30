@@ -188,8 +188,9 @@ the unit tests (`scripts/ci_check.sh:219-242`), so it is heavy too.
   (`main.rs:128-139`). Pass `--no-community` to be sure (`main.rs:568-580`).
 - Any stake-0 node started without `--model` (stake 0 is the default) looks
   for the pinned model, about 4 GB, in a few standard paths and loads it if
-  found (`main.rs:4807-4818`, `7058-7059`). Pass an explicit small test model,
-  or run where none exists.
+  found (`main.rs:4807-4818`, `7058-7059`), unless `--no-model-autodiscovery`
+  is passed. Pass `--no-model-autodiscovery` for explicit model-free observer
+  runs, pass an explicit small test model, or run where none exists.
 - `--community` also downloads that model when none is on disk
   (`main.rs:7063-7065`).
 - Do not run `make join`, `make inference`, `make inference-node`,
@@ -385,6 +386,11 @@ pre-spawn port and transient process-creation failures under the existing bounde
 backoff, preserving its launch plan and lifecycle lease. Pending shutdown
 receipts still require authenticated observer recovery; ownership, identity,
 durability and cleanup failures remain fail-closed.
+Worker quiescence response reads treat a valid reply for another process,
+receipt nonce, or request as pending. Only an exact identity match can return a
+reply; private-file validation, schema and size checks still fail closed before
+identity matching. Existing quiesce and resume deadlines remain bounded, and
+the reader never deletes a response or changes a shutdown receipt.
 All desktop update schedules use the `UpdateDeadline` wrapper for wall-clock
 deadlines and callback identity. Native ticks recover suspended startup,
 periodic, failed-check, install and shutdown-reconciliation waits exactly once.
@@ -393,8 +399,17 @@ Disabling, disposing or replacing a schedule invalidates its queued callbacks.
 Focused regressions and a reference-model check exercise stale delivery,
 same-clock replacement and callbacks scheduling successors without a browser
 or node. A source check prevents controller timers bypassing the wrapper.
-The desktop derives partial-worker mode from existing compute consent and typed
-release pins, preserving managed identity and update rollback. The release pins
+The desktop derives partial-worker mode from saved compute settings and typed
+release pins, preserving managed identity and update rollback. Eligible existing
+installations without a saved choice default to enabled; the obsolete legacy
+upgrade question no longer gates activation. Explicit opt-outs remain off.
+Startup queues saved worker models for owned asynchronous verification on every
+launch. Saving enrollment does not mark a model verified; an interrupted first
+preparation is requeued after restart. A valid legacy model candidate remains
+on disk until the selected model path is durably saved, so cancellation does
+not lose the candidate. Failed activation persistence keeps worker launch and
+promotion blocked while bounded reconciliation retries the settings save.
+The release pins
 Singapore's verified coordinator identity, recovered domain and canonical model.
 Eligible desktop workers use partial shards; explicit compute opt-outs and
 unresolved shutdown recovery retain observer mode. An absent pin preserves the
@@ -410,9 +425,18 @@ newer lifecycle action cancels a pending launch. Settings writers release the
 store guard before waiting for the node. Interrupted shutdown retains the child,
 shutdown control and lifecycle ownership until a later stop completes. A ready,
 consenting installation remains on the bounded reconciliation schedule so a
-running observer can resume compute after recovery or model restoration. These
+running observer can resume compute after recovery or model restoration.
+Inactive installations also retain bounded monitoring without downloading or
+starting compute; a later enrollment or resource change can resume preparation.
+Home-relative legacy model paths expand only in the launch configuration and
+preflight, preserving saved model selections. These
 checks preserve a manually stopped node and use an already verified cached model
 without requiring download conditions.
+Native ExitRequested, tray Quit and window close without a tray use the per-app
+shutdown boundary. Repeated requests share one drain; stop failures retain the
+owned child and recovery fences for retry. An idle unproven receipt remains
+armed when the app exits and is never reported as a clean acknowledgement.
+The updater remains responsible for draining before its Tauri restart request.
 The rollout manifest's optional `gateway.community_sharding` boolean adds the
 exact shard routes and coordinator flag only when enabled. Disabled rendering
 preserves the sealed gateway bytes. Metadata and public requests are capped at
@@ -614,8 +638,8 @@ request-success evidence.
 
 ## Releases and versions
 
-The checked-in candidate is 0.8.28; the published release remains
-0.8.27. v0.8.27 ships under `desktop-update-existing-validators-v1`, while
+The checked-in candidate is 0.8.29; the published release is 0.8.28.
+v0.8.28 ships under `desktop-update-existing-validators-v1`, while
 validators remain on v0.8.26. The headless installer defaults `--worker-mode`
 to `auto`. With a model it qualifies the pinned community partial-shard mode
 through the node's offline `community-shard-worker --check-only` command. The
@@ -654,6 +678,55 @@ service state it cannot restore. Health verification remains mandatory when a se
 run; staging files for a positively identified stopped service is reported as
 staged, never as serving inference.
 
+The unpublished v0.8.29 installer adds default compute enrollment when no
+explicit model is supplied. It verifies a reusable canonical artifact or
+prepares the pinned download before the service transaction, then repeats
+memory and shard admission checks. Failed automatic admission stays observer
+and never selects a full-model fallback. `--observer-only` and
+`--enable-compute` persist the compute choice, with strict boolean parsing;
+pending model preparation is reconsidered by same-version updater runs.
+These source changes still require native release qualification and live
+adoption evidence. They do not provide a remote command for offline clients.
+
+Observer model-discovery and inherited-environment isolation (unpublished
+v0.8.29 source follow-up): `arc-node` exposes `--no-model-autodiscovery` gated
+by `should_auto_discover_model` and `validate_model_discovery_policy`, rejecting
+conflicting compute, model-loading, shard, tokenizer, and auto-download flags
+(`--community`, `--model`, `--full-integer-worker`, `--community-shard-worker`,
+`--community-shard-coordinator`, `--tokenizer-only`, `--shard-range`,
+`--shard-start`, `--shard-end`, `--auto-shard-join`,
+`--native-inference-runtime`, `--native-inference-artifact`) at parse and
+validation time while preserving standalone stake-0, `--community`, and
+activation-only `--native-inference-activation` defaults;
+`resolve_community_networking` keeps `--no-community` disabled even when
+`--community-rpc-url` values are present. Managed desktop launches
+(`desktop/src-tauri/src/node_manager.rs`) scrub inherited
+`ARC_COMMUNITY_RPC_URLS` and `ARC_MODEL_URL`; ordinary observer launches
+(explicit observer, opt-out, sub-16 GB RAM, missing/unreadable model) require
+and pass both `--no-community` and `--no-model-autodiscovery` and fail closed
+when the binary lacks either flag without adding observer probes to worker
+modes. Desktop `--help` probing runs off Tokio through bounded process-tree
+supervision (`desktop/src-tauri/src/bounded_probe.rs`: null stdin, discarded
+stderr, stdout-only 256 KiB / 5 s bounds, Unix dedicated process-group kill
+before reaping and Windows suspended startup into a kill-on-close Job Object,
+single-threaded `PeekNamedPipe` polling and explicit teardown-failure reporting)
+and caches parsed CLI flag
+tokens once per exact canonical executable identity only after a clean exit `0`
+(transient spawn, non-zero, timeout, overflow, and teardown failures are never
+cached). Captured older-binary durability recovery (`recovery_launch`) remains a
+separate typed compatibility path that passes whichever isolation flags the
+captured executable supports, scrubs those environment variables, and logs a
+warning naming any residual legacy limitation until recovery completes and
+`arc-node` is updated. Headless `install.sh` observer installs enforce the
+authenticated release version floor
+(`OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION=0.8.29`) before entering the
+install transaction without executing an unbounded Bash `--help` probe, render
+`--community-mode --no-model-autodiscovery` with the six `--community-rpc-url`
+relay origins, scrub `ARC_COMMUNITY_RPC_URLS` and `ARC_MODEL_URL` in
+`run-arc-node` for all modes, keep pinned older releases (`< 0.8.29`) working
+with `--model`, and reconcile pre-guard observer or pre-scrub `full`/`shard`
+runners on same-version `--update-only`.
+
 The macOS bundle sealer reads the release version from the repository Tauri
 configuration and rejects mismatched app identity or version before modifying
 packages. Archive and DMG verification use the same captured version. Its
@@ -674,13 +747,13 @@ Other packaging commands remain single-attempt.
   (0.8.20 at 8949910b).
 - List tags by date with `git for-each-ref --sort=-creatordate refs/tags`. An
   older pre-release tag sorts above v0.8.x under version sort.
-- `CHANGELOG.md` is newest first. Its v0.8.28 entry is a release-preparation
-  snapshot dated 2026-11-28 and makes no publication or fleet-activation claim.
+- `CHANGELOG.md` is newest first. Its v0.8.29 entry is a release-preparation
+  snapshot dated 2026-11-29 and makes no publication or fleet-activation claim.
 - `.github/workflows/release.yml` runs on a `v*.*.*` tag push or a manual
   dispatch (lines 8-12). The current procedures are
   `scripts/release/EXISTING-CHAIN-UPDATE.md` and `scripts/recovery/README.md`.
-- The doc contract test pins the published version at 0.8.27 and the candidate
-  at 0.8.28, pins the exact published installer digest, requires the
+- The doc contract test pins the published version at 0.8.28 and the candidate
+  at 0.8.29, pins the exact published installer digest, requires the
   `desktop-update-existing-validators-v1` release profile, and keeps the actual
   validator baseline at v0.8.26. Active install links change only after
   immutable publication is verified; historical version observations remain

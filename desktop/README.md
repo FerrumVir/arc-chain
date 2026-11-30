@@ -12,6 +12,12 @@ installer, or Linux package without a terminal.
 > plus rollout evidence before presenting a build as released, deployed,
 > synced, or reward-producing.
 
+The unpublished v0.8.29 source removes the repeat legacy-upgrade compute
+question. Eligible existing installations without a saved choice enroll
+automatically; explicit opt-outs remain off. Model verification, managed
+shutdown recovery and resource admission still precede worker execution.
+Native release qualification and live rollout evidence remain required.
+
 ## What's inside
 
 ```
@@ -160,7 +166,15 @@ The tests run against the Vite preview server (`npm run build && npm run preview
 
 The React layer never talks to the node directly. Every bit of state flows
 through typed Tauri commands, so mocking is trivial (used for browser dev and
-every Playwright test).
+every Playwright test). Managed launches scrub inherited
+`ARC_COMMUNITY_RPC_URLS` and `ARC_MODEL_URL`; ordinary observer launches
+(opt-out, sub-16 GB RAM, missing/unreadable model, or observer role) verify via
+a bounded process-tree `--help` probe (cached per exact canonical executable
+identity only after a clean exit) that `arc-node` supports both `--no-community`
+and `--no-model-autodiscovery`, pass both flags, and fail closed otherwise,
+while captured older-binary durability recovery retains supported flags, scrubs
+those environment variables, and logs any residual legacy limitation until
+recovery finishes and `arc-node` is updated.
 
 ### State persistence
 

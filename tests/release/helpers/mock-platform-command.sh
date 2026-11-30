@@ -20,6 +20,38 @@ case "$command_name" in
         printf '              total        used        free\n'
         printf 'Mem:             16           1          15\n'
         ;;
+    df)
+        if [ "${MOCK_DF_FAIL:-false}" = true ]; then
+            exit 1
+        fi
+        printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+        printf 'mockfs 104857600 1048576 %s 1%% /\n' "${MOCK_DF_AVAIL_KIB:-20971520}"
+        ;;
+    sha256sum)
+        if [ "${MOCK_TINY_CANONICAL_MODEL:-false}" = true ] \
+            && [ "$#" -eq 1 ] && [ -f "$1" ] && [ ! -L "$1" ]; then
+            tiny_header="$(sed -n '1p' "$1" 2>/dev/null || true)"
+            case "$tiny_header" in
+                ARC_MOCK_CANONICAL_SHARD_MODEL_V1)
+                    printf '08a5566d61d7cb6b420c3e4387a39e0078e1f2fe5f055f3a03887385304d4bfa  %s\n' "$1"
+                    exit 0
+                    ;;
+                ARC_MOCK_MODEL_WRONG_HASH_V1)
+                    printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  %s\n' "$1"
+                    exit 0
+                    ;;
+            esac
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+            /usr/bin/sha256sum "$@"
+        elif [ -x /bin/sha256sum ]; then
+            /bin/sha256sum "$@"
+        elif [ -x /usr/bin/shasum ]; then
+            /usr/bin/shasum -a 256 "$@"
+        else
+            exit 127
+        fi
+        ;;
     sysctl)
         printf '%s\n' "${MOCK_SYSCTL_MEMSIZE:-17179869184}"
         ;;
@@ -91,6 +123,37 @@ case "$command_name" in
         ;;
     stat)
         last_argument="${!#}"
+        if [ -n "${MOCK_MODEL_PATH_MATCH:-}" ] \
+            && [ "$last_argument" = "$MOCK_MODEL_PATH_MATCH" ]; then
+            case " $* " in
+                *' %u '*)
+                    printf '%s\n' "${MOCK_MODEL_PATH_UID:-99999}"
+                    exit 0
+                    ;;
+            esac
+        fi
+        if [ "${MOCK_TINY_CANONICAL_MODEL:-false}" = true ] \
+            && [ -f "$last_argument" ] && [ ! -L "$last_argument" ]; then
+            case " $* " in
+                *' -c %s '*|*' -f %z '*)
+                    tiny_header="$(sed -n '1p' "$last_argument" 2>/dev/null || true)"
+                    case "$tiny_header" in
+                        ARC_MOCK_CANONICAL_SHARD_MODEL_V1|ARC_MOCK_MODEL_WRONG_HASH_V1)
+                            printf '4081004224\n'
+                            exit 0
+                            ;;
+                        ARC_MOCK_MODEL_PARTIAL_BYTES=*)
+                            printf '%s\n' "${tiny_header#ARC_MOCK_MODEL_PARTIAL_BYTES=}"
+                            exit 0
+                            ;;
+                        ARC_MOCK_MODEL_WRONG_SIZE_BYTES=*)
+                            printf '%s\n' "${tiny_header#ARC_MOCK_MODEL_WRONG_SIZE_BYTES=}"
+                            exit 0
+                            ;;
+                    esac
+                    ;;
+            esac
+        fi
         if [ "${MOCK_ROOT_OWNED_ANCESTORS:-false}" = true ] && [ -n "${MOCK_ROOT_OWNED_PREFIX:-}" ]; then
             case "${MOCK_ROOT_OWNED_PREFIX}/" in
                 "${last_argument%/}/"*)

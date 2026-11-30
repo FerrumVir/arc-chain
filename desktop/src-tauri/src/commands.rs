@@ -33,8 +33,12 @@ pub async fn detect_hardware() -> CmdResult<HardwareInfo> {
 }
 
 #[tauri::command]
-pub async fn generate_identity(state: State<'_, AppState>) -> CmdResult<IdentityPublic> {
-    require_settings_owner(&state).await?;
+pub async fn generate_identity(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<IdentityPublic> {
+    require_settings_owner_with_closing(&state, crate::app_shutdown::is_shutdown_active(&app))
+        .await?;
     let mut store = state.store.lock().await;
     let dir = state.data_dir.lock().await.clone();
     generate_identity_if_missing(&mut store, &dir)
@@ -152,10 +156,12 @@ mod identity_generation_tests {
 
 #[tauri::command]
 pub async fn import_identity(
+    app: AppHandle,
     state: State<'_, AppState>,
     phrase: String,
 ) -> CmdResult<IdentityPublic> {
-    require_settings_owner(&state).await?;
+    require_settings_owner_with_closing(&state, crate::app_shutdown::is_shutdown_active(&app))
+        .await?;
     state.cancel_startup_retry();
     identity::validate_bip39(&phrase)?;
     let id = identity::derive(&phrase)?;
@@ -200,7 +206,8 @@ pub async fn complete_onboarding(
     state: State<'_, AppState>,
     config: NodeConfig,
 ) -> CmdResult<()> {
-    require_settings_owner(&state).await?;
+    require_settings_owner_with_closing(&state, crate::app_shutdown::is_shutdown_active(&app))
+        .await?;
     let mut config = config;
     if takes_setup_core_default(&config) {
         let logical_cores = tokio::task::spawn_blocking(|| cached_hardware().cpu_cores)
@@ -246,13 +253,14 @@ async fn save_webview_config(
     config: NodeConfig,
     save: ConfigSave,
 ) -> CmdResult<()> {
-    require_settings_owner(state).await?;
-    let auto_start;
+    require_settings_owner_with_closing(state, crate::app_shutdown::is_shutdown_active(app))
+        .await?;
+    let (auto_start, saved_config);
     {
         let mut store = state.store.lock().await;
         apply_webview_config_save(&mut store, config, save);
-        auto_start = store
-            .config
+        saved_config = store.config.clone();
+        auto_start = saved_config
             .as_ref()
             .is_some_and(|config| config.auto_start);
         let dir = state.data_dir.lock().await.clone();
@@ -260,6 +268,18 @@ async fn save_webview_config(
     }
     if !auto_start {
         state.cancel_startup_retry();
+    }
+    if save == ConfigSave::Onboarding {
+        global_model_verification().cancel_current();
+        if let Some(saved) = saved_config.as_ref() {
+            recover_startup_activation_persist_block_after_explicit_save(
+                global_model_verification(),
+                saved,
+                &paths::home_dir(),
+            );
+        }
+    } else if !auto_start {
+        global_model_verification().cancel_current();
     }
     let autostart = app.autolaunch();
     let current = autostart.is_enabled().unwrap_or(false);
@@ -360,8 +380,12 @@ pub async fn load_data_migration_notice(
 }
 
 #[tauri::command]
-pub async fn dismiss_data_migration_notice(state: State<'_, AppState>) -> CmdResult<()> {
-    require_settings_owner(&state).await?;
+pub async fn dismiss_data_migration_notice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<()> {
+    require_settings_owner_with_closing(&state, crate::app_shutdown::is_shutdown_active(&app))
+        .await?;
     let mut store = state.store.lock().await;
     store.data_migration_notice = None;
     let dir = state.data_dir.lock().await.clone();
@@ -377,8 +401,12 @@ pub async fn load_previous_install_notice(
 }
 
 #[tauri::command]
-pub async fn dismiss_previous_install_notice(state: State<'_, AppState>) -> CmdResult<()> {
-    require_settings_owner(&state).await?;
+pub async fn dismiss_previous_install_notice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<()> {
+    require_settings_owner_with_closing(&state, crate::app_shutdown::is_shutdown_active(&app))
+        .await?;
     let mut store = state.store.lock().await;
     store.previous_install_notice = None;
     let dir = state.data_dir.lock().await.clone();
@@ -443,6 +471,16 @@ impl StartTransaction {
     }
 }
 
+pub(crate) fn ensure_launch_permitted(
+    cancel_watch: &tokio::sync::watch::Receiver<()>,
+    closing_block: Option<String>,
+) -> Result<(), StartupFailure> {
+    if let Some(reason) = closing_block {
+        return Err(StartupFailure::Terminal(reason));
+    }
+    ensure_launch_not_superseded(cancel_watch)
+}
+
 fn ensure_launch_not_superseded(
     cancel_watch: &tokio::sync::watch::Receiver<()>,
 ) -> Result<(), StartupFailure> {
@@ -454,9 +492,10 @@ fn ensure_launch_not_superseded(
     Ok(())
 }
 
-async fn with_current_launch_config<T, F, Fut>(
+pub(crate) async fn with_current_launch_config_checked<T, F, Fut>(
     store: &tokio::sync::Mutex<crate::store::Store>,
     cancel_watch: &tokio::sync::watch::Receiver<()>,
+    closing_block: impl FnOnce() -> Option<String>,
     locked_data_dir: &str,
     expected_address: &str,
     launch: F,
@@ -466,7 +505,7 @@ where
     Fut: std::future::Future<Output = Result<T, StartupFailure>>,
 {
     let store_guard = store.lock().await;
-    ensure_launch_not_superseded(cancel_watch)?;
+    ensure_launch_permitted(cancel_watch, closing_block())?;
     let current_address = store_guard
         .identity
         .as_ref()
@@ -487,12 +526,39 @@ where
     result
 }
 
+#[cfg(test)]
+async fn with_current_launch_config<T, F, Fut>(
+    store: &tokio::sync::Mutex<crate::store::Store>,
+    cancel_watch: &tokio::sync::watch::Receiver<()>,
+    locked_data_dir: &str,
+    expected_address: &str,
+    launch: F,
+) -> Result<T, StartupFailure>
+where
+    F: FnOnce(NodeConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<T, StartupFailure>>,
+{
+    with_current_launch_config_checked(
+        store,
+        cancel_watch,
+        || None,
+        locked_data_dir,
+        expected_address,
+        launch,
+    )
+    .await
+}
+
 async fn start_node_transaction(
     app: &AppHandle,
     state: &AppState,
     transaction: StartTransaction,
     cancel_watch: tokio::sync::watch::Receiver<()>,
 ) -> Result<(), StartupFailure> {
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )?;
     require_start_fence(state, transaction.fence_access()).await?;
     let start_after_recovery = transaction.starts_current_node();
     let (config, mut recovery_phrase, persisted_address) = {
@@ -513,7 +579,10 @@ async fn start_node_transaction(
     let resources = resolve_testnet_resources(app);
     {
         let mut node = state.node.lock().await;
-        ensure_launch_not_superseded(&cancel_watch)?;
+        ensure_launch_permitted(
+            &cancel_watch,
+            crate::app_shutdown::launch_block_for_app(app),
+        )?;
         node.refuse_start_during_update()?;
         if node.requires_completed_stop_before_start() {
             if let Err(error) = node.stop().await {
@@ -529,6 +598,10 @@ async fn start_node_transaction(
         }
         node.require_no_pending_crash_recovery().map_err(map_err)?;
     }
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )?;
     let lock_data_dir = config.data_dir.clone();
     let lifecycle_lock = tokio::task::spawn_blocking(move || {
         crate::node_manager::acquire_managed_lifecycle_lock(&lock_data_dir)
@@ -542,6 +615,10 @@ async fn start_node_transaction(
         if !start_after_recovery {
             return Ok(());
         }
+        ensure_launch_permitted(
+            &cancel_watch,
+            crate::app_shutdown::launch_block_for_app(app),
+        )?;
         ensure_binary_inner_classified(app).await?;
     }
     let app_data_dir = state.data_dir.lock().await.clone();
@@ -554,12 +631,14 @@ async fn start_node_transaction(
         let node_ref = &mut *node;
         let validator_keyfile_ref = &validator_keyfile;
         let resources_ref = &resources;
-        return with_current_launch_config(
+        return with_current_launch_config_checked(
             &state.store,
             &cancel_watch,
+            || crate::app_shutdown::launch_block_for_app(app),
             &config.data_dir,
             &persisted_address,
             |launch_config| async move {
+                let launch_config = effective_launch_config_for_pending_verification(launch_config);
                 node_ref
                     .start(
                         &launch_config,
@@ -575,10 +654,19 @@ async fn start_node_transaction(
         .await;
     }
     let mut node = state.node.lock().await;
-    ensure_launch_not_superseded(&cancel_watch)?;
-    node.start(&config, &validator_keyfile, &resources, lifecycle_lock)
-        .await
-        .map_err(map_err)?;
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )?;
+    let recovery_config = effective_launch_config_for_pending_verification(config.clone());
+    node.start(
+        &recovery_config,
+        &validator_keyfile,
+        &resources,
+        lifecycle_lock,
+    )
+    .await
+    .map_err(map_err)?;
 
     node.stop()
         .await
@@ -588,7 +676,10 @@ async fn start_node_transaction(
     if !start_after_recovery {
         return Ok(());
     }
-    ensure_launch_not_superseded(&cancel_watch)?;
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )?;
 
     let lock_data_dir = config.data_dir.clone();
     let lifecycle_lock = tokio::task::spawn_blocking(move || {
@@ -603,17 +694,23 @@ async fn start_node_transaction(
                 .into(),
         );
     }
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )?;
     ensure_binary_inner_classified(app).await?;
     let mut node = state.node.lock().await;
     let node_ref = &mut *node;
     let validator_keyfile_ref = &validator_keyfile;
     let resources_ref = &resources;
-    with_current_launch_config(
+    with_current_launch_config_checked(
         &state.store,
         &cancel_watch,
+        || crate::app_shutdown::launch_block_for_app(app),
         &config.data_dir,
         &persisted_address,
         |launch_config| async move {
+            let launch_config = effective_launch_config_for_pending_verification(launch_config);
             node_ref
                 .start(
                     &launch_config,
@@ -630,6 +727,7 @@ async fn start_node_transaction(
 }
 
 pub async fn start_node_inner(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    crate::app_shutdown::ensure_not_shutting_down(app)?;
     state.cancel_startup_retry();
     let cancel_watch = state.startup_retry_cancel.subscribe();
     require_start_fence(state, StartAccess::Ordinary).await?;
@@ -643,6 +741,9 @@ pub(crate) async fn autostart_node_inner(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<(), StartupFailure> {
+    if let Some(reason) = crate::app_shutdown::launch_block_for_app(app) {
+        return Err(StartupFailure::Terminal(reason));
+    }
     let cancel_watch = state.startup_retry_cancel.subscribe();
     {
         let store = state.store.lock().await;
@@ -664,6 +765,7 @@ pub(crate) async fn recover_managed_shutdown_inner(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<(), String> {
+    crate::app_shutdown::ensure_not_shutting_down(app)?;
     let cancel_watch = state.startup_retry_cancel.subscribe();
     start_node_transaction(
         app,
@@ -675,9 +777,17 @@ pub(crate) async fn recover_managed_shutdown_inner(
     .map_err(|failure| paths::redact_home_text(&failure.to_string()))
 }
 
-async fn require_settings_owner(state: &AppState) -> Result<(), String> {
+pub(crate) async fn require_settings_owner_with_closing(
+    state: &AppState,
+    closing: bool,
+) -> Result<(), String> {
     let fence = state.data_migration_error.lock().await;
-    crate::start_fence::check_settings_write(fence.as_ref(), crate::desktop_instance::closing())
+    crate::start_fence::check_settings_write(fence.as_ref(), closing)
+}
+
+#[cfg(test)]
+async fn require_settings_owner(state: &AppState) -> Result<(), String> {
+    require_settings_owner_with_closing(state, false).await
 }
 
 async fn require_start_fence(state: &AppState, access: StartAccess) -> Result<(), String> {
@@ -722,9 +832,76 @@ pub(crate) async fn stop_node_inner(state: &AppState) -> CmdResult<()> {
         return Err(crate::start_fence::ALREADY_OPEN.into());
     }
     state.cancel_startup_retry();
+    global_model_verification().cancel_active_and_drain().await;
     let mut node = state.node.lock().await;
     state.cancel_startup_retry();
+    global_model_verification().cancel_active_and_drain().await;
     node.stop().await.map_err(map_err)
+}
+
+pub(crate) async fn stop_node_for_app_shutdown(
+    state: &AppState,
+) -> Result<crate::app_shutdown::ManagedNodeStopOutcome, crate::app_shutdown::ShutdownStopError> {
+    use crate::app_shutdown::{ManagedNodeStopOutcome, ShutdownStopError};
+
+    state.cancel_startup_retry();
+    global_model_verification().cancel_active_and_drain().await;
+    if state.another_desktop_owns_node().await {
+        return Ok(ManagedNodeStopOutcome::SkippedOtherDesktopOwner);
+    }
+    let mut node = state.node.lock().await;
+    state.cancel_startup_retry();
+    global_model_verification().cancel_active_and_drain().await;
+    if state.another_desktop_owns_node().await {
+        return Ok(ManagedNodeStopOutcome::SkippedOtherDesktopOwner);
+    }
+    let was_running = node.is_running();
+    if !was_running && node.refuse_start_during_update().is_err() {
+        return Ok(ManagedNodeStopOutcome::PreservedUpdaterFence);
+    }
+    match node.stop().await {
+        Ok(()) => Ok(ManagedNodeStopOutcome::StoppedCleanly),
+        Err(error) => {
+            let child_still_running = node.is_running();
+            let requires_completed_stop = node.requires_completed_stop_before_start();
+            if !was_running
+                && !child_still_running
+                && error
+                    .chain()
+                    .any(|cause| cause.is::<crate::node_manager::ManagedLifecycleContention>())
+            {
+                return Ok(ManagedNodeStopOutcome::SkippedOtherDesktopOwner);
+            }
+            let detail = map_err(&error);
+            if !was_running
+                && !child_still_running
+                && !requires_completed_stop
+                && crate::node_manager::is_managed_durability_recovery_required(&error)
+            {
+                crate::node_manager::push_log(
+                    &node.logs,
+                    "warn",
+                    format!(
+                        "ARC quit with no running managed node while an unproven shutdown receipt remains armed; no clean acknowledgement was claimed and the recovery fence was preserved: {detail}"
+                    ),
+                )
+                .await;
+                return Ok(ManagedNodeStopOutcome::AlreadyIdleWithUnprovenReceipt { detail });
+            }
+            crate::node_manager::push_log(
+                &node.logs,
+                "error",
+                format!(
+                    "ARC quit could not prove a clean managed-node shutdown (child_still_running={child_still_running}): {detail}"
+                ),
+            )
+            .await;
+            Err(ShutdownStopError {
+                detail,
+                child_still_running,
+            })
+        }
+    }
 }
 
 async fn current_autostart_allowed(state: &AppState) -> bool {
@@ -743,18 +920,37 @@ async fn current_autostart_allowed(state: &AppState) -> bool {
 }
 
 #[tauri::command]
-pub async fn prepare_update_relaunch(state: State<'_, AppState>) -> CmdResult<()> {
+pub async fn prepare_update_relaunch(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     refuse_update_from_wrong_location()?;
+    crate::app_shutdown::ensure_not_shutting_down(&app)?;
     let boundary = app_update_boundary(&state).await?;
-    prepare_update_relaunch_inner(&state, boundary).await
+    prepare_update_relaunch_with_shutdown(&state, boundary, || {
+        crate::app_shutdown::launch_block_for_app(&app)
+    })
+    .await
 }
 
+#[cfg(test)]
 pub(crate) async fn prepare_update_relaunch_inner(
     state: &AppState,
     boundary: AppUpdateBoundary,
 ) -> CmdResult<()> {
+    prepare_update_relaunch_with_shutdown(state, boundary, || None).await
+}
+
+pub(crate) async fn prepare_update_relaunch_with_shutdown(
+    state: &AppState,
+    boundary: AppUpdateBoundary,
+    closing_block: impl Fn() -> Option<String>,
+) -> CmdResult<()> {
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
     let (result, suspended_token, fence_held, node_idle) = {
         let mut node = state.node.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
         let mut suspended_token = if boundary == AppUpdateBoundary::Ordinary {
             state.suspend_startup_retry_for_update()
         } else {
@@ -777,7 +973,10 @@ pub(crate) async fn prepare_update_relaunch_inner(
         (result, suspended_token, fence_held, node_idle)
     };
     if let Some(token) = suspended_token.filter(|_| result.is_err() && !fence_held) {
-        let autostart_allowed = node_idle && current_autostart_allowed(state).await;
+        let autostart_allowed = node_idle
+            && closing_block().is_none()
+            && current_autostart_allowed(state).await
+            && closing_block().is_none();
         state.restore_suspended_startup_retry_token(token, autostart_allowed);
     }
     result
@@ -786,27 +985,66 @@ pub(crate) async fn prepare_update_relaunch_inner(
 
 #[tauri::command]
 pub async fn try_prepare_auto_update_relaunch(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> CmdResult<crate::auto_update::PrepareResult> {
     refuse_update_from_wrong_location()?;
+    if let Some(reason) = crate::app_shutdown::launch_block_for_app(&app) {
+        return Ok(crate::auto_update::PrepareResult::busy(reason, 0));
+    }
     let boundary = app_update_boundary(&state).await?;
-    try_prepare_auto_update_relaunch_inner(&state, boundary).await
+    try_prepare_auto_update_relaunch_with_shutdown(&state, boundary, || {
+        crate::app_shutdown::launch_block_for_app(&app)
+    })
+    .await
 }
 
+#[cfg(test)]
 pub(crate) async fn try_prepare_auto_update_relaunch_inner(
     state: &AppState,
     boundary: AppUpdateBoundary,
 ) -> CmdResult<crate::auto_update::PrepareResult> {
-    let can_install = update_install_policy().await?.can_install;
-    try_prepare_auto_update_relaunch_with_policy(state, boundary, can_install).await
+    try_prepare_auto_update_relaunch_with_shutdown(state, boundary, || None).await
 }
 
+async fn try_prepare_auto_update_relaunch_with_shutdown(
+    state: &AppState,
+    boundary: AppUpdateBoundary,
+    closing_block: impl Fn() -> Option<String>,
+) -> CmdResult<crate::auto_update::PrepareResult> {
+    if let Some(reason) = closing_block() {
+        return Ok(crate::auto_update::PrepareResult::busy(reason, 0));
+    }
+    let can_install = update_install_policy().await?.can_install;
+    try_prepare_auto_update_relaunch_with_policy_and_shutdown(
+        state,
+        boundary,
+        can_install,
+        closing_block,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn try_prepare_auto_update_relaunch_with_policy(
     state: &AppState,
     boundary: AppUpdateBoundary,
     can_install: bool,
 ) -> CmdResult<crate::auto_update::PrepareResult> {
+    try_prepare_auto_update_relaunch_with_policy_and_shutdown(state, boundary, can_install, || None)
+        .await
+}
+
+pub(crate) async fn try_prepare_auto_update_relaunch_with_policy_and_shutdown(
+    state: &AppState,
+    boundary: AppUpdateBoundary,
+    can_install: bool,
+    closing_block: impl Fn() -> Option<String>,
+) -> CmdResult<crate::auto_update::PrepareResult> {
     use crate::auto_update::{PrepareResult, RequestFence};
+    if let Some(reason) = closing_block() {
+        return Ok(PrepareResult::busy(reason, 0));
+    }
     if !can_install {
         return Ok(PrepareResult::busy(
             "This installation is updated by its package manager",
@@ -814,6 +1052,9 @@ async fn try_prepare_auto_update_relaunch_with_policy(
         ));
     }
     let mut held = state.auto_update_requests.lock().await;
+    if let Some(reason) = closing_block() {
+        return Ok(PrepareResult::busy(reason, 0));
+    }
     if held.is_some() {
         return Ok(PrepareResult::busy(
             "An update preparation is already pending",
@@ -830,6 +1071,9 @@ async fn try_prepare_auto_update_relaunch_with_policy(
             return Ok(PrepareResult::busy("Automatic installation is disabled", 0));
         }
     }
+    if let Some(reason) = closing_block() {
+        return Ok(PrepareResult::busy(reason, 0));
+    }
     let Some(fence) =
         RequestFence::try_acquire(&state.community_inference_write, &state.wallet_write)
     else {
@@ -841,11 +1085,14 @@ async fn try_prepare_auto_update_relaunch_with_policy(
     *held = Some(fence);
     let Ok(mut node) = state.node.try_lock() else {
         *held = None;
-        return Ok(PrepareResult::busy(
-            "A node lifecycle operation is in progress",
-            0,
-        ));
+        let reason = closing_block()
+            .unwrap_or_else(|| "A node lifecycle operation is in progress".to_owned());
+        return Ok(PrepareResult::busy(reason, 0));
     };
+    if let Some(reason) = closing_block() {
+        *held = None;
+        return Ok(PrepareResult::busy(reason, 0));
+    }
     if boundary == AppUpdateBoundary::Fenced || node.ordinary_update_boundary_is_fenced() {
         let prepared = node.prepare_fenced_update_relaunch();
         if prepared.is_ok() {
@@ -876,6 +1123,10 @@ async fn try_prepare_auto_update_relaunch_with_policy(
             };
             idle_startup_retry_generation = Some(generation);
         }
+    }
+    if let Some(reason) = closing_block() {
+        *held = None;
+        return Ok(PrepareResult::busy(reason, 0));
     }
     let result = node.prepare_auto_update_relaunch().await;
     match &result {
@@ -911,13 +1162,32 @@ async fn try_prepare_auto_update_relaunch_with_policy(
 }
 
 #[tauri::command]
-pub async fn begin_update_handoff(state: State<'_, AppState>) -> CmdResult<()> {
-    begin_update_handoff_inner(&state).await
+pub async fn begin_update_handoff(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    crate::app_shutdown::ensure_not_shutting_down(&app)?;
+    begin_update_handoff_with_shutdown(&state, || crate::app_shutdown::launch_block_for_app(&app))
+        .await
 }
 
+#[cfg(test)]
 pub(crate) async fn begin_update_handoff_inner(state: &AppState) -> CmdResult<()> {
+    begin_update_handoff_with_shutdown(state, || None).await
+}
+
+pub(crate) async fn begin_update_handoff_with_shutdown(
+    state: &AppState,
+    closing_block: impl Fn() -> Option<String>,
+) -> CmdResult<()> {
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
     let _requests = state.auto_update_requests.lock().await;
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
     let mut node = state.node.lock().await;
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
     node.begin_update_handoff()
         .map_err(|error| format!("could not commit the native updater handoff: {error}"))?;
     state.commit_update_handoff_startup_retry();
@@ -925,20 +1195,42 @@ pub(crate) async fn begin_update_handoff_inner(state: &AppState) -> CmdResult<()
 }
 
 #[tauri::command]
-pub async fn abort_update_relaunch(state: State<'_, AppState>) -> CmdResult<()> {
-    abort_update_relaunch_inner(&state).await
+pub async fn abort_update_relaunch(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    crate::app_shutdown::ensure_not_shutting_down(&app)?;
+    abort_update_relaunch_with_shutdown(&state, || crate::app_shutdown::launch_block_for_app(&app))
+        .await
 }
 
+#[cfg(test)]
 pub(crate) async fn abort_update_relaunch_inner(state: &AppState) -> CmdResult<()> {
+    abort_update_relaunch_with_shutdown(state, || None).await
+}
+
+pub(crate) async fn abort_update_relaunch_with_shutdown(
+    state: &AppState,
+    closing_block: impl Fn() -> Option<String>,
+) -> CmdResult<()> {
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
     let mut requests = state.auto_update_requests.lock().await;
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
     let node_idle = {
         let mut node = state.node.lock().await;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
         node.abort_update_relaunch().await.map_err(|error| {
             format!("could not safely abort the update and restore the prior node state: {error}")
         })?;
         node.is_idle_for_startup_retry()
     };
-    let autostart_allowed = node_idle && current_autostart_allowed(state).await;
+    let autostart_allowed = node_idle
+        && closing_block().is_none()
+        && current_autostart_allowed(state).await
+        && closing_block().is_none();
     state.restore_suspended_startup_retry(autostart_allowed);
     *requests = None;
     Ok(())
@@ -946,11 +1238,13 @@ pub(crate) async fn abort_update_relaunch_inner(state: &AppState) -> CmdResult<(
 
 #[tauri::command]
 pub async fn restart_node(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    crate::app_shutdown::ensure_not_shutting_down(&app)?;
     require_data_migration_ready(&state).await?;
     restart_node_inner(&app, &state).await
 }
 
 pub(crate) async fn restart_node_inner(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    crate::app_shutdown::ensure_not_shutting_down(app)?;
     state.cancel_startup_retry();
     let cancel_watch = state.startup_retry_cancel.subscribe();
     restart_node_transaction(app, state, cancel_watch, RestartTarget::Any).await
@@ -970,9 +1264,18 @@ async fn restart_node_transaction(
     cancel_watch: tokio::sync::watch::Receiver<()>,
     target: RestartTarget,
 ) -> Result<(), String> {
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )
+    .map_err(|failure| failure.to_string())?;
     require_data_migration_ready(state).await?;
     let mut node = state.node.lock().await;
-    ensure_launch_not_superseded(&cancel_watch).map_err(|failure| failure.to_string())?;
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )
+    .map_err(|failure| failure.to_string())?;
     node.refuse_start_during_update()?;
     let matches = match target {
         RestartTarget::Any => true,
@@ -1019,7 +1322,11 @@ async fn restart_node_transaction(
             .await
             .map_err(|failure| failure.to_string());
     }
-    ensure_launch_not_superseded(&cancel_watch).map_err(|failure| failure.to_string())?;
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )
+    .map_err(|failure| failure.to_string())?;
 
     let lock_data_dir = cfg.data_dir.clone();
     let lifecycle_lock = tokio::task::spawn_blocking(move || {
@@ -1034,18 +1341,25 @@ async fn restart_node_transaction(
         );
     }
 
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(app),
+    )
+    .map_err(|failure| failure.to_string())?;
     ensure_binary_inner(app).await?;
 
     let resources = resolve_testnet_resources(app);
     let node_ref = &mut *node;
     let validator_keyfile_ref = &validator_keyfile;
     let resources_ref = &resources;
-    with_current_launch_config(
+    with_current_launch_config_checked(
         &state.store,
         &cancel_watch,
+        || crate::app_shutdown::launch_block_for_app(app),
         &cfg.data_dir,
         &persisted_address,
         |launch_cfg| async move {
+            let launch_cfg = effective_launch_config_for_pending_verification(launch_cfg);
             node_ref
                 .start(
                     &launch_cfg,
@@ -1074,13 +1388,8 @@ pub(crate) fn compute_contribution_enabled(config: &NodeConfig) -> bool {
         .unwrap_or(config.role == "worker" && config.model_path.is_some())
 }
 
-pub(crate) fn apply_compute_default(
-    store: &mut Store,
-    ram_gb: u64,
-    cores: u32,
-    legacy_pending: bool,
-) -> bool {
-    if store.identity.is_none() || legacy_pending {
+pub(crate) fn apply_compute_default(store: &mut Store, ram_gb: u64, cores: u32) -> bool {
+    if store.identity.is_none() {
         return false;
     }
     let Some(config) = store.config.as_mut() else {
@@ -1170,19 +1479,35 @@ async fn current_config(state: &AppState) -> NodeConfig {
     state.store.lock().await.config.clone().unwrap_or_default()
 }
 
+async fn update_stored_config_with_closing(
+    state: &AppState,
+    closing: bool,
+    update: impl FnOnce(&mut NodeConfig) + Send,
+) -> Result<NodeConfig, String> {
+    require_settings_owner_with_closing(state, closing).await?;
+    let mut store = state.store.lock().await;
+    let previous = store.config.clone();
+    let config = update_stored_config_in(&mut store, update);
+    let dir = state.data_dir.lock().await.clone();
+    if let Err(error) = store.save_to(&dir) {
+        store.config = previous;
+        return Err(map_err(error));
+    }
+    crate::sharing_awake::set_enabled(
+        !closing
+            && config.keep_awake_while_sharing == Some(true)
+            && compute_contribution_enabled(&config),
+    );
+    Ok(config)
+}
+
+#[cfg(test)]
 async fn update_stored_config(
     state: &AppState,
     update: impl FnOnce(&mut NodeConfig) + Send,
 ) -> Result<NodeConfig, String> {
     require_settings_owner(state).await?;
-    let mut store = state.store.lock().await;
-    let config = update_stored_config_in(&mut store, update);
-    let dir = state.data_dir.lock().await.clone();
-    store.save_to(&dir).map_err(map_err)?;
-    crate::sharing_awake::set_enabled(
-        config.keep_awake_while_sharing == Some(true) && compute_contribution_enabled(&config),
-    );
-    Ok(config)
+    update_stored_config_with_closing(state, false, update).await
 }
 
 fn update_stored_config_in(store: &mut Store, update: impl FnOnce(&mut NodeConfig)) -> NodeConfig {
@@ -1192,15 +1517,55 @@ fn update_stored_config_in(store: &mut Store, update: impl FnOnce(&mut NodeConfi
     config
 }
 
-async fn persist_promotion_if_still_consented(
+fn node_config_eq(left: &NodeConfig, right: &NodeConfig) -> bool {
+    let NodeConfig {
+        role,
+        model_path,
+        rpc_port,
+        p2p_port,
+        auto_start,
+        auto_update,
+        auto_install_updates,
+        data_dir,
+        worker_threads,
+        compute_consent,
+        prevent_sleep_during_jobs,
+        keep_awake_while_sharing,
+        compute_default_notice_pending,
+    } = left;
+    role == &right.role
+        && model_path == &right.model_path
+        && rpc_port == &right.rpc_port
+        && p2p_port == &right.p2p_port
+        && auto_start == &right.auto_start
+        && auto_update == &right.auto_update
+        && auto_install_updates == &right.auto_install_updates
+        && data_dir == &right.data_dir
+        && worker_threads == &right.worker_threads
+        && compute_consent == &right.compute_consent
+        && prevent_sleep_during_jobs == &right.prevent_sleep_during_jobs
+        && keep_awake_while_sharing == &right.keep_awake_while_sharing
+        && compute_default_notice_pending == &right.compute_default_notice_pending
+}
+
+async fn persist_promotion_if_still_consented_checked(
     state: &AppState,
+    closing: bool,
+    expected_snapshot: Option<&NodeConfig>,
     model_path: String,
 ) -> Result<Option<NodeConfig>, String> {
-    require_settings_owner(state).await?;
+    require_settings_owner_with_closing(state, closing).await?;
     let mut store = state.store.lock().await;
-    let latest = store.config.clone().unwrap_or_default();
+    let Some(latest) = store.config.as_ref().cloned() else {
+        return Ok(None);
+    };
     if !compute_contribution_enabled(&latest) {
         return Ok(None);
+    }
+    if let Some(expected) = expected_snapshot {
+        if !node_config_eq(expected, &latest) {
+            return Ok(None);
+        }
     }
     let mut promoted = NodeConfig {
         role: "worker".into(),
@@ -1209,10 +1574,21 @@ async fn persist_promotion_if_still_consented(
         ..latest
     };
     preserve_authoritative_data_dir(&mut promoted, store.config.as_ref());
-    store.config = Some(promoted.clone());
+    let previous = store.config.replace(promoted.clone());
     let dir = state.data_dir.lock().await.clone();
-    store.save_to(&dir).map_err(map_err)?;
+    if let Err(error) = store.save_to(&dir) {
+        store.config = previous;
+        return Err(map_err(error));
+    }
     Ok(Some(promoted))
+}
+
+#[cfg(test)]
+async fn persist_promotion_if_still_consented(
+    state: &AppState,
+    model_path: String,
+) -> Result<Option<NodeConfig>, String> {
+    persist_promotion_if_still_consented_checked(state, false, None, model_path).await
 }
 
 fn withdraw_compute_consent(config: &mut NodeConfig) {
@@ -1228,14 +1604,37 @@ pub async fn set_compute_contribution(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> CmdResult<NodeConfig> {
-    require_settings_owner(&state).await?;
+    let closing = crate::app_shutdown::is_shutdown_active(&app);
+    require_settings_owner_with_closing(&state, closing).await?;
     if !enabled {
         crate::sharing_awake::set_enabled(false);
-        let config = update_stored_config(&state, withdraw_compute_consent).await?;
+        global_model_verification().cancel_active_and_drain().await;
+        let config = update_stored_config_with_closing(
+            &state,
+            crate::app_shutdown::is_shutdown_active(&app),
+            withdraw_compute_consent,
+        )
+        .await?;
+        global_model_verification().clear_pending();
+        recover_startup_activation_persist_block_after_explicit_save(
+            global_model_verification(),
+            &config,
+            &paths::home_dir(),
+        );
         reconcile_running_compute(&app, &state, RestartTarget::Compute).await?;
         return Ok(config);
     }
-    update_stored_config(&state, record_explicit_compute_consent).await?;
+    let saved = update_stored_config_with_closing(
+        &state,
+        crate::app_shutdown::is_shutdown_active(&app),
+        record_explicit_compute_consent,
+    )
+    .await?;
+    recover_startup_activation_persist_block_after_explicit_save(
+        global_model_verification(),
+        &saved,
+        &paths::home_dir(),
+    );
     promote_consented_install_inner(&app, &state).await
 }
 
@@ -1247,60 +1646,780 @@ pub async fn promote_consented_install(
     promote_consented_install_inner(&app, &state).await
 }
 
-static PROMOTION_FLIGHT: crate::background_promotion::SingleFlight<Result<NodeConfig, String>> =
-    crate::background_promotion::SingleFlight::new();
+const STARTUP_ACTIVATION_PERSIST_BLOCKED: &str = "Compute activation settings could not be saved yet. Worker execution and model promotion remain paused until settings can be saved durably.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelVerifyOutcome {
+    Verified,
+    Invalid,
+    Cancelled,
+}
+
+struct ModelVerificationState {
+    pending: Option<crate::legacy_upgrade::PendingModelVerification>,
+    startup_activation_persist_blocked: bool,
+    generation: u64,
+    active: usize,
+}
+
+struct VerificationSlotGuard {
+    state: std::sync::Arc<std::sync::Mutex<ModelVerificationState>>,
+}
+
+impl Drop for VerificationSlotGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
+    }
+}
+
+pub(crate) struct VerificationCancelHandle {
+    generation_atomic: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    expected_generation: u64,
+    cancel_watch: tokio::sync::watch::Receiver<()>,
+}
+
+impl VerificationCancelHandle {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.generation_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            != self.expected_generation
+            || self.cancel_watch.has_changed().unwrap_or(true)
+    }
+}
+
+type VerificationJoinHandle = tokio::task::JoinHandle<Result<ModelVerifyOutcome, String>>;
+
+async fn drain_existing_handle(slot: &mut Option<VerificationJoinHandle>) {
+    if let Some(handle) = slot.as_mut() {
+        let _ = handle.await;
+        *slot = None;
+    }
+}
+
+pub(crate) struct ModelVerificationCoordinator {
+    state: std::sync::Arc<std::sync::Mutex<ModelVerificationState>>,
+    generation_atomic: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    active_task: tokio::sync::Mutex<Option<VerificationJoinHandle>>,
+}
+
+impl ModelVerificationCoordinator {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(ModelVerificationState {
+                pending: None,
+                startup_activation_persist_blocked: false,
+                generation: 0,
+                active: 0,
+            })),
+            generation_atomic: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            active_task: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn arm_pending(
+        &self,
+        pending: Option<crate::legacy_upgrade::PendingModelVerification>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.startup_activation_persist_blocked = false;
+        state.pending = pending;
+    }
+
+    pub(crate) fn block_for_startup_activation_persist_failure(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = None;
+        state.startup_activation_persist_blocked = true;
+    }
+
+    pub(crate) fn clear_startup_activation_persist_block_and_arm(
+        &self,
+        pending: Option<crate::legacy_upgrade::PendingModelVerification>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.startup_activation_persist_blocked = false;
+        state.pending = pending;
+    }
+
+    pub(crate) fn is_startup_activation_persist_blocked(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .startup_activation_persist_blocked
+    }
+
+    pub(crate) fn pending(&self) -> Option<crate::legacy_upgrade::PendingModelVerification> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .clone()
+    }
+
+    pub(crate) fn clear_pending(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = None;
+    }
+
+    pub(crate) fn clear_pending_if(
+        &self,
+        expected: &crate::legacy_upgrade::PendingModelVerification,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending.as_ref() == Some(expected) {
+            state.pending = None;
+        }
+    }
+
+    pub(crate) fn blocks_worker_launch_for(&self, config: &NodeConfig) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.startup_activation_persist_blocked {
+            return config.role == "worker" || config.model_path.is_some();
+        }
+        matches!(
+            &state.pending,
+            Some(crate::legacy_upgrade::PendingModelVerification::SavedSelection {
+                configured_model_path,
+                ..
+            }) if config.role == "worker"
+                && config.model_path.as_deref() == Some(configured_model_path.as_str())
+        )
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel_current(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        self.generation_atomic
+            .store(state.generation, std::sync::atomic::Ordering::Release);
+    }
+
+    fn cancel_orphan_preserving_external_cancel(&self, expected_generation: u64) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let externally_cancelled = state.generation != expected_generation;
+        state.generation = state.generation.wrapping_add(1);
+        self.generation_atomic
+            .store(state.generation, std::sync::atomic::Ordering::Release);
+        (!externally_cancelled).then_some(state.generation)
+    }
+
+    pub(crate) async fn cancel_active_and_drain(&self) {
+        self.cancel_current();
+        let mut slot = self.active_task.lock().await;
+        drain_existing_handle(&mut slot).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+
+    pub(crate) async fn run_blocking_verification<F>(
+        &self,
+        cancel_watch: &tokio::sync::watch::Receiver<()>,
+        closing_block: &(impl Fn() -> Option<String> + Sync),
+        work: F,
+    ) -> Result<ModelVerifyOutcome, String>
+    where
+        F: FnOnce(&VerificationCancelHandle) -> Result<ModelVerifyOutcome, String> + Send + 'static,
+    {
+        let mut expected_generation = self.current_generation();
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
+        if cancel_watch.has_changed().unwrap_or(true) {
+            return Ok(ModelVerifyOutcome::Cancelled);
+        }
+        let mut slot = self.active_task.lock().await;
+        if slot.is_some() {
+            let next_expected = self.cancel_orphan_preserving_external_cancel(expected_generation);
+            drain_existing_handle(&mut slot).await;
+            let Some(next) = next_expected else {
+                return Ok(ModelVerifyOutcome::Cancelled);
+            };
+            expected_generation = next;
+        }
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
+        if cancel_watch.has_changed().unwrap_or(true)
+            || self.current_generation() != expected_generation
+        {
+            return Ok(ModelVerifyOutcome::Cancelled);
+        }
+        let guard = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation != expected_generation {
+                return Ok(ModelVerifyOutcome::Cancelled);
+            }
+            state.active += 1;
+            VerificationSlotGuard {
+                state: std::sync::Arc::clone(&self.state),
+            }
+        };
+        let cancel_handle = VerificationCancelHandle {
+            generation_atomic: std::sync::Arc::clone(&self.generation_atomic),
+            expected_generation,
+            cancel_watch: cancel_watch.clone(),
+        };
+        *slot = Some(tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if cancel_handle.is_cancelled() {
+                return Ok(ModelVerifyOutcome::Cancelled);
+            }
+            work(&cancel_handle)
+        }));
+        let joined = slot.as_mut().expect("active verification handle").await;
+        *slot = None;
+        drop(slot);
+        let outcome = joined.map_err(map_err)??;
+        if let Some(reason) = closing_block() {
+            return Err(reason);
+        }
+        if cancel_watch.has_changed().unwrap_or(true)
+            || self.current_generation() != expected_generation
+        {
+            return Ok(ModelVerifyOutcome::Cancelled);
+        }
+        Ok(outcome)
+    }
+}
+
+fn global_model_verification() -> &'static ModelVerificationCoordinator {
+    static VERIFICATION: std::sync::OnceLock<ModelVerificationCoordinator> =
+        std::sync::OnceLock::new();
+    VERIFICATION.get_or_init(ModelVerificationCoordinator::new)
+}
+
+pub(crate) fn arm_startup_model_verification(
+    pending: Option<crate::legacy_upgrade::PendingModelVerification>,
+) {
+    global_model_verification().arm_pending(pending);
+}
+
+pub(crate) fn block_startup_activation_persist_failure() {
+    global_model_verification().block_for_startup_activation_persist_failure();
+}
+
+fn recover_startup_activation_persist_block_after_explicit_save(
+    coordinator: &ModelVerificationCoordinator,
+    saved: &NodeConfig,
+    home: &Path,
+) {
+    if !coordinator.is_startup_activation_persist_blocked() {
+        return;
+    }
+    let pending = if compute_contribution_enabled(saved) && saved.role == "worker" {
+        saved.model_path.as_deref().map(|raw| {
+            crate::legacy_upgrade::PendingModelVerification::SavedSelection {
+                configured_model_path: raw.to_string(),
+                resolved_path: crate::paths::expand_tilde_in(raw, home),
+            }
+        })
+    } else {
+        None
+    };
+    coordinator.clear_startup_activation_persist_block_and_arm(pending);
+}
+
+async fn retry_startup_activation_if_blocked_with(
+    state: &AppState,
+    coordinator: &ModelVerificationCoordinator,
+    home: &Path,
+    ram_gb: u64,
+    logical_cores: u32,
+    closing: bool,
+) -> Result<bool, String> {
+    if !coordinator.is_startup_activation_persist_blocked() {
+        return Ok(false);
+    }
+    require_settings_owner_with_closing(state, closing).await?;
+    let dir = state.data_dir.lock().await.clone();
+    let mut store = state.store.lock().await;
+    let activation = crate::legacy_upgrade::activate_existing_install_at_startup(
+        &mut store,
+        &dir,
+        home,
+        ram_gb,
+        logical_cores,
+    );
+    if let Some(error) = activation.persist_error {
+        coordinator.block_for_startup_activation_persist_failure();
+        return Err(map_err(error));
+    }
+    if let Some(error) = activation.cleanup_error {
+        tracing::warn!(
+            %error,
+            "could not clear obsolete legacy compute question record during activation retry"
+        );
+    }
+    coordinator
+        .clear_startup_activation_persist_block_and_arm(activation.pending_model_verification);
+    Ok(true)
+}
+
+fn effective_launch_config_for_pending_verification_with(
+    config: NodeConfig,
+    coordinator: &ModelVerificationCoordinator,
+) -> NodeConfig {
+    if coordinator.blocks_worker_launch_for(&config) {
+        NodeConfig {
+            role: "observer".into(),
+            model_path: None,
+            ..config
+        }
+    } else {
+        config
+    }
+}
+
+fn effective_launch_config_for_pending_verification(config: NodeConfig) -> NodeConfig {
+    effective_launch_config_for_pending_verification_with(config, global_model_verification())
+}
+
+#[derive(Clone, Debug)]
+struct PromotionFlightResult {
+    config: NodeConfig,
+    outcome: crate::background_promotion::TickOutcome,
+}
+
+static PROMOTION_FLIGHT: crate::background_promotion::SingleFlight<
+    Result<PromotionFlightResult, String>,
+> = crate::background_promotion::SingleFlight::new();
 
 const PROMOTION_INTERRUPTED: &str =
     "Enabling compute contribution was interrupted. Try again; anything already downloaded is kept.";
+
+#[derive(Clone, Debug)]
+enum PendingVerificationDecision {
+    NoPending,
+    KeepVerifiedSelection,
+    RestoredLegacyCandidate(NodeConfig),
+    FallbackToPinnedDownload,
+    SkippedBecauseStateChanged,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FallbackModelResult {
+    Ready(String),
+    Deferred(crate::background_promotion::SkipReason),
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+enum StartupModelPrepOutcome {
+    NoWork,
+    VerifiedSavedSelection,
+    RestoredLegacyCandidate(NodeConfig),
+    PromotedFromFallback(NodeConfig),
+    Deferred(crate::background_promotion::SkipReason),
+    SkippedBecauseStateChanged,
+    Cancelled,
+}
+
+fn verify_pinned_standard_model_cancellable(
+    path: PathBuf,
+    cancel: &VerificationCancelHandle,
+) -> Result<ModelVerifyOutcome, String> {
+    let Some(spec) = tier_spec("standard") else {
+        return Ok(ModelVerifyOutcome::Invalid);
+    };
+    match verify_model_file_cancellable(&path, spec, || cancel.is_cancelled()) {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            tracing::warn!(
+                path = %paths::display_with_home_redacted(&path),
+                %error,
+                "could not verify model file; falling back to verified pinned model"
+            );
+            Ok(ModelVerifyOutcome::Invalid)
+        }
+    }
+}
+
+struct ModelPrepContext<'a> {
+    state: &'a AppState,
+    coordinator: &'a ModelVerificationCoordinator,
+    ram_gb: u64,
+    logical_cores: u32,
+    cancel_watch: &'a tokio::sync::watch::Receiver<()>,
+}
+
+async fn reconcile_pending_model_verification_with<VerifyFn>(
+    ctx: &ModelPrepContext<'_>,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
+    verify_path: VerifyFn,
+) -> Result<PendingVerificationDecision, String>
+where
+    VerifyFn: FnOnce(PathBuf, &VerificationCancelHandle) -> Result<ModelVerifyOutcome, String>
+        + Send
+        + 'static,
+{
+    if ctx.coordinator.is_startup_activation_persist_blocked() {
+        return Err(STARTUP_ACTIVATION_PERSIST_BLOCKED.to_string());
+    }
+    let Some(pending) = ctx.coordinator.pending() else {
+        return Ok(PendingVerificationDecision::NoPending);
+    };
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+        return Ok(PendingVerificationDecision::Cancelled);
+    }
+    let Some(snapshot) = ctx.state.store.lock().await.config.clone() else {
+        ctx.coordinator.clear_pending_if(&pending);
+        return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
+    };
+    if tier_for_ram_gb(ctx.ram_gb) == "none" || !compute_contribution_enabled(&snapshot) {
+        ctx.coordinator.clear_pending_if(&pending);
+        return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
+    }
+    let target_path = match &pending {
+        crate::legacy_upgrade::PendingModelVerification::SavedSelection {
+            configured_model_path,
+            resolved_path,
+        } => {
+            if snapshot.role != "worker"
+                || snapshot.model_path.as_deref() != Some(configured_model_path.as_str())
+            {
+                ctx.coordinator.clear_pending_if(&pending);
+                return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
+            }
+            resolved_path.clone()
+        }
+        crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
+            candidate_path,
+        } => {
+            if snapshot.model_path.is_some() {
+                ctx.coordinator.clear_pending_if(&pending);
+                return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
+            }
+            candidate_path.clone()
+        }
+    };
+
+    let outcome = ctx
+        .coordinator
+        .run_blocking_verification(ctx.cancel_watch, closing_block, move |cancel| {
+            verify_path(target_path, cancel)
+        })
+        .await?;
+    if outcome == ModelVerifyOutcome::Cancelled {
+        return Ok(PendingVerificationDecision::Cancelled);
+    }
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+        return Ok(PendingVerificationDecision::Cancelled);
+    }
+    require_settings_owner_with_closing(ctx.state, closing_block().is_some()).await?;
+    let mut store = ctx.state.store.lock().await;
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+        return Ok(PendingVerificationDecision::Cancelled);
+    }
+    let Some(latest) = store.config.as_ref().cloned() else {
+        ctx.coordinator.clear_pending_if(&pending);
+        return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
+    };
+    if !compute_contribution_enabled(&latest) || !node_config_eq(&snapshot, &latest) {
+        if !compute_contribution_enabled(&latest) {
+            ctx.coordinator.clear_pending_if(&pending);
+        }
+        return Ok(PendingVerificationDecision::SkippedBecauseStateChanged);
+    }
+
+    match (&pending, outcome) {
+        (
+            crate::legacy_upgrade::PendingModelVerification::SavedSelection { .. },
+            ModelVerifyOutcome::Verified,
+        ) => {
+            ctx.coordinator.clear_pending_if(&pending);
+            Ok(PendingVerificationDecision::KeepVerifiedSelection)
+        }
+        (
+            crate::legacy_upgrade::PendingModelVerification::SavedSelection { .. },
+            ModelVerifyOutcome::Invalid,
+        ) => {
+            let mut updated = latest;
+            updated.role = "observer".into();
+            updated.model_path = None;
+            updated.compute_consent = Some(true);
+            if updated.worker_threads.is_none() {
+                updated.worker_threads = Some(default_worker_threads(ctx.logical_cores));
+            }
+            updated.compute_default_notice_pending = true;
+            preserve_authoritative_data_dir(&mut updated, store.config.as_ref());
+            let previous = store.config.replace(updated);
+            let dir = ctx.state.data_dir.lock().await.clone();
+            if let Err(error) = store.save_to(&dir) {
+                store.config = previous;
+                return Err(map_err(error));
+            }
+            ctx.coordinator.clear_pending_if(&pending);
+            Ok(PendingVerificationDecision::FallbackToPinnedDownload)
+        }
+        (
+            crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
+                candidate_path,
+            },
+            ModelVerifyOutcome::Verified,
+        ) => {
+            let mut updated = latest;
+            updated.role = "worker".into();
+            updated.model_path = Some(candidate_path.to_string_lossy().into_owned());
+            updated.compute_consent = Some(true);
+            updated.compute_default_notice_pending = false;
+            preserve_authoritative_data_dir(&mut updated, store.config.as_ref());
+            let previous = store.config.replace(updated.clone());
+            let dir = ctx.state.data_dir.lock().await.clone();
+            if let Err(error) = store.save_to(&dir) {
+                store.config = previous;
+                return Err(map_err(error));
+            }
+            ctx.coordinator.clear_pending_if(&pending);
+            Ok(PendingVerificationDecision::RestoredLegacyCandidate(
+                updated,
+            ))
+        }
+        (
+            crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate { .. },
+            ModelVerifyOutcome::Invalid,
+        ) => {
+            ctx.coordinator.clear_pending_if(&pending);
+            Ok(PendingVerificationDecision::FallbackToPinnedDownload)
+        }
+        (_, ModelVerifyOutcome::Cancelled) => Ok(PendingVerificationDecision::Cancelled),
+    }
+}
+
+async fn reconcile_startup_model_prep_with<VerifyFn, FallbackFn, FallbackFut>(
+    ctx: &ModelPrepContext<'_>,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
+    verify_path: VerifyFn,
+    acquire_fallback_model: FallbackFn,
+) -> Result<StartupModelPrepOutcome, String>
+where
+    VerifyFn: FnOnce(PathBuf, &VerificationCancelHandle) -> Result<ModelVerifyOutcome, String>
+        + Send
+        + 'static,
+    FallbackFn: FnOnce(NodeConfig) -> FallbackFut,
+    FallbackFut: std::future::Future<Output = Result<FallbackModelResult, String>>,
+{
+    if ctx.coordinator.is_startup_activation_persist_blocked() {
+        return Err(STARTUP_ACTIVATION_PERSIST_BLOCKED.to_string());
+    }
+    match reconcile_pending_model_verification_with(ctx, closing_block, verify_path).await? {
+        PendingVerificationDecision::KeepVerifiedSelection => {
+            return Ok(StartupModelPrepOutcome::VerifiedSavedSelection);
+        }
+        PendingVerificationDecision::RestoredLegacyCandidate(promoted) => {
+            return Ok(StartupModelPrepOutcome::RestoredLegacyCandidate(promoted));
+        }
+        PendingVerificationDecision::SkippedBecauseStateChanged => {
+            return Ok(StartupModelPrepOutcome::SkippedBecauseStateChanged);
+        }
+        PendingVerificationDecision::Cancelled => {
+            return Ok(StartupModelPrepOutcome::Cancelled);
+        }
+        PendingVerificationDecision::NoPending
+        | PendingVerificationDecision::FallbackToPinnedDownload => {}
+    }
+
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+        return Ok(StartupModelPrepOutcome::Cancelled);
+    }
+    let config_snapshot = current_config(ctx.state).await;
+    let tier = tier_for_ram_gb(ctx.ram_gb);
+    match promotion_need(&config_snapshot, ctx.ram_gb) {
+        PromotionNeed::NoConsent => return Err(COMPUTE_CONSENT_REQUIRED.to_string()),
+        PromotionNeed::Ineligible => return Err(COMPUTE_INELIGIBLE.to_string()),
+        PromotionNeed::Ready
+            if crate::node_manager::configured_model_unavailable(&config_snapshot).is_none() =>
+        {
+            return Ok(StartupModelPrepOutcome::NoWork);
+        }
+        PromotionNeed::Ready if tier == "none" => return Err(COMPUTE_INELIGIBLE.to_string()),
+        PromotionNeed::Ready | PromotionNeed::Promote => {}
+    }
+
+    let model_path = match acquire_fallback_model(config_snapshot.clone()).await? {
+        FallbackModelResult::Ready(path) => path,
+        FallbackModelResult::Deferred(reason) => {
+            return Ok(StartupModelPrepOutcome::Deferred(reason));
+        }
+        FallbackModelResult::Cancelled => return Ok(StartupModelPrepOutcome::Cancelled),
+    };
+    if let Some(reason) = closing_block() {
+        return Err(reason);
+    }
+    if ctx.cancel_watch.has_changed().unwrap_or(true) {
+        return Ok(StartupModelPrepOutcome::Cancelled);
+    }
+    let Some(promoted) = persist_promotion_if_still_consented_checked(
+        ctx.state,
+        closing_block().is_some(),
+        Some(&config_snapshot),
+        model_path,
+    )
+    .await?
+    else {
+        return Ok(StartupModelPrepOutcome::SkippedBecauseStateChanged);
+    };
+    Ok(StartupModelPrepOutcome::PromotedFromFallback(promoted))
+}
 
 pub(crate) async fn promote_consented_install_inner(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<NodeConfig, String> {
+    promote_consented_install_with_gate(app, state, false).await
+}
+
+async fn promote_consented_install_with_gate(
+    app: &AppHandle,
+    state: &AppState,
+    enforce_background_gate: bool,
+) -> Result<NodeConfig, String> {
     let result = PROMOTION_FLIGHT
         .run_or_join(
-            || promote_consented_install_once(app, state),
+            || promote_consented_install_once_with_gate(app, state, enforce_background_gate),
             || Err(PROMOTION_INTERRUPTED.to_string()),
         )
         .await;
-    let outcome = match &result {
-        Ok(_) => crate::background_promotion::TickOutcome::Promoted,
-        Err(error) => crate::background_promotion::TickOutcome::Failed(error.clone()),
-    };
-    crate::background_promotion::record_outcome(&outcome);
-    result
+    match result {
+        Ok(done) => {
+            crate::background_promotion::record_outcome(&done.outcome);
+            Ok(done.config)
+        }
+        Err(error) => {
+            crate::background_promotion::record_outcome(
+                &crate::background_promotion::TickOutcome::Failed(error.clone()),
+            );
+            Err(error)
+        }
+    }
 }
 
-async fn promote_consented_install_once(
+async fn promote_consented_install_once_with_gate(
     app: &AppHandle,
     state: &AppState,
-) -> Result<NodeConfig, String> {
-    let config = current_config(state).await;
-    let ram_gb = tokio::task::spawn_blocking(|| cached_hardware().ram_gb)
-        .await
-        .map_err(map_err)?;
-    let tier = tier_for_ram_gb(ram_gb);
-    match promotion_need(&config, ram_gb) {
-        PromotionNeed::NoConsent => return Err(COMPUTE_CONSENT_REQUIRED.to_string()),
-        PromotionNeed::Ineligible => return Err(COMPUTE_INELIGIBLE.to_string()),
-        PromotionNeed::Ready
-            if crate::node_manager::configured_model_unavailable(&config).is_none() =>
-        {
-            reconcile_running_compute(app, state, RestartTarget::RunningObserver).await?;
-            return Ok(current_config(state).await);
-        }
-        PromotionNeed::Ready if tier == "none" => return Err(COMPUTE_INELIGIBLE.to_string()),
-        PromotionNeed::Ready | PromotionNeed::Promote => {}
+    enforce_background_gate: bool,
+) -> Result<PromotionFlightResult, String> {
+    crate::app_shutdown::ensure_not_shutting_down(app)?;
+    let (ram_gb, logical_cores) = tokio::task::spawn_blocking(|| {
+        let hw = cached_hardware();
+        (hw.ram_gb, hw.cpu_cores)
+    })
+    .await
+    .map_err(map_err)?;
+    if global_model_verification().is_startup_activation_persist_blocked() {
+        retry_startup_activation_if_blocked_with(
+            state,
+            global_model_verification(),
+            &paths::home_dir(),
+            ram_gb,
+            logical_cores,
+            crate::app_shutdown::is_shutdown_active(app),
+        )
+        .await?;
     }
-    let model_path = match existing_model_for_tier(tier.to_string()).await? {
-        Some(path) => path,
-        None => download_model(app.clone(), tier.to_string()).await?,
+    let tier = tier_for_ram_gb(ram_gb);
+    let cancel_watch = state.startup_retry_cancel.subscribe();
+    let closing_block = || crate::app_shutdown::launch_block_for_app(app);
+    let ctx = ModelPrepContext {
+        state,
+        coordinator: global_model_verification(),
+        ram_gb,
+        logical_cores,
+        cancel_watch: &cancel_watch,
     };
-    let Some(promoted) = persist_promotion_if_still_consented(state, model_path).await? else {
-        return Ok(current_config(state).await);
-    };
-    reconcile_running_compute(app, state, RestartTarget::RunningNode).await?;
-    Ok(promoted)
+    let prep = reconcile_startup_model_prep_with(
+        &ctx,
+        &closing_block,
+        verify_pinned_standard_model_cancellable,
+        |cfg| {
+            let app = app.clone();
+            let cancel_watch = cancel_watch.clone();
+            async move {
+                let closing_inner = || crate::app_shutdown::launch_block_for_app(&app);
+                match existing_model_for_tier_owned(
+                    tier,
+                    global_model_verification(),
+                    &cancel_watch,
+                    &closing_inner,
+                )
+                .await?
+                {
+                    ExistingModelLookup::Found(path) => {
+                        return Ok(FallbackModelResult::Ready(path))
+                    }
+                    ExistingModelLookup::Cancelled => return Ok(FallbackModelResult::Cancelled),
+                    ExistingModelLookup::NotFound => {}
+                }
+                if enforce_background_gate {
+                    let disk_space_needed = background_download_space_needed(tier).await;
+                    if let Some(reason) = startup_promotion_skip_reason(
+                        &cfg,
+                        &crate::background_promotion::SystemConditions,
+                        disk_space_needed,
+                        false,
+                    ) {
+                        tracing::info!(?reason, "default-enabled startup promotion deferred");
+                        return Ok(FallbackModelResult::Deferred(reason));
+                    }
+                }
+                if let Some(reason) = closing_inner() {
+                    return Err(reason);
+                }
+                if cancel_watch.has_changed().unwrap_or(true) {
+                    return Ok(FallbackModelResult::Cancelled);
+                }
+                let downloaded = download_model(app.clone(), tier.to_string()).await?;
+                Ok(FallbackModelResult::Ready(downloaded))
+            }
+        },
+    )
+    .await?;
+
+    match prep {
+        StartupModelPrepOutcome::NoWork | StartupModelPrepOutcome::VerifiedSavedSelection => {
+            reconcile_running_compute(app, state, RestartTarget::RunningObserver).await?;
+            Ok(PromotionFlightResult {
+                config: current_config(state).await,
+                outcome: crate::background_promotion::TickOutcome::Promoted,
+            })
+        }
+        StartupModelPrepOutcome::RestoredLegacyCandidate(promoted)
+        | StartupModelPrepOutcome::PromotedFromFallback(promoted) => {
+            reconcile_running_compute(app, state, RestartTarget::RunningNode).await?;
+            Ok(PromotionFlightResult {
+                config: promoted,
+                outcome: crate::background_promotion::TickOutcome::Promoted,
+            })
+        }
+        StartupModelPrepOutcome::Deferred(reason) => Ok(PromotionFlightResult {
+            config: current_config(state).await,
+            outcome: crate::background_promotion::TickOutcome::Skipped(reason),
+        }),
+        StartupModelPrepOutcome::SkippedBecauseStateChanged => Ok(PromotionFlightResult {
+            config: current_config(state).await,
+            outcome: crate::background_promotion::TickOutcome::Monitoring,
+        }),
+        StartupModelPrepOutcome::Cancelled => Err(PROMOTION_INTERRUPTED.to_string()),
+    }
 }
 
 async fn reconcile_running_compute(
@@ -1346,7 +2465,7 @@ fn needs_promotion(config: &NodeConfig, ram_gb: u64) -> bool {
     )
 }
 
-fn startup_promotion_skip_reason(
+pub(crate) fn startup_promotion_skip_reason(
     config: &NodeConfig,
     conditions: &impl crate::background_promotion::DownloadConditions,
     disk_space_needed: Option<u64>,
@@ -1362,44 +2481,59 @@ fn startup_promotion_skip_reason(
         .map(|needed_bytes| crate::background_promotion::SkipReason::DiskFull { needed_bytes })
 }
 
-async fn cached_model_verified_for_tier(tier: &str) -> bool {
-    existing_model_for_tier(tier.to_string())
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+async fn cached_model_verified_for_tier_owned(
+    app: &AppHandle,
+    state: &AppState,
+    tier: &str,
+) -> bool {
+    let cancel_watch = state.startup_retry_cancel.subscribe();
+    let closing_block = || crate::app_shutdown::launch_block_for_app(app);
+    if let Some(crate::legacy_upgrade::PendingModelVerification::LegacyQuestionCandidate {
+        candidate_path,
+    }) = global_model_verification().pending()
+    {
+        if let Ok(ModelVerifyOutcome::Verified) = global_model_verification()
+            .run_blocking_verification(&cancel_watch, &closing_block, move |cancel| {
+                verify_pinned_standard_model_cancellable(candidate_path, cancel)
+            })
+            .await
+        {
+            return true;
+        }
+    }
+    matches!(
+        existing_model_for_tier_owned(
+            tier,
+            global_model_verification(),
+            &cancel_watch,
+            &closing_block,
+        )
+        .await,
+        Ok(ExistingModelLookup::Found(_))
+    )
 }
 
 pub(crate) async fn promote_consented_install_on_startup(app: &AppHandle, state: &AppState) {
+    if crate::app_shutdown::is_shutdown_active(app)
+        || global_model_verification().is_startup_activation_persist_blocked()
+    {
+        return;
+    }
     let config = current_config(state).await;
     let ram_gb = tokio::task::spawn_blocking(|| cached_hardware().ram_gb)
         .await
         .unwrap_or(0);
     let running_as_observer = state.node.lock().await.running_as_observer();
-    match compute_reconcile_action(&config, ram_gb, running_as_observer) {
-        ComputeReconcileAction::None => return,
-        ComputeReconcileAction::RestartRunningObserver => {}
-        ComputeReconcileAction::PromoteModel => {
-            let tier = tier_for_ram_gb(ram_gb);
-            let disk_space_needed = background_download_space_needed(tier).await;
-            if let Some(reason) = startup_promotion_skip_reason(
-                &config,
-                &crate::background_promotion::SystemConditions,
-                disk_space_needed,
-                false,
-            ) {
-                if !cached_model_verified_for_tier(tier).await {
-                    crate::background_promotion::record_outcome(
-                        &crate::background_promotion::TickOutcome::Skipped(reason),
-                    );
-                    tracing::info!(?reason, "default-enabled startup promotion deferred");
-                    return;
-                }
-            }
+    let has_pending_verification = global_model_verification().pending().is_some();
+    if !has_pending_verification {
+        match compute_reconcile_action(&config, ram_gb, running_as_observer) {
+            ComputeReconcileAction::None => return,
+            ComputeReconcileAction::RestartRunningObserver
+            | ComputeReconcileAction::PromoteModel => {}
         }
     }
-    match promote_consented_install_inner(app, state).await {
-        Ok(_) => tracing::info!("compute contribution enabled: worker mode with a verified model"),
+    match promote_consented_install_with_gate(app, state, true).await {
+        Ok(_) => tracing::info!("compute contribution startup reconciliation finished"),
         Err(error) => {
             tracing::warn!(%error, "could not finish enabling compute contribution; will retry")
         }
@@ -1429,7 +2563,7 @@ fn record_compute_prompt(dir: &Path) -> std::io::Result<bool> {
     )
 }
 
-pub(crate) fn note_compute_question_answered(dir: &Path) {
+fn note_compute_question_answered(dir: &Path) {
     if let Err(error) = record_compute_prompt(dir) {
         tracing::warn!(%error, "could not record that the compute question was already asked");
     }
@@ -1474,15 +2608,21 @@ pub async fn acknowledge_compute_notice(state: State<'_, AppState>) -> CmdResult
 
 #[tauri::command]
 pub async fn set_keep_awake_while_sharing(
+    app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> CmdResult<NodeConfig> {
-    require_settings_owner(&state).await?;
+    let closing = crate::app_shutdown::is_shutdown_active(&app);
+    require_settings_owner_with_closing(&state, closing).await?;
     if !enabled {
         crate::sharing_awake::set_enabled(false);
     }
-    let config =
-        update_stored_config(&state, |c| c.keep_awake_while_sharing = Some(enabled)).await?;
+    let config = update_stored_config_with_closing(
+        &state,
+        crate::app_shutdown::is_shutdown_active(&app),
+        |c| c.keep_awake_while_sharing = Some(enabled),
+    )
+    .await?;
     Ok(config)
 }
 
@@ -1497,22 +2637,42 @@ fn turn_on_compute(config: &mut NodeConfig, logical_cores: u32) {
 }
 
 #[tauri::command]
-pub async fn accept_compute_prompt(state: State<'_, AppState>) -> CmdResult<NodeConfig> {
+pub async fn accept_compute_prompt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<NodeConfig> {
+    require_settings_owner_with_closing(&state, crate::app_shutdown::is_shutdown_active(&app))
+        .await?;
     let logical_cores = tokio::task::spawn_blocking(|| cached_hardware().cpu_cores)
         .await
         .unwrap_or(0);
-    update_stored_config(&state, |config| turn_on_compute(config, logical_cores)).await
+    let saved = update_stored_config_with_closing(
+        &state,
+        crate::app_shutdown::is_shutdown_active(&app),
+        |config| turn_on_compute(config, logical_cores),
+    )
+    .await?;
+    recover_startup_activation_persist_block_after_explicit_save(
+        global_model_verification(),
+        &saved,
+        &paths::home_dir(),
+    );
+    Ok(saved)
 }
 
 #[tauri::command]
 pub async fn set_prevent_sleep_during_jobs(
+    app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> CmdResult<NodeConfig> {
-    require_settings_owner(&state).await?;
-    update_stored_config(&state, |config| {
-        config.prevent_sleep_during_jobs = Some(enabled)
-    })
+    let closing = crate::app_shutdown::is_shutdown_active(&app);
+    require_settings_owner_with_closing(&state, closing).await?;
+    update_stored_config_with_closing(
+        &state,
+        crate::app_shutdown::is_shutdown_active(&app),
+        |config| config.prevent_sleep_during_jobs = Some(enabled),
+    )
     .await
 }
 
@@ -1538,7 +2698,9 @@ pub async fn reset_peer_state(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> CmdResult<ResetPeerStateResult> {
+    crate::app_shutdown::ensure_not_shutting_down(&app)?;
     state.cancel_startup_retry();
+    let cancel_watch = state.startup_retry_cancel.subscribe();
     require_data_migration_ready(&state).await?;
     let (cfg, mut recovery_phrase, persisted_address) = {
         let store = state.store.lock().await;
@@ -1560,6 +2722,11 @@ pub async fn reset_peer_state(
 
     let lifecycle_lock = {
         let mut node = state.node.lock().await;
+        ensure_launch_permitted(
+            &cancel_watch,
+            crate::app_shutdown::launch_block_for_app(&app),
+        )
+        .map_err(|failure| failure.to_string())?;
         node.stop_for_local_mutation().await.map_err(|error| {
             format!(
                 "refusing to mutate peer state because the managed node did not prove a clean shutdown: {error}"
@@ -1567,14 +2734,29 @@ pub async fn reset_peer_state(
         })?
     };
 
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(&app),
+    )
+    .map_err(|failure| failure.to_string())?;
     let removed = match std::fs::remove_file(&peers_path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(format!("failed to remove {}: {}", peers_path.display(), e)),
     };
 
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(&app),
+    )
+    .map_err(|failure| failure.to_string())?;
     ensure_binary_inner(&app).await?;
     let mut node = state.node.lock().await;
+    ensure_launch_permitted(
+        &cancel_watch,
+        crate::app_shutdown::launch_block_for_app(&app),
+    )
+    .map_err(|failure| failure.to_string())?;
     node.start(&cfg, &validator_keyfile, &resources, lifecycle_lock)
         .await
         .map_err(map_err)?;
@@ -1591,14 +2773,26 @@ pub async fn reset_peer_state(
 }
 
 #[tauri::command]
-pub async fn node_status(state: State<'_, AppState>) -> CmdResult<NodeStatus> {
-    node_status_inner(&state, crate::desktop_instance::closing()).await
+pub async fn node_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<NodeStatus> {
+    node_status_with_shutdown_error(&state, crate::app_shutdown::status_error_for_app(&app)).await
 }
 
+#[cfg(test)]
 async fn node_status_inner(state: &AppState, closing: bool) -> CmdResult<NodeStatus> {
-    if closing {
+    node_status_with_shutdown_error(
+        state,
+        closing.then(|| crate::app_shutdown::APP_CLOSING_ERROR.to_owned()),
+    )
+    .await
+}
+
+pub(crate) async fn node_status_with_shutdown_error(
+    state: &AppState,
+    shutdown_error: Option<String>,
+) -> CmdResult<NodeStatus> {
+    if let Some(error) = shutdown_error {
         return Ok(NodeStatus {
-            last_error: Some("ARC is closing".into()),
+            last_error: Some(error),
             ..NodeStatus::default()
         });
     }
@@ -1657,13 +2851,24 @@ async fn node_status_inner(state: &AppState, closing: bool) -> CmdResult<NodeSta
 }
 
 #[tauri::command]
-pub async fn node_start_block(state: State<'_, AppState>) -> CmdResult<Option<String>> {
-    Ok(start_block(&state).await)
+pub async fn node_start_block(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<Option<String>> {
+    Ok(start_block_with_shutdown(&state, crate::app_shutdown::launch_block_for_app(&app)).await)
 }
 
+#[cfg(test)]
 async fn start_block(state: &AppState) -> Option<String> {
-    if crate::desktop_instance::closing() {
-        return Some("ARC is closing".into());
+    start_block_with_shutdown(state, None).await
+}
+
+pub(crate) async fn start_block_with_shutdown(
+    state: &AppState,
+    shutdown_block: Option<String>,
+) -> Option<String> {
+    if let Some(reason) = shutdown_block {
+        return Some(reason);
     }
     require_data_migration_ready(state).await.err()
 }
@@ -3595,7 +4800,8 @@ pub async fn set_worker_threads(
     state: State<'_, AppState>,
     threads: u32,
 ) -> CmdResult<ThreadsApplied> {
-    require_settings_owner(&state).await?;
+    let closing = crate::app_shutdown::is_shutdown_active(&app);
+    require_settings_owner_with_closing(&state, closing).await?;
     let cores = cached_hardware().cpu_cores.max(1);
     if threads == 0 || threads > cores {
         return Err(format!(
@@ -3604,7 +4810,12 @@ pub async fn set_worker_threads(
         ));
     }
 
-    update_stored_config(&state, |config| config.worker_threads = Some(threads)).await?;
+    update_stored_config_with_closing(
+        &state,
+        crate::app_shutdown::is_shutdown_active(&app),
+        |config| config.worker_threads = Some(threads),
+    )
+    .await?;
     let was_running = state.node.lock().await.is_running();
 
     if !was_running {
@@ -3643,6 +4854,7 @@ pub async fn set_worker_threads(
         ),
     }
 
+    crate::app_shutdown::ensure_not_shutting_down(&app)?;
     restart_node(app, state).await?;
     Ok(ThreadsApplied {
         worker_threads: threads,
@@ -4013,6 +5225,7 @@ async fn acquire_model_download_lock(target: &Path) -> Result<std::fs::File, Str
 
 #[tauri::command]
 pub async fn ensure_binary(app: AppHandle, state: State<'_, AppState>) -> CmdResult<BinaryStatus> {
+    crate::app_shutdown::ensure_not_shutting_down(&app)?;
     require_data_migration_ready(&state).await?;
     {
         let node = state.node.lock().await;
@@ -4824,31 +6037,120 @@ fn model_digest(spec: &ModelTierSpec) -> Result<[u8; 32], String> {
         .map_err(|_| format!("invalid built-in SHA-256 length for model tier {}", spec.id))
 }
 
-fn verify_model_file(path: &Path, spec: &ModelTierSpec) -> Result<bool, String> {
-    let metadata = match std::fs::metadata(path) {
+pub(crate) fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn verify_model_file_cancellable<F>(
+    path: &Path,
+    spec: &ModelTierSpec,
+    is_cancelled: F,
+) -> Result<ModelVerifyOutcome, String>
+where
+    F: Fn() -> bool,
+{
+    if is_cancelled() {
+        return Ok(ModelVerifyOutcome::Cancelled);
+    }
+    let link_metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ModelVerifyOutcome::Invalid);
+        }
         Err(error) => return Err(format!("inspect {}: {}", path.display(), error)),
     };
-    if !metadata.is_file() || metadata.len() != spec.size_bytes {
-        return Ok(false);
+    if is_symlink_or_reparse(&link_metadata)
+        || !link_metadata.file_type().is_file()
+        || link_metadata.len() != spec.size_bytes
+    {
+        return Ok(ModelVerifyOutcome::Invalid);
     }
 
-    let mut file =
-        std::fs::File::open(path).map_err(|error| format!("open {}: {}", path.display(), error))?;
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match open_options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ModelVerifyOutcome::Invalid);
+        }
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Ok(ModelVerifyOutcome::Invalid);
+        }
+        Err(error) => return Err(format!("open {}: {}", path.display(), error)),
+    };
+    let opened_metadata = file
+        .metadata()
+        .map_err(|error| format!("inspect open {}: {}", path.display(), error))?;
+    if is_symlink_or_reparse(&opened_metadata)
+        || !opened_metadata.file_type().is_file()
+        || opened_metadata.len() != spec.size_bytes
+    {
+        return Ok(ModelVerifyOutcome::Invalid);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if opened_metadata.dev() != link_metadata.dev()
+            || opened_metadata.ino() != link_metadata.ino()
+        {
+            return Ok(ModelVerifyOutcome::Invalid);
+        }
+    }
+
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut total_read = 0u64;
     loop {
+        if is_cancelled() {
+            return Ok(ModelVerifyOutcome::Cancelled);
+        }
         let count = file
             .read(&mut buffer)
             .map_err(|error| format!("read {}: {}", path.display(), error))?;
         if count == 0 {
             break;
         }
+        total_read = total_read.saturating_add(count as u64);
+        if total_read > spec.size_bytes {
+            return Ok(ModelVerifyOutcome::Invalid);
+        }
         hasher.update(&buffer[..count]);
     }
+    if is_cancelled() {
+        return Ok(ModelVerifyOutcome::Cancelled);
+    }
+    if total_read != spec.size_bytes {
+        return Ok(ModelVerifyOutcome::Invalid);
+    }
     let actual: [u8; 32] = hasher.finalize().into();
-    Ok(actual == model_digest(spec)?)
+    if actual == model_digest(spec)? {
+        Ok(ModelVerifyOutcome::Verified)
+    } else {
+        Ok(ModelVerifyOutcome::Invalid)
+    }
+}
+
+fn verify_model_file(path: &Path, spec: &ModelTierSpec) -> Result<bool, String> {
+    Ok(matches!(
+        verify_model_file_cancellable(path, spec, || false)?,
+        ModelVerifyOutcome::Verified
+    ))
 }
 
 fn tier_spec(id: &str) -> Option<&'static ModelTierSpec> {
@@ -4958,17 +6260,74 @@ pub(crate) fn tier_for_ram_gb(ram_gb: u64) -> &'static str {
     }
 }
 
+fn existing_model_candidates_for_tier(tier: &str, home: &Path) -> Vec<PathBuf> {
+    let dir = home.join(".arc").join("models");
+    let mut candidates = vec![dir.join(format!("{tier}.gguf"))];
+    if tier == "standard" {
+        candidates.push(dir.join("llama-2-7b-chat.Q4_K_M.gguf"));
+    }
+    candidates
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExistingModelLookup {
+    Found(String),
+    NotFound,
+    Cancelled,
+}
+
+async fn existing_model_for_tier_owned(
+    tier: &str,
+    coordinator: &ModelVerificationCoordinator,
+    cancel_watch: &tokio::sync::watch::Receiver<()>,
+    closing_block: &(impl Fn() -> Option<String> + Sync),
+) -> Result<ExistingModelLookup, String> {
+    let Some(spec) = tier_spec(tier) else {
+        return Ok(ExistingModelLookup::NotFound);
+    };
+    let home = paths::home_dir();
+    for candidate in existing_model_candidates_for_tier(tier, &home) {
+        let verify_path = candidate.clone();
+        match coordinator
+            .run_blocking_verification(cancel_watch, closing_block, move |cancel| {
+                match verify_model_file_cancellable(&verify_path, spec, || cancel.is_cancelled()) {
+                    Ok(outcome) => Ok(outcome),
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %paths::display_with_home_redacted(&verify_path),
+                            %error,
+                            "could not inspect cached model candidate; skipping"
+                        );
+                        Ok(ModelVerifyOutcome::Invalid)
+                    }
+                }
+            })
+            .await?
+        {
+            ModelVerifyOutcome::Verified => {
+                return Ok(ExistingModelLookup::Found(
+                    candidate.to_string_lossy().into_owned(),
+                ));
+            }
+            ModelVerifyOutcome::Invalid => continue,
+            ModelVerifyOutcome::Cancelled => return Ok(ExistingModelLookup::Cancelled),
+        }
+    }
+    Ok(ExistingModelLookup::NotFound)
+}
+
 #[tauri::command]
 pub async fn existing_model_for_tier(tier: String) -> CmdResult<Option<String>> {
     let Some(spec) = tier_spec(&tier) else {
         return Ok(None);
     };
-    let p = model_path_for(&tier);
-    let verify_path = p.clone();
-    let valid = tokio::task::spawn_blocking(move || verify_model_file(&verify_path, spec))
-        .await
-        .map_err(map_err)??;
-    Ok(valid.then(|| p.to_string_lossy().into_owned()))
+    let home = paths::home_dir();
+    for candidate in existing_model_candidates_for_tier(&tier, &home) {
+        if verify_model_file_blocking(&candidate, spec).await? {
+            return Ok(Some(candidate.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(None)
 }
 
 const MODEL_DOWNLOAD_MAX_STALLED_ATTEMPTS: u32 = 8;
@@ -5479,6 +6838,71 @@ async fn background_download_space_needed(tier: &str) -> Option<u64> {
     }
 }
 
+async fn background_promotion_facts_with<CachedFn, CachedFut, DiskFn, DiskFut>(
+    ctx: &ModelPrepContext<'_>,
+    home: &Path,
+    closing: bool,
+    running_as_observer: bool,
+    cached_model_ready_for: CachedFn,
+    disk_space_needed_for: DiskFn,
+) -> crate::background_promotion::PromotionFacts
+where
+    CachedFn: FnOnce(&'static str) -> CachedFut,
+    CachedFut: std::future::Future<Output = bool>,
+    DiskFn: FnOnce(&'static str) -> DiskFut,
+    DiskFut: std::future::Future<Output = Option<u64>>,
+{
+    if ctx.coordinator.is_startup_activation_persist_blocked() {
+        if let Err(error) = retry_startup_activation_if_blocked_with(
+            ctx.state,
+            ctx.coordinator,
+            home,
+            ctx.ram_gb,
+            ctx.logical_cores,
+            closing,
+        )
+        .await
+        {
+            tracing::warn!(
+                %error,
+                "startup compute activation persistence still blocked; keeping promotion inactive"
+            );
+            return crate::background_promotion::PromotionFacts {
+                need: PromotionNeed::NoConsent,
+                model_unavailable: false,
+                model_fits: false,
+                running_as_observer,
+                cached_model_ready: false,
+                disk_space_needed: None,
+            };
+        }
+    }
+    let config = current_config(ctx.state).await;
+    let need = promotion_need(&config, ctx.ram_gb);
+    let tier = tier_for_ram_gb(ctx.ram_gb);
+    let model_unavailable = need == PromotionNeed::Ready
+        && crate::node_manager::configured_model_unavailable(&config).is_some();
+    let wants_download = need == PromotionNeed::Promote || model_unavailable;
+    let cached_model_ready = if wants_download {
+        cached_model_ready_for(tier).await
+    } else {
+        false
+    };
+    let disk_space_needed = if wants_download && !cached_model_ready {
+        disk_space_needed_for(tier).await
+    } else {
+        None
+    };
+    crate::background_promotion::PromotionFacts {
+        need,
+        model_unavailable,
+        model_fits: tier != "none",
+        running_as_observer,
+        cached_model_ready,
+        disk_space_needed,
+    }
+}
+
 pub(crate) struct BackgroundPromotionEnv<'a> {
     pub app: &'a AppHandle,
     pub state: &'a AppState,
@@ -5486,38 +6910,39 @@ pub(crate) struct BackgroundPromotionEnv<'a> {
 
 impl crate::background_promotion::TickEnv for BackgroundPromotionEnv<'_> {
     async fn facts(&self) -> crate::background_promotion::PromotionFacts {
-        let config = current_config(self.state).await;
-        let ram_gb = tokio::task::spawn_blocking(|| cached_hardware().ram_gb)
-            .await
-            .unwrap_or(0);
-        let need = promotion_need(&config, ram_gb);
-        let tier = tier_for_ram_gb(ram_gb);
-        let model_unavailable = need == PromotionNeed::Ready
-            && crate::node_manager::configured_model_unavailable(&config).is_some();
+        let (ram_gb, logical_cores) = tokio::task::spawn_blocking(|| {
+            let hw = cached_hardware();
+            (hw.ram_gb, hw.cpu_cores)
+        })
+        .await
+        .unwrap_or((0, 0));
         let running_as_observer = self.state.node.lock().await.running_as_observer();
-        let wants_download = need == PromotionNeed::Promote || model_unavailable;
-        let cached_model_ready = if wants_download {
-            cached_model_verified_for_tier(tier).await
-        } else {
-            false
+        let cancel_watch = self.state.startup_retry_cancel.subscribe();
+        let ctx = ModelPrepContext {
+            state: self.state,
+            coordinator: global_model_verification(),
+            ram_gb,
+            logical_cores,
+            cancel_watch: &cancel_watch,
         };
-        crate::background_promotion::PromotionFacts {
-            need,
-            model_unavailable,
-            model_fits: tier != "none",
+        let home = paths::home_dir();
+        let closing = crate::app_shutdown::is_shutdown_active(self.app);
+        background_promotion_facts_with(
+            &ctx,
+            &home,
+            closing,
             running_as_observer,
-            cached_model_ready,
-            disk_space_needed: if wants_download && !cached_model_ready {
-                background_download_space_needed(tier).await
-            } else {
-                None
-            },
-        }
+            |tier| cached_model_verified_for_tier_owned(self.app, self.state, tier),
+            background_download_space_needed,
+        )
+        .await
     }
 
     async fn promote_unless_busy(&self) -> Option<Result<(), String>> {
         PROMOTION_FLIGHT
-            .run_unless_busy(|| promote_consented_install_once(self.app, self.state))
+            .run_unless_busy(|| {
+                promote_consented_install_once_with_gate(self.app, self.state, true)
+            })
             .await
             .map(|result| result.map(|_| ()))
     }
@@ -6814,6 +8239,39 @@ mod release_binary_tests {
         assert!(!verify_model_file(&path, &spec).unwrap());
         let _ = std::fs::remove_file(path);
     }
+
+    #[test]
+    fn verify_model_file_rejects_symlinks_wrong_size_directories_and_missing_files() {
+        let good = b"pinned-model-bytes";
+        let digest = Box::leak(hex::encode(Sha256::digest(good)).into_boxed_str());
+        let spec = ModelTierSpec {
+            id: "test",
+            display_name: "test",
+            url: "https://example.invalid/model.gguf",
+            size_bytes: good.len() as u64,
+            sha256: digest,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("valid.gguf");
+        std::fs::write(&valid, good).unwrap();
+        assert!(verify_model_file(&valid, &spec).unwrap());
+        assert!(!verify_model_file(&dir.path().join("missing.gguf"), &spec).unwrap());
+
+        let short = dir.path().join("short.gguf");
+        std::fs::write(&short, b"short").unwrap();
+        assert!(!verify_model_file(&short, &spec).unwrap());
+
+        let subdir = dir.path().join("directory.gguf");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(!verify_model_file(&subdir, &spec).unwrap());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("symlink.gguf");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert!(!verify_model_file(&link, &spec).unwrap());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7348,15 +8806,14 @@ mod compute_contribution_tests {
     }
 
     #[test]
-    fn sharing_default_respects_memory_refusal_and_legacy_question() {
-        for (ram, consent, legacy, expected) in [
-            (16, None, false, Some(true)),
-            (12, None, false, None),
-            (64, Some(false), false, Some(false)),
-            (64, None, true, None),
+    fn sharing_default_respects_memory_and_explicit_refusal() {
+        for (ram, consent, expected) in [
+            (16, None, Some(true)),
+            (12, None, None),
+            (64, Some(false), Some(false)),
         ] {
             let mut store = existing_install("observer", None, consent);
-            apply_compute_default(&mut store, ram, 24, legacy);
+            apply_compute_default(&mut store, ram, 24);
             let config = store.config.unwrap();
             assert_eq!(config.compute_consent, expected);
             assert_eq!(
@@ -7371,7 +8828,7 @@ mod compute_contribution_tests {
         }
         let mut legacy = existing_install("worker", Some("model.gguf"), None);
         legacy.config.as_mut().unwrap().worker_threads = Some(3);
-        assert!(apply_compute_default(&mut legacy, 64, 24, false));
+        assert!(apply_compute_default(&mut legacy, 64, 24));
         assert!(
             !legacy
                 .config
@@ -7387,7 +8844,7 @@ mod compute_contribution_tests {
         for threads in [None, Some(3)] {
             let mut store = existing_install("worker", Some("model.gguf"), None);
             store.config.as_mut().unwrap().worker_threads = threads;
-            assert!(apply_compute_default(&mut store, 64, 24, false));
+            assert!(apply_compute_default(&mut store, 64, 24));
             let config = store.config.as_ref().unwrap();
             assert_eq!(config.worker_threads, threads);
             assert_eq!(config.compute_consent, Some(true));
@@ -7396,7 +8853,7 @@ mod compute_contribution_tests {
             let dir = tempfile::tempdir().unwrap();
             store.save_to(dir.path()).unwrap();
             let mut reopened = Store::load_from(dir.path());
-            assert!(!apply_compute_default(&mut reopened, 64, 24, false));
+            assert!(!apply_compute_default(&mut reopened, 64, 24));
             assert_eq!(reopened.config.unwrap().worker_threads, threads);
         }
     }
@@ -7407,7 +8864,7 @@ mod compute_contribution_tests {
             let mut store = existing_install("worker", Some("model.gguf"), consent);
             let mut expected = store.config.clone().unwrap();
             expected.role = "observer".into();
-            assert!(apply_compute_default(&mut store, 12, 24, false));
+            assert!(apply_compute_default(&mut store, 12, 24));
             let dir = tempfile::tempdir().unwrap();
             store.save_to(dir.path()).unwrap();
             let reopened = Store::load_from(dir.path());
@@ -7452,13 +8909,13 @@ mod compute_contribution_tests {
         for role in ["observer", "worker"] {
             let model = (role == "worker").then_some("missing-model.gguf");
             let mut store = existing_install(role, model, Some(true));
-            assert!(!apply_compute_default(&mut store, 64, 24, false));
+            assert!(!apply_compute_default(&mut store, 64, 24));
             let config = store.config.as_ref().unwrap();
             assert!(needs_promotion(config, 64));
             assert_eq!(startup_download_gate(config, &NeverSample), Ok(()));
         }
         let mut store = existing_install("observer", None, None);
-        apply_compute_default(&mut store, 64, 24, false);
+        apply_compute_default(&mut store, 64, 24);
         apply_webview_config_save(&mut store, NodeConfig::default(), ConfigSave::Preferences);
         let dir = tempfile::tempdir().unwrap();
         arc_crypto::secret_file::durably_publish_new_private(
@@ -7496,7 +8953,7 @@ mod compute_contribution_tests {
         let dir = tempfile::tempdir().unwrap();
         record_compute_prompt(dir.path()).unwrap();
         let mut store = existing_install("observer", None, None);
-        apply_compute_default(&mut store, 16, 24, false);
+        apply_compute_default(&mut store, 16, 24);
         store.save_to(dir.path()).unwrap();
         let reopened = Store::load_from(dir.path());
         assert!(compute_notice_due(&reopened, dir.path(), 16));
@@ -7511,11 +8968,11 @@ mod compute_contribution_tests {
         )
         .unwrap();
         assert!(!compute_notice_due(&reopened, dir.path(), 16));
-        assert!(!apply_compute_default(&mut store, 16, 24, false));
+        assert!(!apply_compute_default(&mut store, 16, 24));
         withdraw_compute_consent(store.config.as_mut().unwrap());
         assert_eq!(store.config.as_ref().unwrap().compute_consent, Some(false));
         assert_eq!(store.config.as_ref().unwrap().role, "observer");
-        assert!(!apply_compute_default(&mut store, 16, 24, false));
+        assert!(!apply_compute_default(&mut store, 16, 24));
     }
 
     #[test]
@@ -7572,6 +9029,1442 @@ mod compute_contribution_tests {
         let persisted = store.config.unwrap();
         assert_eq!(persisted.compute_consent, Some(true));
         assert_eq!(persisted.worker_threads, Some(6));
+    }
+}
+
+#[cfg(test)]
+mod startup_model_verification_tests {
+    use super::*;
+    use crate::app_shutdown::{AppShutdown, APP_CLOSING_ERROR};
+    use crate::background_promotion::{
+        plan_tick, DownloadConditions, InactiveReason, PowerSource, SkipReason, TickPlan,
+    };
+    use crate::legacy_upgrade::{
+        activate_existing_install_at_startup, PendingModelVerification, QUESTION_FILE,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, Notify};
+
+    struct MainsUnmetered;
+
+    impl DownloadConditions for MainsUnmetered {
+        fn power_source(&self) -> PowerSource {
+            PowerSource::Mains
+        }
+
+        fn network_metered(&self) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    fn test_identity() -> Identity {
+        Identity {
+            address: "0x00000000000000000000000000000000000000a7".into(),
+            public_key: "00000000000000000000000000000000000000000000000000000000000000a7".into(),
+            seed_phrase: "startup model verification fixture seed".into(),
+            created_at: 1_767_225_600_000,
+        }
+    }
+
+    fn state_with_store(app_data: &Path, store: Store) -> AppState {
+        AppState {
+            node: Arc::new(Mutex::new(crate::node_manager::NodeManager::new())),
+            store: Arc::new(Mutex::new(store)),
+            data_dir: Arc::new(Mutex::new(app_data.to_path_buf())),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            tier1_routes: Arc::new(Mutex::new(HashMap::new())),
+            community_receipt_routes: Arc::new(Mutex::new(HashMap::new())),
+            community_chain_host: Arc::new(Mutex::new(None)),
+            community_inference_write: Arc::new(Mutex::new(())),
+            chain_host: Arc::new(Mutex::new(None)),
+            wallet_write: Arc::new(Mutex::new(())),
+            auto_update_requests: Arc::new(Mutex::new(None)),
+            has_tray: Arc::new(AtomicBool::new(false)),
+            data_migration_error: Arc::new(Mutex::new(None)),
+            startup_retry_cancel: tokio::sync::watch::channel(()).0,
+            startup_retry: Arc::new(crate::startup_retry::StartupRetryController::new()),
+        }
+    }
+
+    fn prep_ctx<'a>(
+        state: &'a AppState,
+        coordinator: &'a ModelVerificationCoordinator,
+        cancel_watch: &'a tokio::sync::watch::Receiver<()>,
+    ) -> ModelPrepContext<'a> {
+        ModelPrepContext {
+            state,
+            coordinator,
+            ram_gb: 32,
+            logical_cores: 16,
+            cancel_watch,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_verifier_does_not_block_event_loop_and_keeps_initial_launch_observer() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let app_data = root.path().join("app-data");
+        let custom_model = root.path().join("custom-nvme").join("llama2.gguf");
+        std::fs::create_dir_all(custom_model.parent().unwrap()).unwrap();
+        std::fs::write(&custom_model, b"delayed-verifier-model").unwrap();
+        let custom_str = custom_model.to_string_lossy().into_owned();
+
+        let mut store = Store {
+            identity: Some(test_identity()),
+            config: Some(NodeConfig {
+                role: "worker".into(),
+                model_path: Some(custom_str.clone()),
+                compute_consent: None,
+                ..NodeConfig::default()
+            }),
+            ..Store::default()
+        };
+        store.save_to(&app_data).unwrap();
+
+        let activation = activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
+        assert!(activation.persist_error.is_none());
+        assert!(activation.pending_model_verification.is_some());
+
+        let coordinator = Arc::new(ModelVerificationCoordinator::new());
+        coordinator.arm_pending(activation.pending_model_verification);
+        let initial_launch = effective_launch_config_for_pending_verification_with(
+            store.config.clone().unwrap(),
+            &coordinator,
+        );
+        assert_eq!(initial_launch.role, "observer");
+        assert_eq!(initial_launch.model_path, None);
+
+        let state = Arc::new(state_with_store(&app_data, store));
+        let entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let cancel_watch = state.startup_retry_cancel.subscribe();
+        let task_state = Arc::clone(&state);
+        let task_coord = Arc::clone(&coordinator);
+        let task_entered = Arc::clone(&entered);
+
+        let prep = tokio::spawn(async move {
+            let ctx = prep_ctx(&task_state, &task_coord, &cancel_watch);
+            reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                move |_path, _cancel| {
+                    task_entered.notify_one();
+                    release_rx.recv().unwrap();
+                    Ok(ModelVerifyOutcome::Verified)
+                },
+                |_cfg| async { panic!("valid model must not trigger fallback download") },
+            )
+            .await
+        });
+
+        entered.notified().await;
+        assert_eq!(coordinator.active_count(), 1);
+
+        let event_loop_ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_ref = Arc::clone(&event_loop_ticks);
+        let state_ref = Arc::clone(&state);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+            for _ in 0..5 {
+                let role = state_ref
+                    .store
+                    .lock()
+                    .await
+                    .config
+                    .as_ref()
+                    .unwrap()
+                    .role
+                    .clone();
+                assert_eq!(role, "worker");
+                ticks_ref.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("single-threaded event loop must stay responsive while blocking verifier runs");
+        assert_eq!(event_loop_ticks.load(Ordering::SeqCst), 5);
+
+        release_tx.send(()).unwrap();
+        let outcome = prep.await.unwrap().unwrap();
+        assert!(matches!(
+            outcome,
+            StartupModelPrepOutcome::VerifiedSavedSelection
+        ));
+        assert_eq!(coordinator.active_count(), 0);
+        assert!(coordinator.pending().is_none());
+
+        let post_verify_launch = effective_launch_config_for_pending_verification_with(
+            state.store.lock().await.config.clone().unwrap(),
+            &coordinator,
+        );
+        assert_eq!(post_verify_launch.role, "worker");
+        assert_eq!(
+            post_verify_launch.model_path.as_deref(),
+            Some(custom_str.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_drains_owned_verification_thread_before_returning() {
+        let root = tempfile::tempdir().unwrap();
+        let app_data = root.path().join("app-data");
+        let custom_model = root.path().join("custom").join("model.gguf");
+        std::fs::create_dir_all(custom_model.parent().unwrap()).unwrap();
+        std::fs::write(&custom_model, b"drain-fixture").unwrap();
+        let custom_str = custom_model.to_string_lossy().into_owned();
+
+        let store = Store {
+            identity: Some(test_identity()),
+            config: Some(NodeConfig {
+                role: "worker".into(),
+                model_path: Some(custom_str.clone()),
+                compute_consent: Some(true),
+                ..NodeConfig::default()
+            }),
+            ..Store::default()
+        };
+        store.save_to(&app_data).unwrap();
+        let bytes_before = std::fs::read(app_data.join("store.json")).unwrap();
+
+        let state = Arc::new(state_with_store(&app_data, store));
+        let coordinator = Arc::new(ModelVerificationCoordinator::new());
+        coordinator.arm_pending(Some(PendingModelVerification::SavedSelection {
+            configured_model_path: custom_str,
+            resolved_path: custom_model.clone(),
+        }));
+
+        let entered = Arc::new(Notify::new());
+        let cancelled_seen = Arc::new(Notify::new());
+        let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel::<()>();
+        let thread_exited = Arc::new(AtomicBool::new(false));
+        let cancel_watch = state.startup_retry_cancel.subscribe();
+        let task_state = Arc::clone(&state);
+        let task_coord = Arc::clone(&coordinator);
+        let task_entered = Arc::clone(&entered);
+        let task_cancelled = Arc::clone(&cancelled_seen);
+        let task_exited = Arc::clone(&thread_exited);
+
+        let prep = tokio::spawn(async move {
+            let ctx = prep_ctx(&task_state, &task_coord, &cancel_watch);
+            reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                move |_path, cancel| {
+                    task_entered.notify_one();
+                    while !cancel.is_cancelled() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    task_cancelled.notify_one();
+                    allow_exit_rx.recv().unwrap();
+                    task_exited.store(true, Ordering::SeqCst);
+                    Ok(ModelVerifyOutcome::Cancelled)
+                },
+                |_cfg| async { panic!("cancelled verification must not download") },
+            )
+            .await
+        });
+
+        entered.notified().await;
+        assert_eq!(coordinator.active_count(), 1);
+        assert!(!thread_exited.load(Ordering::SeqCst));
+
+        let drain_coord = Arc::clone(&coordinator);
+        let drain = tokio::spawn(async move {
+            drain_coord.cancel_active_and_drain().await;
+        });
+
+        cancelled_seen.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !drain.is_finished(),
+            "cancel_active_and_drain must stay pending until the blocking verification thread exits"
+        );
+        assert!(!thread_exited.load(Ordering::SeqCst));
+
+        allow_exit_tx.send(()).unwrap();
+        drain.await.unwrap();
+        assert!(
+            thread_exited.load(Ordering::SeqCst),
+            "cancel_active_and_drain must wait until the blocking verification thread exits"
+        );
+        assert_eq!(coordinator.active_count(), 0);
+
+        let outcome = prep.await.unwrap().unwrap();
+        assert!(matches!(outcome, StartupModelPrepOutcome::Cancelled));
+        assert_eq!(
+            std::fs::read(app_data.join("store.json")).unwrap(),
+            bytes_before
+        );
+
+        let spec = ModelTierSpec {
+            id: "test",
+            display_name: "test",
+            url: "https://example.invalid/model.gguf",
+            size_bytes: 13,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        };
+        assert_eq!(
+            verify_model_file_cancellable(&custom_model, &spec, || true),
+            Ok(ModelVerifyOutcome::Cancelled)
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_outer_verification_future_retains_handle_until_drain_joins_worker_without_idle_receivers(
+    ) {
+        let coordinator = Arc::new(ModelVerificationCoordinator::new());
+        let (_cancel_tx, cancel_watch) = tokio::sync::watch::channel(());
+
+        let entered = Arc::new(Notify::new());
+        let cancelled_seen = Arc::new(Notify::new());
+        let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel::<()>();
+        let thread_exited = Arc::new(AtomicBool::new(false));
+        let task_entered = Arc::clone(&entered);
+        let task_cancelled = Arc::clone(&cancelled_seen);
+        let task_exited = Arc::clone(&thread_exited);
+
+        {
+            let mut fut = Box::pin(coordinator.run_blocking_verification(
+                &cancel_watch,
+                &|| None,
+                move |cancel| {
+                    task_entered.notify_one();
+                    while !cancel.is_cancelled() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    task_cancelled.notify_one();
+                    allow_exit_rx.recv().unwrap();
+                    task_exited.store(true, Ordering::SeqCst);
+                    Ok(ModelVerifyOutcome::Cancelled)
+                },
+            ));
+            tokio::select! {
+                _ = &mut fut => panic!("verification must remain blocked until released"),
+                _ = entered.notified() => {}
+            }
+        }
+
+        assert_eq!(coordinator.active_count(), 1);
+        assert!(!thread_exited.load(Ordering::SeqCst));
+
+        let drain_coord = Arc::clone(&coordinator);
+        let drain = tokio::spawn(async move {
+            drain_coord.cancel_active_and_drain().await;
+        });
+
+        cancelled_seen.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !drain.is_finished(),
+            "drain must stay pending until the dropped future's blocking thread exits"
+        );
+        assert!(!thread_exited.load(Ordering::SeqCst));
+        assert_eq!(coordinator.active_count(), 1);
+
+        allow_exit_tx.send(()).unwrap();
+        drain.await.unwrap();
+        assert!(
+            thread_exited.load(Ordering::SeqCst),
+            "drain must join the retained blocking JoinHandle before returning"
+        );
+        assert_eq!(coordinator.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn queued_verification_respects_shutdown_cancel_and_drains_abandoned_slot_before_starting(
+    ) {
+        {
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            let shutdown = AppShutdown::new();
+            let (_tx, watch1) = tokio::sync::watch::channel(());
+            let watch2 = watch1.clone();
+
+            let entered1 = Arc::new(Notify::new());
+            let cancelled1 = Arc::new(Notify::new());
+            let (allow_exit1_tx, allow_exit1_rx) = std::sync::mpsc::channel::<()>();
+            let work2_started = Arc::new(AtomicUsize::new(0));
+
+            let coord1 = Arc::clone(&coordinator);
+            let shut1 = shutdown.clone();
+            let ent1 = Arc::clone(&entered1);
+            let canc1 = Arc::clone(&cancelled1);
+            let first = tokio::spawn(async move {
+                coord1
+                    .run_blocking_verification(&watch1, &|| shut1.status_error(), move |cancel| {
+                        ent1.notify_one();
+                        while !cancel.is_cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        canc1.notify_one();
+                        allow_exit1_rx.recv().unwrap();
+                        Ok(ModelVerifyOutcome::Cancelled)
+                    })
+                    .await
+            });
+
+            entered1.notified().await;
+
+            let coord2 = Arc::clone(&coordinator);
+            let shut2 = shutdown.clone();
+            let started2 = Arc::clone(&work2_started);
+            let queued = tokio::spawn(async move {
+                coord2
+                    .run_blocking_verification(&watch2, &|| shut2.status_error(), move |_cancel| {
+                        started2.fetch_add(1, Ordering::SeqCst);
+                        Ok(ModelVerifyOutcome::Verified)
+                    })
+                    .await
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = shutdown.begin_shutdown(0);
+            let drain_coord = Arc::clone(&coordinator);
+            let drain = tokio::spawn(async move {
+                drain_coord.cancel_active_and_drain().await;
+            });
+
+            cancelled1.notified().await;
+            allow_exit1_tx.send(()).unwrap();
+            let first_result = first.await.unwrap();
+            let queued_result = queued.await.unwrap();
+            drain.await.unwrap();
+
+            assert_eq!(first_result, Err(APP_CLOSING_ERROR.to_string()));
+            assert_eq!(queued_result, Err(APP_CLOSING_ERROR.to_string()));
+            assert_eq!(work2_started.load(Ordering::SeqCst), 0);
+            assert_eq!(coordinator.active_count(), 0);
+        }
+
+        {
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            let (_tx, watch1) = tokio::sync::watch::channel(());
+            let watch2 = watch1.clone();
+
+            let entered1 = Arc::new(Notify::new());
+            let work2_started = Arc::new(AtomicUsize::new(0));
+
+            let coord1 = Arc::clone(&coordinator);
+            let ent1 = Arc::clone(&entered1);
+            let first = tokio::spawn(async move {
+                coord1
+                    .run_blocking_verification(&watch1, &|| None, move |cancel| {
+                        ent1.notify_one();
+                        while !cancel.is_cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Ok(ModelVerifyOutcome::Cancelled)
+                    })
+                    .await
+            });
+
+            entered1.notified().await;
+
+            let coord2 = Arc::clone(&coordinator);
+            let started2 = Arc::clone(&work2_started);
+            let queued = tokio::spawn(async move {
+                coord2
+                    .run_blocking_verification(&watch2, &|| None, move |_cancel| {
+                        started2.fetch_add(1, Ordering::SeqCst);
+                        Ok(ModelVerifyOutcome::Verified)
+                    })
+                    .await
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            coordinator.cancel_current();
+
+            assert_eq!(first.await.unwrap(), Ok(ModelVerifyOutcome::Cancelled));
+            assert_eq!(queued.await.unwrap(), Ok(ModelVerifyOutcome::Cancelled));
+            assert_eq!(work2_started.load(Ordering::SeqCst), 0);
+            assert_eq!(coordinator.active_count(), 0);
+        }
+
+        {
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            let (_tx, watch1) = tokio::sync::watch::channel(());
+            let watch2 = watch1.clone();
+
+            let entered1 = Arc::new(Notify::new());
+            let cancelled1 = Arc::new(Notify::new());
+            let (allow_exit1_tx, allow_exit1_rx) = std::sync::mpsc::channel::<()>();
+            let thread1_exited = Arc::new(AtomicBool::new(false));
+            let ent1 = Arc::clone(&entered1);
+            let canc1 = Arc::clone(&cancelled1);
+            let exited1 = Arc::clone(&thread1_exited);
+
+            {
+                let mut abandoned = Box::pin(coordinator.run_blocking_verification(
+                    &watch1,
+                    &|| None,
+                    move |cancel| {
+                        ent1.notify_one();
+                        while !cancel.is_cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        canc1.notify_one();
+                        allow_exit1_rx.recv().unwrap();
+                        exited1.store(true, Ordering::SeqCst);
+                        Ok(ModelVerifyOutcome::Cancelled)
+                    },
+                ));
+                tokio::select! {
+                    _ = &mut abandoned => panic!("abandoned verifier must stay blocked"),
+                    _ = entered1.notified() => {}
+                }
+            }
+
+            let work2_started = Arc::new(AtomicUsize::new(0));
+            let coord2 = Arc::clone(&coordinator);
+            let started2 = Arc::clone(&work2_started);
+            let exited1_check = Arc::clone(&thread1_exited);
+            let next = tokio::spawn(async move {
+                coord2
+                    .run_blocking_verification(&watch2, &|| None, move |_cancel| {
+                        assert!(
+                            exited1_check.load(Ordering::SeqCst),
+                            "new verification must not start until abandoned thread is joined"
+                        );
+                        started2.fetch_add(1, Ordering::SeqCst);
+                        Ok(ModelVerifyOutcome::Verified)
+                    })
+                    .await
+            });
+
+            cancelled1.notified().await;
+            assert_eq!(work2_started.load(Ordering::SeqCst), 0);
+            allow_exit1_tx.send(()).unwrap();
+
+            assert_eq!(next.await.unwrap(), Ok(ModelVerifyOutcome::Verified));
+            assert!(thread1_exited.load(Ordering::SeqCst));
+            assert_eq!(work2_started.load(Ordering::SeqCst), 1);
+            assert_eq!(coordinator.active_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn async_verification_never_overwrites_explicit_off_changed_settings_manual_stop_or_shutdown(
+    ) {
+        for verifier_result in [ModelVerifyOutcome::Verified, ModelVerifyOutcome::Invalid] {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let model_path = root.path().join("custom").join("model.gguf");
+            std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+            std::fs::write(&model_path, b"opt-out-race").unwrap();
+            let model_str = model_path.to_string_lossy().into_owned();
+
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "worker".into(),
+                    model_path: Some(model_str.clone()),
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = Arc::new(state_with_store(&app_data, store));
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            coordinator.arm_pending(Some(PendingModelVerification::SavedSelection {
+                configured_model_path: model_str,
+                resolved_path: model_path,
+            }));
+
+            let entered = Arc::new(Notify::new());
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let task_state = Arc::clone(&state);
+            let task_coord = Arc::clone(&coordinator);
+            let task_entered = Arc::clone(&entered);
+            let task_fallbacks = Arc::clone(&fallback_calls);
+
+            let prep = tokio::spawn(async move {
+                let ctx = prep_ctx(&task_state, &task_coord, &cancel_watch);
+                reconcile_startup_model_prep_with(
+                    &ctx,
+                    &|| None,
+                    move |_path, _cancel| {
+                        task_entered.notify_one();
+                        release_rx.recv().unwrap();
+                        Ok(verifier_result)
+                    },
+                    move |_cfg| async move {
+                        task_fallbacks.fetch_add(1, Ordering::SeqCst);
+                        Ok(FallbackModelResult::Ready("/should-not-run.gguf".into()))
+                    },
+                )
+                .await
+            });
+
+            entered.notified().await;
+            update_stored_config(&state, withdraw_compute_consent)
+                .await
+                .unwrap();
+            release_tx.send(()).unwrap();
+
+            let outcome = prep.await.unwrap().unwrap();
+            assert!(matches!(
+                outcome,
+                StartupModelPrepOutcome::SkippedBecauseStateChanged
+            ));
+            assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+            let persisted = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted.compute_consent, Some(false));
+            assert_eq!(persisted.role, "observer");
+            assert_eq!(persisted.model_path, None);
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let candidate = root
+                .path()
+                .join("home")
+                .join(".arc")
+                .join("models")
+                .join("s.gguf");
+            std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+            std::fs::write(&candidate, b"settings-race").unwrap();
+
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: Some(true),
+                    rpc_port: 9090,
+                    worker_threads: Some(4),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = Arc::new(state_with_store(&app_data, store));
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            coordinator.arm_pending(Some(PendingModelVerification::LegacyQuestionCandidate {
+                candidate_path: candidate,
+            }));
+
+            let entered = Arc::new(Notify::new());
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let task_state = Arc::clone(&state);
+            let task_coord = Arc::clone(&coordinator);
+            let task_entered = Arc::clone(&entered);
+
+            let prep = tokio::spawn(async move {
+                let ctx = prep_ctx(&task_state, &task_coord, &cancel_watch);
+                reconcile_startup_model_prep_with(
+                    &ctx,
+                    &|| None,
+                    move |_path, _cancel| {
+                        task_entered.notify_one();
+                        release_rx.recv().unwrap();
+                        Ok(ModelVerifyOutcome::Verified)
+                    },
+                    |_cfg| async { panic!("settings change must not trigger fallback download") },
+                )
+                .await
+            });
+
+            entered.notified().await;
+            update_stored_config(&state, |cfg| {
+                cfg.rpc_port = 19_999;
+                cfg.worker_threads = Some(7);
+                cfg.auto_start = false;
+            })
+            .await
+            .unwrap();
+            release_tx.send(()).unwrap();
+
+            let outcome = prep.await.unwrap().unwrap();
+            assert!(matches!(
+                outcome,
+                StartupModelPrepOutcome::SkippedBecauseStateChanged
+            ));
+            let persisted = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted.rpc_port, 19_999);
+            assert_eq!(persisted.worker_threads, Some(7));
+            assert!(!persisted.auto_start);
+            assert_eq!(persisted.role, "observer");
+            assert_eq!(persisted.model_path, None);
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let candidate = root
+                .path()
+                .join("home")
+                .join(".arc")
+                .join("models")
+                .join("s.gguf");
+            std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+            std::fs::write(&candidate, b"manual-stop-race").unwrap();
+
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let bytes_before = std::fs::read(app_data.join("store.json")).unwrap();
+            let state = Arc::new(state_with_store(&app_data, store));
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            coordinator.arm_pending(Some(PendingModelVerification::LegacyQuestionCandidate {
+                candidate_path: candidate,
+            }));
+
+            let entered = Arc::new(Notify::new());
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let task_state = Arc::clone(&state);
+            let task_coord = Arc::clone(&coordinator);
+            let task_entered = Arc::clone(&entered);
+
+            let prep = tokio::spawn(async move {
+                let ctx = prep_ctx(&task_state, &task_coord, &cancel_watch);
+                reconcile_startup_model_prep_with(
+                    &ctx,
+                    &|| None,
+                    move |_path, cancel| {
+                        task_entered.notify_one();
+                        while !cancel.is_cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Ok(ModelVerifyOutcome::Cancelled)
+                    },
+                    |_cfg| async { panic!("manual stop must not trigger fallback download") },
+                )
+                .await
+            });
+
+            entered.notified().await;
+            state.cancel_startup_retry();
+            let outcome = prep.await.unwrap().unwrap();
+            assert!(matches!(outcome, StartupModelPrepOutcome::Cancelled));
+            assert_eq!(
+                std::fs::read(app_data.join("store.json")).unwrap(),
+                bytes_before
+            );
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let candidate = root
+                .path()
+                .join("home")
+                .join(".arc")
+                .join("models")
+                .join("s.gguf");
+            std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+            std::fs::write(&candidate, b"shutdown-race").unwrap();
+
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let bytes_before = std::fs::read(app_data.join("store.json")).unwrap();
+            let state = Arc::new(state_with_store(&app_data, store));
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            coordinator.arm_pending(Some(PendingModelVerification::LegacyQuestionCandidate {
+                candidate_path: candidate,
+            }));
+
+            let shutdown = AppShutdown::new();
+            let entered = Arc::new(Notify::new());
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let task_state = Arc::clone(&state);
+            let task_coord = Arc::clone(&coordinator);
+            let task_entered = Arc::clone(&entered);
+            let task_shutdown = shutdown.clone();
+
+            let prep = tokio::spawn(async move {
+                let ctx = prep_ctx(&task_state, &task_coord, &cancel_watch);
+                reconcile_startup_model_prep_with(
+                    &ctx,
+                    &|| task_shutdown.status_error(),
+                    move |_path, _cancel| {
+                        task_entered.notify_one();
+                        release_rx.recv().unwrap();
+                        Ok(ModelVerifyOutcome::Verified)
+                    },
+                    |_cfg| async { panic!("shutdown must not trigger fallback download") },
+                )
+                .await
+            });
+
+            entered.notified().await;
+            let _ = shutdown.begin_shutdown(0);
+            release_tx.send(()).unwrap();
+            let error = prep.await.unwrap().unwrap_err();
+            assert_eq!(error, APP_CLOSING_ERROR);
+            assert_eq!(
+                std::fs::read(app_data.join("store.json")).unwrap(),
+                bytes_before
+            );
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let app_data = root.path().join("app-data");
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: Some(true),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = Arc::new(state_with_store(&app_data, store));
+            let coordinator = Arc::new(ModelVerificationCoordinator::new());
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let task_state = Arc::clone(&state);
+            let task_coord = Arc::clone(&coordinator);
+            let task_entered = Arc::clone(&entered);
+            let task_release = Arc::clone(&release);
+
+            let prep = tokio::spawn(async move {
+                let ctx = prep_ctx(&task_state, &task_coord, &cancel_watch);
+                reconcile_startup_model_prep_with(
+                    &ctx,
+                    &|| None,
+                    |_path, _cancel| panic!("no pending verification"),
+                    move |_cfg| async move {
+                        task_entered.notify_one();
+                        task_release.notified().await;
+                        Ok(FallbackModelResult::Ready(
+                            "/downloaded/standard.gguf".into(),
+                        ))
+                    },
+                )
+                .await
+            });
+
+            entered.notified().await;
+            update_stored_config(&state, withdraw_compute_consent)
+                .await
+                .unwrap();
+            release.notify_one();
+
+            let outcome = prep.await.unwrap().unwrap();
+            assert!(matches!(
+                outcome,
+                StartupModelPrepOutcome::SkippedBecauseStateChanged
+            ));
+            let persisted = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted.compute_consent, Some(false));
+            assert_eq!(persisted.role, "observer");
+            assert_eq!(persisted.model_path, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn none_consent_worker_with_valid_custom_absolute_path_retains_selection_after_async_verification(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let app_data = root.path().join("app-data");
+        let custom_model = root.path().join("external-ssd").join("my-llama2.gguf");
+        std::fs::create_dir_all(custom_model.parent().unwrap()).unwrap();
+        std::fs::write(&custom_model, b"canonical-custom-model").unwrap();
+        let custom_str = custom_model.to_string_lossy().into_owned();
+
+        let mut store = Store {
+            identity: Some(test_identity()),
+            config: Some(NodeConfig {
+                role: "worker".into(),
+                model_path: Some(custom_str.clone()),
+                compute_consent: None,
+                worker_threads: Some(3),
+                ..NodeConfig::default()
+            }),
+            ..Store::default()
+        };
+        store.save_to(&app_data).unwrap();
+
+        let activation = activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
+        assert!(activation.compute_enabled);
+        assert!(activation.changed);
+        assert!(activation.persist_error.is_none());
+        assert_eq!(
+            activation.pending_model_verification,
+            Some(PendingModelVerification::SavedSelection {
+                configured_model_path: custom_str.clone(),
+                resolved_path: custom_model.clone(),
+            })
+        );
+
+        let coordinator = ModelVerificationCoordinator::new();
+        coordinator.arm_pending(activation.pending_model_verification);
+        let initial_launch = effective_launch_config_for_pending_verification_with(
+            store.config.clone().unwrap(),
+            &coordinator,
+        );
+        assert_eq!(initial_launch.role, "observer");
+        assert_eq!(initial_launch.model_path, None);
+
+        let state = state_with_store(&app_data, store);
+        let cancel_watch = state.startup_retry_cancel.subscribe();
+        let expected_path = custom_model;
+        let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+        let outcome = reconcile_startup_model_prep_with(
+            &ctx,
+            &|| None,
+            move |path, _cancel| {
+                assert_eq!(path, expected_path);
+                Ok(ModelVerifyOutcome::Verified)
+            },
+            |_cfg| async { panic!("valid custom path must not trigger fallback download") },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            StartupModelPrepOutcome::VerifiedSavedSelection
+        ));
+        assert!(coordinator.pending().is_none());
+        let persisted = Store::load_from(&app_data).config.unwrap();
+        assert_eq!(persisted.role, "worker");
+        assert_eq!(persisted.model_path.as_deref(), Some(custom_str.as_str()));
+        assert_eq!(persisted.compute_consent, Some(true));
+        assert_eq!(persisted.worker_threads, Some(3));
+
+        let final_launch =
+            effective_launch_config_for_pending_verification_with(persisted, &coordinator);
+        assert_eq!(final_launch.role, "worker");
+        assert_eq!(
+            final_launch.model_path.as_deref(),
+            Some(custom_str.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_saved_or_legacy_model_falls_back_to_verified_download_without_repeat_question()
+    {
+        let downloaded_model = "/verified/home/.arc/models/standard.gguf";
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let wrong_model = root.path().join("custom").join("wrong-quant.gguf");
+            std::fs::create_dir_all(wrong_model.parent().unwrap()).unwrap();
+            std::fs::write(&wrong_model, b"wrong-quant-bytes").unwrap();
+            let wrong_str = wrong_model.to_string_lossy().into_owned();
+
+            let mut store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "worker".into(),
+                    model_path: Some(wrong_str),
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+
+            let activation =
+                activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
+            assert!(activation.persist_error.is_none());
+            assert!(activation.pending_model_verification.is_some());
+            assert!(!app_data.join(QUESTION_FILE).exists());
+
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.arm_pending(activation.pending_model_verification);
+            let state = state_with_store(&app_data, store);
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let calls_ref = Arc::clone(&fallback_calls);
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            let outcome = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                |_path, _cancel| Ok(ModelVerifyOutcome::Invalid),
+                move |cfg| async move {
+                    assert_eq!(cfg.compute_consent, Some(true));
+                    assert_eq!(cfg.role, "observer");
+                    assert_eq!(cfg.model_path, None);
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(FallbackModelResult::Ready(downloaded_model.into()))
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                outcome,
+                StartupModelPrepOutcome::PromotedFromFallback(_)
+            ));
+            assert!(coordinator.pending().is_none());
+            let persisted = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted.role, "worker");
+            assert_eq!(persisted.model_path.as_deref(), Some(downloaded_model));
+            assert_eq!(persisted.compute_consent, Some(true));
+            assert!(!app_data.join(QUESTION_FILE).exists());
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let models_dir = home.join(".arc").join("models");
+            std::fs::create_dir_all(&models_dir).unwrap();
+            let tampered = models_dir.join("llama-2-7b-chat.Q4_K_M.gguf");
+            std::fs::write(&tampered, b"tampered-legacy-model").unwrap();
+
+            let mut store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "observer".into(),
+                    model_path: None,
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            std::fs::write(
+                app_data.join(QUESTION_FILE),
+                br#"{"previousRole":"worker","previousModelPath":"~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf"}"#,
+            )
+            .unwrap();
+
+            let activation =
+                activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
+            assert!(activation.cleared_legacy_question);
+            assert!(!app_data.join(QUESTION_FILE).exists());
+            assert!(matches!(
+                activation.pending_model_verification,
+                Some(PendingModelVerification::LegacyQuestionCandidate { .. })
+            ));
+
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.arm_pending(activation.pending_model_verification);
+            let state = state_with_store(&app_data, store);
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            let outcome = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                |_path, _cancel| Ok(ModelVerifyOutcome::Invalid),
+                |_cfg| async { Ok(FallbackModelResult::Ready(downloaded_model.into())) },
+            )
+            .await
+            .unwrap();
+
+            assert!(matches!(
+                outcome,
+                StartupModelPrepOutcome::PromotedFromFallback(_)
+            ));
+            let persisted = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted.role, "worker");
+            assert_eq!(persisted.model_path.as_deref(), Some(downloaded_model));
+            assert_eq!(persisted.compute_consent, Some(true));
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let wrong_model = root.path().join("custom").join("wrong-on-battery.gguf");
+            std::fs::create_dir_all(wrong_model.parent().unwrap()).unwrap();
+            std::fs::write(&wrong_model, b"wrong-bytes").unwrap();
+
+            let mut store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "worker".into(),
+                    model_path: Some(wrong_model.to_string_lossy().into_owned()),
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let activation =
+                activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.arm_pending(activation.pending_model_verification);
+            let state = state_with_store(&app_data, store);
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            let outcome = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                |_path, _cancel| Ok(ModelVerifyOutcome::Invalid),
+                |_cfg| async { Ok(FallbackModelResult::Deferred(SkipReason::OnBattery)) },
+            )
+            .await
+            .unwrap();
+
+            assert!(matches!(
+                outcome,
+                StartupModelPrepOutcome::Deferred(SkipReason::OnBattery)
+            ));
+            let persisted = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted.role, "observer");
+            assert_eq!(persisted.model_path, None);
+            assert_eq!(persisted.compute_consent, Some(true));
+            assert_eq!(promotion_need(&persisted, 32), PromotionNeed::Promote);
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_activation_persist_failure_fails_closed_through_launch_and_promotion_gates_until_durable_recovery(
+    ) {
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let custom_model = root.path().join("external").join("canonical.gguf");
+            std::fs::create_dir_all(custom_model.parent().unwrap()).unwrap();
+            std::fs::write(&custom_model, b"custom-worker-model").unwrap();
+            let custom_str = custom_model.to_string_lossy().into_owned();
+
+            let mut store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "worker".into(),
+                    model_path: Some(custom_str.clone()),
+                    compute_consent: None,
+                    worker_threads: Some(5),
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+
+            let store_path = app_data.join("store.json");
+            std::fs::remove_file(&store_path).unwrap();
+            std::fs::create_dir_all(&store_path).unwrap();
+
+            let failed = activate_existing_install_at_startup(&mut store, &app_data, &home, 32, 16);
+            assert!(failed.persist_error.is_some());
+            assert!(!failed.compute_enabled);
+            assert!(failed.pending_model_verification.is_none());
+            let rolled_back = store.config.as_ref().unwrap();
+            assert_eq!(rolled_back.role, "worker");
+            assert_eq!(rolled_back.model_path.as_deref(), Some(custom_str.as_str()));
+            assert_eq!(rolled_back.compute_consent, None);
+
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.block_for_startup_activation_persist_failure();
+
+            let blocked_launch = effective_launch_config_for_pending_verification_with(
+                rolled_back.clone(),
+                &coordinator,
+            );
+            assert_eq!(blocked_launch.role, "observer");
+            assert_eq!(blocked_launch.model_path, None);
+
+            let state = state_with_store(&app_data, store);
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+
+            let prep_err = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                |_path, _cancel| panic!("persist-blocked startup must not verify"),
+                |_cfg| async { panic!("persist-blocked startup must not download") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(prep_err, STARTUP_ACTIVATION_PERSIST_BLOCKED);
+
+            let blocked_facts = background_promotion_facts_with(
+                &ctx,
+                &home,
+                false,
+                true,
+                |_tier| async { panic!("persist-blocked facts must not probe cached models") },
+                |_tier| async { panic!("persist-blocked facts must not probe disk space") },
+            )
+            .await;
+            assert!(coordinator.is_startup_activation_persist_blocked());
+            assert_eq!(blocked_facts.need, PromotionNeed::NoConsent);
+            assert_eq!(
+                plan_tick(blocked_facts, &MainsUnmetered),
+                TickPlan::Inactive(InactiveReason::NoConsent)
+            );
+            let still_saved = state.store.lock().await.config.clone().unwrap();
+            assert_eq!(still_saved.role, "worker");
+            assert_eq!(still_saved.model_path.as_deref(), Some(custom_str.as_str()));
+            assert_eq!(still_saved.compute_consent, None);
+
+            std::fs::remove_dir(&store_path).unwrap();
+
+            let recovered_facts = background_promotion_facts_with(
+                &ctx,
+                &home,
+                false,
+                true,
+                |_tier| async { false },
+                |_tier| async { None },
+            )
+            .await;
+            assert!(!coordinator.is_startup_activation_persist_blocked());
+            assert_eq!(
+                coordinator.pending(),
+                Some(PendingModelVerification::SavedSelection {
+                    configured_model_path: custom_str.clone(),
+                    resolved_path: custom_model.clone(),
+                })
+            );
+            assert_eq!(recovered_facts.need, PromotionNeed::Ready);
+            assert_eq!(
+                plan_tick(recovered_facts, &MainsUnmetered),
+                TickPlan::Promote
+            );
+
+            let persisted_after_retry = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted_after_retry.compute_consent, Some(true));
+            assert_eq!(
+                persisted_after_retry.model_path.as_deref(),
+                Some(custom_str.as_str())
+            );
+            let pre_verify_launch = effective_launch_config_for_pending_verification_with(
+                persisted_after_retry,
+                &coordinator,
+            );
+            assert_eq!(pre_verify_launch.role, "observer");
+            assert_eq!(pre_verify_launch.model_path, None);
+
+            let expected_path = custom_model;
+            let verified = reconcile_startup_model_prep_with(
+                &ctx,
+                &|| None,
+                move |path, _cancel| {
+                    assert_eq!(path, expected_path);
+                    Ok(ModelVerifyOutcome::Verified)
+                },
+                |_cfg| async { panic!("valid custom path must not download") },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                verified,
+                StartupModelPrepOutcome::VerifiedSavedSelection
+            ));
+            let post_verify_launch = effective_launch_config_for_pending_verification_with(
+                Store::load_from(&app_data).config.unwrap(),
+                &coordinator,
+            );
+            assert_eq!(post_verify_launch.role, "worker");
+            assert_eq!(
+                post_verify_launch.model_path.as_deref(),
+                Some(custom_str.as_str())
+            );
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let custom_model = root.path().join("external").join("opt-out.gguf");
+            std::fs::create_dir_all(custom_model.parent().unwrap()).unwrap();
+            std::fs::write(&custom_model, b"opt-out-model").unwrap();
+            let custom_str = custom_model.to_string_lossy().into_owned();
+
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "worker".into(),
+                    model_path: Some(custom_str),
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let store_path = app_data.join("store.json");
+            std::fs::remove_file(&store_path).unwrap();
+            std::fs::create_dir_all(&store_path).unwrap();
+
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.block_for_startup_activation_persist_failure();
+
+            assert!(update_stored_config(&state, withdraw_compute_consent)
+                .await
+                .is_err());
+            assert!(coordinator.is_startup_activation_persist_blocked());
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .await
+                    .config
+                    .as_ref()
+                    .unwrap()
+                    .compute_consent,
+                None
+            );
+
+            std::fs::remove_dir(&store_path).unwrap();
+            let opted_out = update_stored_config(&state, withdraw_compute_consent)
+                .await
+                .unwrap();
+            recover_startup_activation_persist_block_after_explicit_save(
+                &coordinator,
+                &opted_out,
+                &home,
+            );
+            assert!(!coordinator.is_startup_activation_persist_blocked());
+            assert!(coordinator.pending().is_none());
+            let persisted = Store::load_from(&app_data).config.unwrap();
+            assert_eq!(persisted.compute_consent, Some(false));
+            assert_eq!(persisted.role, "observer");
+            assert_eq!(persisted.model_path, None);
+
+            let cancel_watch = state.startup_retry_cancel.subscribe();
+            let ctx = prep_ctx(&state, &coordinator, &cancel_watch);
+            let facts = background_promotion_facts_with(
+                &ctx,
+                &home,
+                false,
+                true,
+                |_tier| async { false },
+                |_tier| async { None },
+            )
+            .await;
+            assert_eq!(
+                plan_tick(facts, &MainsUnmetered),
+                TickPlan::Inactive(InactiveReason::NoConsent)
+            );
+        }
+
+        {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let app_data = root.path().join("app-data");
+            let custom_model = root.path().join("external").join("explicit-on.gguf");
+            std::fs::create_dir_all(custom_model.parent().unwrap()).unwrap();
+            std::fs::write(&custom_model, b"explicit-on-model").unwrap();
+            let custom_str = custom_model.to_string_lossy().into_owned();
+
+            let store = Store {
+                identity: Some(test_identity()),
+                config: Some(NodeConfig {
+                    role: "worker".into(),
+                    model_path: Some(custom_str.clone()),
+                    compute_consent: None,
+                    ..NodeConfig::default()
+                }),
+                ..Store::default()
+            };
+            store.save_to(&app_data).unwrap();
+            let state = state_with_store(&app_data, store);
+            let coordinator = ModelVerificationCoordinator::new();
+            coordinator.block_for_startup_activation_persist_failure();
+
+            let saved = update_stored_config(&state, record_explicit_compute_consent)
+                .await
+                .unwrap();
+            recover_startup_activation_persist_block_after_explicit_save(
+                &coordinator,
+                &saved,
+                &home,
+            );
+            assert!(!coordinator.is_startup_activation_persist_blocked());
+            assert_eq!(
+                coordinator.pending(),
+                Some(PendingModelVerification::SavedSelection {
+                    configured_model_path: custom_str,
+                    resolved_path: custom_model,
+                })
+            );
+            let launch_before_verify =
+                effective_launch_config_for_pending_verification_with(saved, &coordinator);
+            assert_eq!(launch_before_verify.role, "observer");
+            assert_eq!(launch_before_verify.model_path, None);
+        }
+    }
+
+    #[test]
+    fn existing_model_candidates_and_persist_failure_gating_stay_intact() {
+        let home = Path::new("/Users/ada");
+        assert_eq!(
+            existing_model_candidates_for_tier("standard", home),
+            vec![
+                home.join(".arc").join("models").join("standard.gguf"),
+                home.join(".arc")
+                    .join("models")
+                    .join("llama-2-7b-chat.Q4_K_M.gguf"),
+            ]
+        );
+
+        let lib_rs = include_str!("lib.rs");
+        assert!(lib_rs.contains("startup_activation_persisted = false;"));
+        assert!(lib_rs.contains("commands::block_startup_activation_persist_failure();"));
+        assert!(lib_rs.contains("if startup_activation_persisted {"));
+        let awake_start = lib_rs
+            .find("sharing_awake::set_enabled(")
+            .expect("sharing_awake::set_enabled");
+        let autostart_offset = lib_rs[awake_start..]
+            .find("let autostart_desired =")
+            .expect("autostart_desired");
+        assert!(lib_rs[awake_start..awake_start + autostart_offset]
+            .contains("startup_activation_persisted"));
+
+        let commands_rs = include_str!("commands.rs");
+        let coord_start = commands_rs
+            .find("pub(crate) struct ModelVerificationCoordinator {")
+            .expect("ModelVerificationCoordinator");
+        let global_start = commands_rs
+            .find("fn global_model_verification()")
+            .expect("global_model_verification");
+        let coord_body = &commands_rs[coord_start..global_start];
+        assert!(!coord_body.contains("cancel_bridge"));
+        assert!(!coord_body.contains("idle_tx"));
+        assert!(coord_body.contains("tokio::sync::Mutex<Option<VerificationJoinHandle>>"));
+
+        let stop_start = commands_rs
+            .find("pub(crate) async fn stop_node_inner(")
+            .expect("stop_node_inner");
+        let shutdown_start = commands_rs
+            .find("pub(crate) async fn stop_node_for_app_shutdown(")
+            .expect("stop_node_for_app_shutdown");
+        let after_shutdown = commands_rs
+            .find("async fn current_autostart_allowed(")
+            .expect("current_autostart_allowed");
+        assert!(commands_rs[stop_start..shutdown_start].contains("cancel_active_and_drain().await"));
+        assert!(
+            commands_rs[shutdown_start..after_shutdown].contains("cancel_active_and_drain().await")
+        );
+        assert!(commands_rs[..stop_start].contains(
+            "let recovery_config = effective_launch_config_for_pending_verification(config.clone());"
+        ));
     }
 }
 

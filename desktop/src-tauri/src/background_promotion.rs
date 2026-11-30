@@ -151,9 +151,7 @@ pub(crate) enum Trigger {
 pub(crate) enum SkipReason {
     OnBattery,
     MeteredNetwork,
-    DiskFull {
-        needed_bytes: u64,
-    },
+    DiskFull { needed_bytes: u64 },
     InFlight,
 }
 
@@ -387,7 +385,7 @@ fn parse_networkmanager_metered(output: &str) -> Option<bool> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StopReason {
+pub(crate) enum InactiveReason {
     NoConsent,
     Ineligible,
 }
@@ -404,7 +402,7 @@ pub(crate) struct PromotionFacts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TickPlan {
-    Stop(StopReason),
+    Inactive(InactiveReason),
     Skip(SkipReason),
     Monitor,
     Promote,
@@ -412,10 +410,10 @@ pub(crate) enum TickPlan {
 
 pub(crate) fn plan_tick(facts: PromotionFacts, conditions: &impl DownloadConditions) -> TickPlan {
     let needs_download = match facts.need {
-        PromotionNeed::NoConsent => return TickPlan::Stop(StopReason::NoConsent),
-        PromotionNeed::Ineligible => return TickPlan::Stop(StopReason::Ineligible),
+        PromotionNeed::NoConsent => return TickPlan::Inactive(InactiveReason::NoConsent),
+        PromotionNeed::Ineligible => return TickPlan::Inactive(InactiveReason::Ineligible),
         PromotionNeed::Ready | PromotionNeed::Promote if !facts.model_fits => {
-            return TickPlan::Stop(StopReason::Ineligible);
+            return TickPlan::Inactive(InactiveReason::Ineligible);
         }
         PromotionNeed::Ready if !facts.model_unavailable => {
             if !facts.running_as_observer {
@@ -480,17 +478,11 @@ pub(crate) trait TickEnv {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TickOutcome {
-    Stopped(StopReason),
+    Inactive(InactiveReason),
     Skipped(SkipReason),
     Monitoring,
     Promoted,
     Failed(String),
-}
-
-impl TickOutcome {
-    pub(crate) fn ends_loop(&self) -> bool {
-        matches!(self, TickOutcome::Stopped(_))
-    }
 }
 
 pub(crate) async fn background_tick<E: TickEnv>(
@@ -498,7 +490,7 @@ pub(crate) async fn background_tick<E: TickEnv>(
     conditions: &impl DownloadConditions,
 ) -> TickOutcome {
     match plan_tick(env.facts().await, conditions) {
-        TickPlan::Stop(reason) => TickOutcome::Stopped(reason),
+        TickPlan::Inactive(reason) => TickOutcome::Inactive(reason),
         TickPlan::Skip(reason) => TickOutcome::Skipped(reason),
         TickPlan::Monitor => TickOutcome::Monitoring,
         TickPlan::Promote => match env.promote_unless_busy().await {
@@ -573,6 +565,9 @@ pub(crate) async fn run_retry_loop(app: tauri::AppHandle) {
                 continue;
             }
         }
+        if crate::app_shutdown::is_shutdown_active(&app) {
+            return;
+        }
         let Some(state) = app.try_state::<crate::AppState>() else {
             return;
         };
@@ -583,8 +578,11 @@ pub(crate) async fn run_retry_loop(app: tauri::AppHandle) {
         let outcome = background_tick(&env, &SystemConditions).await;
         record_outcome(&outcome);
         match &outcome {
-            TickOutcome::Stopped(reason) => {
-                tracing::info!(?reason, "background model download retry finished");
+            TickOutcome::Inactive(reason) => {
+                tracing::debug!(
+                    ?reason,
+                    "compute inactive; continuing bounded settings reconciliation"
+                );
             }
             TickOutcome::Skipped(reason) => {
                 tracing::info!(
@@ -603,9 +601,6 @@ pub(crate) async fn run_retry_loop(app: tauri::AppHandle) {
             TickOutcome::Failed(error) => {
                 tracing::warn!(%error, "background model download retry failed; trying again later");
             }
-        }
-        if outcome.ends_loop() {
-            return;
         }
         schedule.after_tick(Instant::now());
     }
@@ -742,10 +737,9 @@ mod tests {
             let flight = flight.clone();
             tokio::spawn(async move {
                 flight
-                    .run_or_join(
-                        std::future::pending::<Result<u32, String>>,
-                        || Err("interrupted".into()),
-                    )
+                    .run_or_join(std::future::pending::<Result<u32, String>>, || {
+                        Err("interrupted".into())
+                    })
                     .await
             })
         };
@@ -909,11 +903,11 @@ mod tests {
         );
         assert_eq!(
             plan_tick(facts(PromotionNeed::NoConsent), &MAINS_UNMETERED),
-            TickPlan::Stop(StopReason::NoConsent)
+            TickPlan::Inactive(InactiveReason::NoConsent)
         );
         assert_eq!(
             plan_tick(facts(PromotionNeed::Ineligible), &MAINS_UNMETERED),
-            TickPlan::Stop(StopReason::Ineligible)
+            TickPlan::Inactive(InactiveReason::Ineligible)
         );
         assert_eq!(
             plan_tick(
@@ -942,7 +936,7 @@ mod tests {
                 },
                 &MAINS_UNMETERED
             ),
-            TickPlan::Stop(StopReason::Ineligible)
+            TickPlan::Inactive(InactiveReason::Ineligible)
         );
         assert_eq!(
             plan_tick(
@@ -992,31 +986,27 @@ mod tests {
 
         let steady_or_stopped = background_tick(&env, &restricted).await;
         assert_eq!(steady_or_stopped, TickOutcome::Monitoring);
-        assert!(!steady_or_stopped.ends_loop());
         assert_eq!(wait_for_outcome(&steady_or_stopped), None);
         assert_eq!(env.state.lock().unwrap().restarts, 0);
 
         env.state.lock().unwrap().facts.running_as_observer = true;
         let reconciled = background_tick(&env, &restricted).await;
         assert_eq!(reconciled, TickOutcome::Promoted);
-        assert!(!reconciled.ends_loop());
         assert_eq!(env.state.lock().unwrap().restarts, 1);
 
         let after_reconcile = background_tick(&env, &restricted).await;
         assert_eq!(after_reconcile, TickOutcome::Monitoring);
-        assert!(!after_reconcile.ends_loop());
         assert_eq!(env.state.lock().unwrap().restarts, 1);
 
         env.state.lock().unwrap().facts.need = PromotionNeed::NoConsent;
         env.state.lock().unwrap().facts.running_as_observer = true;
         let opted_out = background_tick(&env, &restricted).await;
-        assert_eq!(opted_out, TickOutcome::Stopped(StopReason::NoConsent));
-        assert!(opted_out.ends_loop());
+        assert_eq!(opted_out, TickOutcome::Inactive(InactiveReason::NoConsent));
         assert_eq!(env.state.lock().unwrap().restarts, 1);
     }
 
     #[tokio::test]
-    async fn no_consent_and_ineligible_explicitly_end_monitoring_loop() {
+    async fn inactive_workers_do_not_download_or_restart_during_monitoring() {
         let no_consent = env(
             PromotionFacts {
                 running_as_observer: true,
@@ -1026,8 +1016,7 @@ mod tests {
             Some(Ok(())),
         );
         let outcome = background_tick(&no_consent, &MAINS_UNMETERED).await;
-        assert_eq!(outcome, TickOutcome::Stopped(StopReason::NoConsent));
-        assert!(outcome.ends_loop());
+        assert_eq!(outcome, TickOutcome::Inactive(InactiveReason::NoConsent));
         assert_eq!(no_consent.promotions.load(Ordering::SeqCst), 0);
 
         for ineligible_facts in [
@@ -1039,9 +1028,45 @@ mod tests {
         ] {
             let ineligible = env(ineligible_facts, Some(Ok(())));
             let outcome = background_tick(&ineligible, &MAINS_UNMETERED).await;
-            assert_eq!(outcome, TickOutcome::Stopped(StopReason::Ineligible));
-            assert!(outcome.ends_loop());
+            assert_eq!(outcome, TickOutcome::Inactive(InactiveReason::Ineligible));
             assert_eq!(ineligible.promotions.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn inactive_install_resumes_after_enrollment_or_memory_change_and_download_retry() {
+        for initial in [PromotionNeed::NoConsent, PromotionNeed::Ineligible] {
+            let mut environment = env(facts(initial), Some(Ok(())));
+            for _ in 0..3 {
+                assert!(matches!(
+                    background_tick(&environment, &MAINS_UNMETERED).await,
+                    TickOutcome::Inactive(_)
+                ));
+            }
+            assert_eq!(environment.promotions.load(Ordering::SeqCst), 0);
+            environment.facts = facts(PromotionNeed::Promote);
+            environment.result = Some(Err("transient model download failure".into()));
+            assert!(matches!(
+                background_tick(&environment, &MAINS_UNMETERED).await,
+                TickOutcome::Failed(_)
+            ));
+            environment.result = Some(Ok(()));
+            assert_eq!(
+                background_tick(&environment, &MAINS_UNMETERED).await,
+                TickOutcome::Promoted
+            );
+            assert_eq!(environment.promotions.load(Ordering::SeqCst), 2);
+            environment.facts = facts(PromotionNeed::Ready);
+            assert_eq!(
+                background_tick(&environment, &MAINS_UNMETERED).await,
+                TickOutcome::Monitoring
+            );
+            environment.facts = facts(PromotionNeed::NoConsent);
+            assert_eq!(
+                background_tick(&environment, &MAINS_UNMETERED).await,
+                TickOutcome::Inactive(InactiveReason::NoConsent)
+            );
+            assert_eq!(environment.promotions.load(Ordering::SeqCst), 2);
         }
     }
 
@@ -1055,7 +1080,6 @@ mod tests {
             Some(Ok(())),
         );
         let outcome = background_tick(&environment, &MAINS_UNMETERED).await;
-        assert!(!outcome.ends_loop());
         assert_eq!(
             wait_for_outcome(&outcome),
             Some(crate::types::ModelDownloadWait::DiskFull { needed_bytes: 4096 })
@@ -1098,7 +1122,7 @@ mod tests {
         );
         assert_eq!(wait_for_outcome(&TickOutcome::Promoted), None);
         assert_eq!(
-            wait_for_outcome(&TickOutcome::Stopped(StopReason::NoConsent)),
+            wait_for_outcome(&TickOutcome::Inactive(InactiveReason::NoConsent)),
             None
         );
         assert_eq!(
@@ -1154,7 +1178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tick_promotes_retries_after_failure_skips_in_flight_and_stops() {
+    async fn a_tick_promotes_retries_after_failure_and_skips_inactive_or_busy_workers() {
         let promote = env(facts(PromotionNeed::Promote), Some(Ok(())));
         assert_eq!(
             background_tick(&promote, &MAINS_UNMETERED).await,
@@ -1165,15 +1189,10 @@ mod tests {
         let failing = env(facts(PromotionNeed::Promote), Some(Err("stalled".into())));
         let outcome = background_tick(&failing, &MAINS_UNMETERED).await;
         assert_eq!(outcome, TickOutcome::Failed("stalled".into()));
-        assert!(
-            !outcome.ends_loop(),
-            "a failed download is retried at the next tick"
-        );
 
         let busy = env(facts(PromotionNeed::Promote), None);
         let outcome = background_tick(&busy, &MAINS_UNMETERED).await;
         assert_eq!(outcome, TickOutcome::Skipped(SkipReason::InFlight));
-        assert!(!outcome.ends_loop());
 
         let repair = env(
             PromotionFacts {
@@ -1195,13 +1214,12 @@ mod tests {
         let ready = env(facts(PromotionNeed::Ready), Some(Ok(())));
         let outcome = background_tick(&ready, &MAINS_UNMETERED).await;
         assert_eq!(outcome, TickOutcome::Monitoring);
-        assert!(!outcome.ends_loop());
         assert_eq!(ready.promotions.load(Ordering::SeqCst), 0);
 
         for need in [PromotionNeed::NoConsent, PromotionNeed::Ineligible] {
             let done = env(facts(need), Some(Ok(())));
             let outcome = background_tick(&done, &MAINS_UNMETERED).await;
-            assert!(outcome.ends_loop(), "{need:?} ends the loop");
+            assert!(matches!(outcome, TickOutcome::Inactive(_)));
             assert_eq!(done.promotions.load(Ordering::SeqCst), 0);
         }
 

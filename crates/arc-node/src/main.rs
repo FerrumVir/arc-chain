@@ -666,6 +666,32 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_community: bool,
 
+    /// Disable automatic discovery and download of a GGUF model from standard
+    /// paths (./llama2-7b.gguf, $HOME/.arc-models/, /opt/arc/, /var/lib/arc/).
+    ///
+    /// Use for explicit observer launches that must stay model-free even when
+    /// a model file exists on disk. Incompatible with compute, model-loading,
+    /// and auto-download flags.
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with_all = [
+            "community",
+            "model",
+            "full_integer_worker",
+            "community_shard_worker",
+            "community_shard_coordinator",
+            "tokenizer_only",
+            "shard_ranges",
+            "shard_start",
+            "shard_end",
+            "auto_shard_join",
+            "native_inference_runtime",
+            "native_inference_artifact",
+        ]
+    )]
+    no_model_autodiscovery: bool,
+
     /// Keep this computer from idle-sleeping while the community worker
     /// computes a job, so an assignment is not lost halfway (macOS
     /// `caffeinate`, Linux `systemd-inhibit`, Windows
@@ -5898,6 +5924,71 @@ fn node_runtime_roles(chain_participation_enabled: bool, protocol_major: u16) ->
     }
 }
 
+fn validate_model_discovery_policy(cli: &Cli) -> Result<()> {
+    if !cli.no_model_autodiscovery {
+        return Ok(());
+    }
+    ensure!(
+        !cli.community,
+        "--no-model-autodiscovery is incompatible with --community; remove --no-model-autodiscovery to auto-discover or download a model, or remove --community for observer mode"
+    );
+    ensure!(
+        cli.model.is_none(),
+        "--no-model-autodiscovery is incompatible with --model; remove --no-model-autodiscovery to load the configured model, or omit --model for observer mode"
+    );
+    ensure!(
+        !cli.full_integer_worker,
+        "--no-model-autodiscovery is incompatible with --full-integer-worker; remove --no-model-autodiscovery and pass --model <exact GGUF path> to run a whole-model worker"
+    );
+    ensure!(
+        !cli.community_shard_worker,
+        "--no-model-autodiscovery is incompatible with --community-shard-worker; remove --no-model-autodiscovery and pass --model <exact GGUF path> to run a partial-shard worker"
+    );
+    ensure!(
+        !cli.community_shard_coordinator,
+        "--no-model-autodiscovery is incompatible with --community-shard-coordinator; shard coordinators require an explicit canonical --model"
+    );
+    ensure!(
+        !cli.tokenizer_only,
+        "--no-model-autodiscovery is incompatible with --tokenizer-only; remove --no-model-autodiscovery when loading a tokenizer"
+    );
+    ensure!(
+        cli.shard_ranges.is_empty()
+            && cli.shard_start.is_none()
+            && cli.shard_end.is_none()
+            && !cli.auto_shard_join,
+        "--no-model-autodiscovery is incompatible with validator shard-holder flags (--shard-range, --shard-start, --shard-end, --auto-shard-join)"
+    );
+    ensure!(
+        !cli.native_inference_runtime,
+        "--no-model-autodiscovery is incompatible with --native-inference-runtime; remove --no-model-autodiscovery to run the native inference worker"
+    );
+    ensure!(
+        cli.native_inference_artifact.is_none(),
+        "--no-model-autodiscovery is incompatible with --native-inference-artifact; remove --no-model-autodiscovery to load a native model artifact, or omit --native-inference-artifact for observer mode"
+    );
+    Ok(())
+}
+
+fn should_auto_discover_model(cli: &Cli) -> Result<bool> {
+    validate_model_discovery_policy(cli)?;
+    Ok(!cli.no_model_autodiscovery
+        && !cli.community_shard_worker
+        && (cli.community || cli.community_mode || cli.stake == 0)
+        && cli.model.is_none())
+}
+
+fn resolve_community_networking(
+    cli: &Cli,
+    stake: u64,
+    community_rpc_bases: &[String],
+) -> (bool, bool) {
+    let community_mode =
+        (cli.community_mode || stake == 0) && !cli.no_community && !cli.community_shard_worker;
+    let community_networking = community_mode && !community_rpc_bases.is_empty();
+    (community_mode, community_networking)
+}
+
 fn validate_full_integer_worker_role(
     cli: &Cli,
     stake: u64,
@@ -5906,6 +5997,10 @@ fn validate_full_integer_worker_role(
     if !cli.full_integer_worker {
         return Ok(());
     }
+    ensure!(
+        !cli.no_model_autodiscovery,
+        "--full-integer-worker is incompatible with --no-model-autodiscovery; remove --no-model-autodiscovery and pass --model <exact GGUF path>"
+    );
     ensure!(
         !cli.community_shard_worker,
         "--full-integer-worker is incompatible with --community-shard-worker; whole-model and partial-shard worker roles cannot be combined"
@@ -6072,6 +6167,10 @@ fn validate_community_shard_worker_role(
     ensure!(
         !cli.no_community,
         "--community-shard-worker is incompatible with --no-community"
+    );
+    ensure!(
+        !cli.no_model_autodiscovery,
+        "--community-shard-worker is incompatible with --no-model-autodiscovery"
     );
     ensure!(
         !cli.full_integer_worker,
@@ -7570,6 +7669,7 @@ async fn run_arc_node() -> Result<()> {
     tracing::info!("lifecycle signal handlers armed before node initialization");
     let mut runtime_tasks = Vec::<tokio::task::JoinHandle<()>>::new();
 
+    validate_model_discovery_policy(&cli)?;
     if cli.community {
         if cli.stake != 0 {
             tracing::info!(
@@ -7580,10 +7680,7 @@ async fn run_arc_node() -> Result<()> {
         }
         cli.community_mode = true;
     }
-    if !cli.community_shard_worker
-        && (cli.community || cli.community_mode || cli.stake == 0)
-        && cli.model.is_none()
-    {
+    if should_auto_discover_model(&cli)? {
         cli.model = auto_discover_model();
         if cli.model.is_none() && cli.community {
             cli.model = auto_download_model(&shutdown_requested).await;
@@ -7612,6 +7709,10 @@ async fn run_arc_node() -> Result<()> {
                 );
             }
         }
+    } else if cli.no_model_autodiscovery {
+        tracing::info!(
+            "--no-model-autodiscovery: skipping default-path model discovery and auto-download"
+        );
     }
     if complete_startup_shutdown_if_requested(&shutdown_requested, None, &desktop_shutdown_receipt)?
     {
@@ -9099,9 +9200,8 @@ async fn run_arc_node() -> Result<()> {
         return Ok(());
     }
 
-    let community_mode =
-        (cli.community_mode || stake == 0) && !cli.no_community && !cli.community_shard_worker;
-    let community_networking = community_mode && !community_rpc_bases.is_empty();
+    let (community_mode, community_networking) =
+        resolve_community_networking(&cli, stake, &community_rpc_bases);
     let worker_model = if community_networking {
         resolve_community_worker_model(inference_model.as_deref(), model_artifact_id)
     } else {
@@ -15818,5 +15918,414 @@ mod tests {
         assert!(!*val_bg_rx.borrow());
         assert!(!*val_shutdown_rx.borrow());
         assert!(val_fatal_error.lock().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod model_autodiscovery_policy_tests {
+    use super::*;
+
+    fn parse_guarded_observer() -> Cli {
+        Cli::try_parse_from(["arc-node", "--no-model-autodiscovery"]).unwrap()
+    }
+
+    #[test]
+    fn stake_zero_and_community_preserve_autodiscovery_until_opt_out() {
+        let help = Cli::command().render_help().to_string();
+        assert!(
+            help.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                .any(|token| token == "--no-model-autodiscovery"),
+            "CLI help must advertise --no-model-autodiscovery as a standalone token"
+        );
+
+        for args in [
+            vec!["arc-node"],
+            vec!["arc-node", "--stake", "0"],
+            vec!["arc-node", "--community"],
+            vec!["arc-node", "--stake", "500000", "--community"],
+            vec!["arc-node", "--community-mode"],
+            vec!["arc-node", "--stake", "0", "--no-community"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(!cli.no_model_autodiscovery, "{args:?}");
+            assert!(
+                should_auto_discover_model(&cli).unwrap(),
+                "{args:?} must preserve standalone auto-discovery"
+            );
+        }
+
+        for args in [
+            vec!["arc-node", "--stake", "500000"],
+            vec!["arc-node", "--model", "/tmp/test.gguf"],
+            vec!["arc-node", "--stake", "0", "--no-model-autodiscovery"],
+            vec![
+                "arc-node",
+                "--stake",
+                "0",
+                "--no-community",
+                "--no-model-autodiscovery",
+            ],
+            vec![
+                "arc-node",
+                "--stake",
+                "0",
+                "--min-stake",
+                "0",
+                "--community-mode",
+                "--community-rpc-url",
+                "https://149.28.32.76",
+                "--no-model-autodiscovery",
+            ],
+            vec![
+                "arc-node",
+                "--community-shard-worker",
+                "--model",
+                "/tmp/test.gguf",
+                "--community-shard-coordinator-url",
+                "https://coordinator.example.com",
+                "--community-shard-coordinator-id",
+                "1111111111111111111111111111111111111111111111111111111111111111",
+                "--community-shard-transaction-domain",
+                "2222222222222222222222222222222222222222222222222222222222222222",
+                "--community-shard-expected-model-id",
+                "3333333333333333333333333333333333333333333333333333333333333333",
+                "--community-shard-max-working-set-bytes",
+                "536870912",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(
+                !should_auto_discover_model(&cli).unwrap(),
+                "{args:?} must skip default-path auto-discovery"
+            );
+        }
+    }
+
+    #[test]
+    fn no_model_autodiscovery_rejects_conflicting_flags_at_parse_and_validation() {
+        let conflicting_invocations: &[(&[&str], &str)] = &[
+            (
+                &["arc-node", "--no-model-autodiscovery", "--community"],
+                "--community",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--model",
+                    "/tmp/model.gguf",
+                ],
+                "--model",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--full-integer-worker",
+                ],
+                "--full-integer-worker",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--community-shard-worker",
+                ],
+                "--community-shard-worker",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--community-shard-coordinator",
+                ],
+                "--community-shard-coordinator",
+            ),
+            (
+                &["arc-node", "--no-model-autodiscovery", "--tokenizer-only"],
+                "--tokenizer-only",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--shard-range",
+                    "0:4",
+                ],
+                "--shard-range",
+            ),
+            (
+                &["arc-node", "--no-model-autodiscovery", "--shard-start", "0"],
+                "--shard-start",
+            ),
+            (
+                &["arc-node", "--no-model-autodiscovery", "--shard-end", "4"],
+                "--shard-end",
+            ),
+            (
+                &["arc-node", "--no-model-autodiscovery", "--auto-shard-join"],
+                "--auto-shard-join",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--native-inference-activation",
+                    "/tmp/native-activation.json",
+                    "--native-inference-runtime",
+                ],
+                "--native-inference-runtime",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--native-inference-artifact",
+                    "/tmp/native-model.gguf",
+                ],
+                "--native-inference-artifact",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--native-inference-activation",
+                    "/tmp/native-activation.json",
+                    "--native-inference-runtime",
+                    "--enable-native-inference-requests",
+                ],
+                "--native-inference-runtime",
+            ),
+            (
+                &[
+                    "arc-node",
+                    "--no-model-autodiscovery",
+                    "--native-inference-activation",
+                    "/tmp/native-activation.json",
+                    "--native-inference-runtime",
+                    "--native-inference-qualification",
+                    "/tmp/native-qualification.json",
+                    "--native-package-manifest",
+                    "/tmp/native-manifest.json",
+                    "--native-row-workers",
+                    "/tmp/native-rows.json",
+                    "--native-low-residency",
+                ],
+                "--native-inference-runtime",
+            ),
+        ];
+        for (argv, expected_flag) in conflicting_invocations {
+            let error = Cli::try_parse_from(*argv)
+                .expect_err("contradictory model-discovery flag must fail at parse time");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{argv:?}: {error}"
+            );
+            let rendered = error.to_string();
+            assert!(rendered.contains("--no-model-autodiscovery"), "{rendered}");
+            assert!(rendered.contains(expected_flag), "{rendered}");
+        }
+
+        let mut mutations: Vec<(&str, Cli)> = Vec::new();
+        let mut with_community = parse_guarded_observer();
+        with_community.community = true;
+        mutations.push(("--community", with_community));
+        let mut with_model = parse_guarded_observer();
+        with_model.model = Some("/tmp/model.gguf".into());
+        mutations.push(("--model", with_model));
+        let mut with_full = parse_guarded_observer();
+        with_full.full_integer_worker = true;
+        mutations.push(("--full-integer-worker", with_full));
+        let mut with_shard = parse_guarded_observer();
+        with_shard.community_shard_worker = true;
+        mutations.push(("--community-shard-worker", with_shard));
+        let mut with_coord = parse_guarded_observer();
+        with_coord.community_shard_coordinator = true;
+        mutations.push(("--community-shard-coordinator", with_coord));
+        let mut with_tokenizer = parse_guarded_observer();
+        with_tokenizer.tokenizer_only = true;
+        mutations.push(("--tokenizer-only", with_tokenizer));
+        let mut with_range = parse_guarded_observer();
+        with_range.shard_ranges.push("0:4".into());
+        mutations.push(("--shard-range", with_range));
+        let mut with_start = parse_guarded_observer();
+        with_start.shard_start = Some(0);
+        mutations.push(("--shard-start", with_start));
+        let mut with_end = parse_guarded_observer();
+        with_end.shard_end = Some(4);
+        mutations.push(("--shard-end", with_end));
+        let mut with_auto_join = parse_guarded_observer();
+        with_auto_join.auto_shard_join = true;
+        mutations.push(("--auto-shard-join", with_auto_join));
+        let mut with_native_runtime = parse_guarded_observer();
+        with_native_runtime.native_inference_runtime = true;
+        mutations.push(("--native-inference-runtime", with_native_runtime));
+        let mut with_native_artifact = parse_guarded_observer();
+        with_native_artifact.native_inference_artifact =
+            Some(PathBuf::from("/tmp/native-model.gguf"));
+        mutations.push(("--native-inference-artifact", with_native_artifact));
+
+        for (expected_flag, mutated) in mutations {
+            let err = should_auto_discover_model(&mutated)
+                .expect_err("validation must reject contradictory model-discovery state");
+            let text = err.to_string();
+            assert!(text.contains("--no-model-autodiscovery"), "{text}");
+            assert!(text.contains(expected_flag), "{text}");
+        }
+
+        let mut full_cli = parse_guarded_observer();
+        full_cli.full_integer_worker = true;
+        let full_err =
+            validate_full_integer_worker_role(&full_cli, 0, &["https://149.28.32.76".to_string()])
+                .unwrap_err();
+        assert!(full_err.to_string().contains("--no-model-autodiscovery"));
+
+        let mut shard_cli = parse_guarded_observer();
+        shard_cli.community_shard_worker = true;
+        let shard_err =
+            validate_community_shard_worker_role(&shard_cli, 0, &[], false, 1, 4).unwrap_err();
+        assert!(shard_err.to_string().contains("--no-model-autodiscovery"));
+    }
+
+    #[test]
+    fn no_model_autodiscovery_allows_desktop_and_headless_observer_modes() {
+        let desktop_observer = Cli::try_parse_from([
+            "arc-node",
+            "--stake",
+            "0",
+            "--no-community",
+            "--no-model-autodiscovery",
+        ])
+        .unwrap();
+        assert!(!should_auto_discover_model(&desktop_observer).unwrap());
+        assert!(desktop_observer.model.is_none());
+        assert!(desktop_observer.no_community);
+        let desktop_role = early_worker_startup_role_for_cli(
+            &desktop_observer,
+            0,
+            false,
+            &rpc::RpcListen::Tcp("127.0.0.1:9944".into()),
+        );
+        assert!(desktop_role.is_none());
+
+        let headless_observer = Cli::try_parse_from([
+            "arc-node",
+            "--stake",
+            "0",
+            "--min-stake",
+            "0",
+            "--community-mode",
+            "--community-rpc-url",
+            "https://149.28.32.76",
+            "--no-model-autodiscovery",
+        ])
+        .unwrap();
+        assert!(!should_auto_discover_model(&headless_observer).unwrap());
+        assert!(headless_observer.model.is_none());
+        assert!(headless_observer.community_mode);
+        assert!(!headless_observer.no_community);
+        assert_eq!(
+            headless_observer.community_rpc_urls,
+            vec!["https://149.28.32.76".to_string()]
+        );
+        let headless_role = early_worker_startup_role_for_cli(
+            &headless_observer,
+            0,
+            false,
+            &rpc::RpcListen::Tcp("127.0.0.1:9090".into()),
+        );
+        assert!(headless_role.is_none());
+        assert_eq!(
+            resolve_community_networking(
+                &headless_observer,
+                0,
+                &headless_observer.community_rpc_urls
+            ),
+            (true, true)
+        );
+
+        let native_activation_observer = Cli::try_parse_from([
+            "arc-node",
+            "--stake",
+            "0",
+            "--no-model-autodiscovery",
+            "--native-inference-activation",
+            "/tmp/native-activation.json",
+        ])
+        .unwrap();
+        assert!(!should_auto_discover_model(&native_activation_observer).unwrap());
+        assert!(!native_activation_observer.native_inference_runtime);
+        assert!(
+            native_activation_observer
+                .native_inference_artifact
+                .is_none()
+        );
+        let native_role = early_worker_startup_role_for_cli(
+            &native_activation_observer,
+            0,
+            false,
+            &rpc::RpcListen::Tcp("127.0.0.1:9944".into()),
+        );
+        assert!(native_role.is_none());
+
+        let print_migration_observer = Cli::try_parse_from([
+            "arc-node",
+            "--stake",
+            "0",
+            "--no-model-autodiscovery",
+            "--native-inference-activation",
+            "/tmp/native-activation.json",
+            "--print-migration-record",
+            "--migration-activation-height",
+            "100",
+        ])
+        .unwrap();
+        assert!(!should_auto_discover_model(&print_migration_observer).unwrap());
+        assert!(print_migration_observer.print_migration_record);
+    }
+
+    #[test]
+    fn no_community_with_no_model_autodiscovery_disables_networking_even_with_community_rpc_urls() {
+        let cli = Cli::try_parse_from([
+            "arc-node",
+            "--stake",
+            "0",
+            "--no-community",
+            "--no-model-autodiscovery",
+            "--community-rpc-url",
+            "https://149.28.32.76",
+        ])
+        .unwrap();
+        assert!(!should_auto_discover_model(&cli).unwrap());
+        assert_eq!(
+            cli.community_rpc_urls,
+            vec!["https://149.28.32.76".to_string()]
+        );
+        assert_eq!(
+            resolve_community_networking(&cli, 0, &cli.community_rpc_urls),
+            (false, false)
+        );
+
+        let cli_with_community_mode = Cli::try_parse_from([
+            "arc-node",
+            "--stake",
+            "0",
+            "--community-mode",
+            "--no-community",
+            "--no-model-autodiscovery",
+            "--community-rpc-url",
+            "https://149.28.32.76",
+        ])
+        .unwrap();
+        assert!(!should_auto_discover_model(&cli_with_community_mode).unwrap());
+        assert_eq!(
+            resolve_community_networking(
+                &cli_with_community_mode,
+                0,
+                &cli_with_community_mode.community_rpc_urls
+            ),
+            (false, false)
+        );
     }
 }

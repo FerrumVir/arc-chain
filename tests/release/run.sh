@@ -42,6 +42,7 @@ for test_file in \
     "$TEST_DIR/signing_key_backup_behavior_test.sh" \
     "$TEST_DIR/installer_behavior_test.sh" \
     "$TEST_DIR/installer_shard_worker_test.sh" \
+    "$TEST_DIR/installer_auto_model_test.sh" \
     "$TEST_DIR/installer_user_transaction_test.sh"
 do
     printf '# %s\n' "${test_file##*/}"

@@ -108,45 +108,58 @@ test.describe("Explicit compute contribution choices", () => {
   });
 });
 
-test.describe("First launch after a v0.7 upgrade", () => {
-  const pendingQuestion = {
-    load_legacy_compute_question: {
-      previousRole: "worker",
-      previousModelPath: "/Users/ada/.arc/models/standard.gguf",
-      detectedBy: "the v0.7 legacy bridge release ran on this computer",
-      recordedUnixMs: 1_759_766_400_000,
-    },
-  };
-
-  test.beforeEach(async ({ page }) => {
-    await seedOnboarded(page);
-    await seedMockOverrides(page, pendingQuestion);
-  });
-
-  test("Yes, keep contributing records consent like the Settings switch", async ({
+test.describe("Upgraded installs activate automatically without a repeat opt-in prompt", () => {
+  test("never shows a repeat legacy opt-in dialog and activates before any notice click", async ({
     page,
   }) => {
+    await seedOnboarded(page);
+    await seedComputePrompt(page);
+    await seedMockOverrides(page, {
+      load_legacy_compute_question: {
+        previousRole: "worker",
+        previousModelPath: "~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf",
+        detectedBy: "v0.7 chain data was fenced on this launch",
+        recordedUnixMs: 1_759_766_400_000,
+      },
+    });
     await page.goto("/");
-    const dialog = page.getByTestId("legacy-upgrade-dialog");
-    await expect(dialog).toContainText("Your ARC node is upgrading to the new network.");
-    await expect(dialog).toContainText("Keep contributing compute?");
-    await expect(dialog.getByTestId("legacy-upgrade-yes")).toHaveText("Yes, keep contributing");
-    await expect(dialog.getByTestId("legacy-upgrade-not-now")).toHaveText("Not now");
-    await dialog.getByTestId("legacy-upgrade-yes").click();
-    await expect(dialog).toBeHidden();
+    await expect(page.getByTestId("legacy-upgrade-dialog")).toHaveCount(0);
+    const notice = page.getByTestId("compute-prompt-dialog");
+    await expect(notice).toBeVisible();
+    const beforeDismiss = await savedConfig(page);
+    expect(beforeDismiss.computeConsent).toBe(true);
+    expect(beforeDismiss.workerThreads).toBe(6);
+    await notice.getByText("Got it", { exact: true }).click();
+    await expect(notice).toBeHidden();
     await page.getByTestId("nav-settings").click();
     await expect(page.getByTestId("compute-consent-toggle")).toBeChecked();
   });
 
-  test("Not now keeps the upgraded node an observer with compute off", async ({
+  test("upgraded worker with verified model opens directly without any opt-in prompt and still allows turning off", async ({
     page,
   }) => {
+    await seedOnboarded(page);
+    await page.addInitScript(() => {
+      const data = JSON.parse(localStorage.getItem("arc-desktop-state-v1")!);
+      data.config.role = "worker";
+      data.config.modelPath = "/Users/ada/.arc/models/llama-2-7b-chat.Q4_K_M.gguf";
+      data.config.computeConsent = true;
+      data.config.computeDefaultNoticePending = false;
+      localStorage.setItem("arc-desktop-state-v1", JSON.stringify(data));
+    });
     await page.goto("/");
-    const dialog = page.getByTestId("legacy-upgrade-dialog");
-    await dialog.getByTestId("legacy-upgrade-not-now").click();
-    await expect(dialog).toBeHidden();
+    await expect(page.getByTestId("app-shell")).toBeVisible();
+    await expect(page.getByTestId("legacy-upgrade-dialog")).toHaveCount(0);
+    await expect(page.getByTestId("compute-prompt-dialog")).toHaveCount(0);
     await page.getByTestId("nav-settings").click();
-    await expect(page.getByTestId("compute-consent-toggle")).not.toBeChecked();
+    const consent = page.getByTestId("compute-consent-toggle");
+    await expect(consent).toBeChecked();
+    await consent.click();
+    await expect(consent).not.toBeChecked();
+    const updated = await savedConfig(page);
+    expect(updated.computeConsent).toBe(false);
+    expect(updated.role).toBe("observer");
+    expect(updated.modelPath).toBeNull();
   });
 });
 

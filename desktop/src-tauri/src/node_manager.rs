@@ -56,6 +56,8 @@ const REQUIRED_COMMUNITY_SHARD_WORKER_FLAGS: &[&str] = &[
     "--community-shard-expected-model-id",
     "--community-shard-max-working-set-bytes",
 ];
+const REQUIRED_OBSERVER_ISOLATION_FLAGS: &[&str] = &["--no-community", "--no-model-autodiscovery"];
+const INHERITED_UNMANAGED_NODE_ENV_VARS: &[&str] = &["ARC_COMMUNITY_RPC_URLS", "ARC_MODEL_URL"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PinnedShardCoordinator {
@@ -83,6 +85,115 @@ enum ManagedComputeLaunchMode {
         pin: PinnedShardCoordinator,
         max_working_set_bytes: u64,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObserverIsolationCapabilities {
+    Guarded,
+    LegacyDurabilityRecovery {
+        supports_no_community: bool,
+        supports_no_model_autodiscovery: bool,
+    },
+}
+
+impl ObserverIsolationCapabilities {
+    fn append_args(self, cmd: &mut Command) {
+        match self {
+            Self::Guarded => {
+                for &flag in REQUIRED_OBSERVER_ISOLATION_FLAGS {
+                    cmd.arg(flag);
+                }
+            }
+            Self::LegacyDurabilityRecovery {
+                supports_no_community,
+                supports_no_model_autodiscovery,
+            } => {
+                if supports_no_community {
+                    cmd.arg("--no-community");
+                }
+                if supports_no_model_autodiscovery {
+                    cmd.arg("--no-model-autodiscovery");
+                }
+            }
+        }
+    }
+
+    fn legacy_recovery_warning(self, binary: &Path) -> Option<String> {
+        let (supports_no_community, supports_no_model_autodiscovery) = match self {
+            Self::Guarded => return None,
+            Self::LegacyDurabilityRecovery {
+                supports_no_community,
+                supports_no_model_autodiscovery,
+            } => (supports_no_community, supports_no_model_autodiscovery),
+        };
+        let mut missing = Vec::new();
+        if !supports_no_community {
+            missing.push("--no-community");
+        }
+        if !supports_no_model_autodiscovery {
+            missing.push("--no-model-autodiscovery");
+        }
+        let residual = match (supports_no_community, supports_no_model_autodiscovery) {
+            (false, false) => {
+                "residual legacy default-path model auto-discovery and community registration remain possible"
+            }
+            (true, false) => "residual legacy default-path model auto-discovery remains possible",
+            (false, true) => "residual legacy community registration remains possible",
+            (true, true) => return None,
+        };
+        Some(format!(
+            "captured legacy recovery arc-node at {} lacks {} for observer isolation; proceeding with durability recovery only while scrubbing ARC_COMMUNITY_RPC_URLS and ARC_MODEL_URL ({residual} until recovery completes and arc-node is updated)",
+            binary.display(),
+            missing.join(", "),
+        ))
+    }
+
+    fn spawn_log_label(self) -> &'static str {
+        match self {
+            Self::Guarded
+            | Self::LegacyDurabilityRecovery {
+                supports_no_community: true,
+                supports_no_model_autodiscovery: true,
+            } => "--no-community --no-model-autodiscovery (observer, no --model)",
+            Self::LegacyDurabilityRecovery {
+                supports_no_community: true,
+                supports_no_model_autodiscovery: false,
+            } => {
+                "--no-community (legacy durability recovery observer, unguarded model autodiscovery)"
+            }
+            Self::LegacyDurabilityRecovery {
+                supports_no_community: false,
+                supports_no_model_autodiscovery: true,
+            } => {
+                "--no-model-autodiscovery (legacy durability recovery observer, unguarded community networking)"
+            }
+            Self::LegacyDurabilityRecovery {
+                supports_no_community: false,
+                supports_no_model_autodiscovery: false,
+            } => {
+                "(legacy durability recovery observer, unguarded community networking and model autodiscovery)"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedComputeLaunch {
+    Observer(ObserverIsolationCapabilities),
+    FullIntegerWorker,
+    CommunityShardWorker {
+        pin: PinnedShardCoordinator,
+        max_working_set_bytes: u64,
+    },
+}
+
+impl ResolvedComputeLaunch {
+    fn legacy_recovery_warning(self, binary: &Path) -> Option<String> {
+        match self {
+            Self::Observer(isolation) => isolation.legacy_recovery_warning(binary),
+            Self::FullIntegerWorker | Self::CommunityShardWorker { .. } => None,
+        }
+    }
 }
 
 pub(crate) fn refresh_process_command_metadata(system: &mut sysinfo::System) {
@@ -1288,7 +1399,14 @@ fn report_unlowered_priority(logs: &Arc<Mutex<VecDeque<LogEntry>>>, pid: Option<
     });
 }
 
+fn scrub_managed_node_env(cmd: &mut Command) {
+    for &var in INHERITED_UNMANAGED_NODE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
 fn configure_node_process(cmd: &mut Command) {
+    scrub_managed_node_env(cmd);
     #[cfg(windows)]
     {
         cmd.creation_flags(node_creation_flags());
@@ -1329,6 +1447,8 @@ pub struct NodeManager {
     test_ram_gb: Option<u64>,
     #[cfg(test)]
     test_spawn_outcomes: VecDeque<Result<(), std::io::ErrorKind>>,
+    #[cfg(test)]
+    test_binary_override: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -1728,6 +1848,8 @@ impl NodeManager {
             test_ram_gb: None,
             #[cfg(test)]
             test_spawn_outcomes: VecDeque::new(),
+            #[cfg(test)]
+            test_binary_override: None,
         }
     }
 
@@ -2162,8 +2284,10 @@ impl NodeManager {
     }
 
     pub fn require_no_pending_crash_recovery(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.desired_running || self.child.is_some(),
-            "ARC is recovering your node after it stopped unexpectedly. Wait for recovery, or stop the node before starting again.");
+        anyhow::ensure!(
+            !self.desired_running || self.child.is_some(),
+            "ARC is recovering your node after it stopped unexpectedly. Wait for recovery, or stop the node before starting again."
+        );
         Ok(())
     }
 
@@ -2352,9 +2476,27 @@ impl NodeManager {
         } else if recovery_launch {
             load_managed_executable_identity(&data_dir)?
         } else {
-            persist_managed_executable_identity(&data_dir, &resolve_binary()?)?
+            #[cfg(not(test))]
+            let resolved = resolve_binary()?;
+            #[cfg(test)]
+            let resolved = match self.test_binary_override.as_ref() {
+                Some(path) => path.clone(),
+                None => resolve_binary()?,
+            };
+            persist_managed_executable_identity(&data_dir, &resolved)?
         };
-        if !binary_supports_flag(&binary, "--validator-key-file") {
+        let probe_binary = binary.clone();
+        let help_tokens =
+            tokio::task::spawn_blocking(move || probe_binary_help_tokens(&probe_binary))
+                .await
+                .map_err(|error| {
+                    ManagedLaunchError::Fatal(anyhow::anyhow!(
+                        "arc-node capability probe task failed for {}: {error}",
+                        binary.display()
+                    ))
+                })?
+                .map_err(|error| ManagedLaunchError::Fatal(anyhow::Error::new(error)))?;
+        if !help_tokens.contains("--validator-key-file") {
             return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
                 "arc-node at {} cannot load the persistent desktop identity; update the managed node before restarting so the wallet/node address is preserved",
                 binary.display()
@@ -2376,15 +2518,14 @@ impl NodeManager {
         } else {
             validator_keyfile.to_path_buf()
         };
-        let supports_desktop_shutdown =
-            binary_supports_flag(&binary, "--desktop-shutdown-token-file");
+        let supports_desktop_shutdown = help_tokens.contains("--desktop-shutdown-token-file");
         if !supports_desktop_shutdown {
             return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
                 "arc-node at {} lacks the authenticated durable desktop shutdown protocol; update the managed node before starting so Stop, Update, and rollback can prove its final WAL barrier",
                 binary.display()
             )));
         }
-        if !binary_supports_flag(&binary, "--desktop-lifecycle-nonce") {
+        if !help_tokens.contains("--desktop-lifecycle-nonce") {
             return Err(ManagedLaunchError::Fatal(anyhow::anyhow!(
                 "arc-node at {} lacks the session-bound desktop namespace handoff; update the managed node before starting so Windows cannot bypass the data-directory durability barrier",
                 binary.display()
@@ -2416,7 +2557,12 @@ impl NodeManager {
             resume_plan.and_then(ManagedLaunchPlan::resume_compute_mode),
             PRODUCTION_SHARD_COORDINATOR,
         )?;
-        ensure_binary_supports_compute_mode(&binary, &launch_mode)?;
+        let resolved_launch = resolve_binary_launch_capabilities_with(
+            &binary,
+            &launch_mode,
+            recovery_launch,
+            |flag| help_tokens.contains(flag),
+        )?;
 
         let mut launch_plan =
             ManagedLaunchPlan::capture(config, &validator_keyfile, &binary, &stable_resources)?
@@ -2452,6 +2598,10 @@ impl NodeManager {
             )
             .await;
         }
+        if let Some(warning) = resolved_launch.legacy_recovery_warning(&binary) {
+            tracing::warn!("{warning}");
+            push_log(&self.logs, "warn", warning).await;
+        }
 
         let mut cmd = Command::new(&binary);
         cmd.arg("--rpc")
@@ -2478,7 +2628,7 @@ impl NodeManager {
         let launch_threads = resolve_launch_worker_threads(config, &launch_mode, logical_cores);
         if let Some(n) = launch_threads {
             cmd.env("RAYON_NUM_THREADS", n.to_string());
-            if binary_supports_flag(&binary, "--threads") {
+            if help_tokens.contains("--threads") {
                 cmd.arg("--threads").arg(n.to_string());
             } else {
                 push_log(
@@ -2501,7 +2651,7 @@ impl NodeManager {
             .arg(genesis_file);
 
         if keep_awake_during_jobs_for_mode(config, &launch_mode) {
-            if binary_supports_flag(&binary, "--prevent-sleep-during-jobs") {
+            if help_tokens.contains("--prevent-sleep-during-jobs") {
                 cmd.arg("--prevent-sleep-during-jobs");
             } else {
                 push_log(
@@ -2514,7 +2664,7 @@ impl NodeManager {
             }
         }
 
-        append_compute_launch_args_for_mode(&mut cmd, config, &launch_mode);
+        append_compute_launch_args_for_launch(&mut cmd, config, &resolved_launch);
 
         push_log(
             &self.logs,
@@ -2524,30 +2674,32 @@ impl NodeManager {
                 binary.display(),
                 rpc_port,
                 p2p_port,
-                match &launch_mode {
-                    ManagedComputeLaunchMode::FullIntegerWorker => {
+                match &resolved_launch {
+                    ResolvedComputeLaunch::FullIntegerWorker => {
                         "--community-mode --full-integer-worker ".to_string()
                     }
-                    ManagedComputeLaunchMode::CommunityShardWorker {
+                    ResolvedComputeLaunch::CommunityShardWorker {
                         max_working_set_bytes,
                         ..
                     } => format!(
                         "--community-shard-worker --community-shard-max-working-set-bytes {} ",
                         max_working_set_bytes
                     ),
-                    ManagedComputeLaunchMode::Observer => String::new(),
+                    ResolvedComputeLaunch::Observer(_) => String::new(),
                 },
                 launch_threads
                     .map(|n| format!("({} cores) ", n))
                     .unwrap_or_default(),
-                if matches!(launch_mode, ManagedComputeLaunchMode::Observer) {
-                    "(observer, no --model)".into()
-                } else {
-                    config
+                match &resolved_launch {
+                    ResolvedComputeLaunch::Observer(isolation) => {
+                        isolation.spawn_log_label().to_string()
+                    }
+                    ResolvedComputeLaunch::FullIntegerWorker
+                    | ResolvedComputeLaunch::CommunityShardWorker { .. } => config
                         .model_path
                         .as_deref()
                         .map(|p| format!("--model {}", p))
-                        .unwrap_or_else(|| "(observer, no --model)".into())
+                        .unwrap_or_else(|| "(observer, no --model)".into()),
                 },
             ),
         )
@@ -3777,16 +3929,45 @@ fn resolve_launch_worker_threads(
     }
 }
 
-fn ensure_binary_supports_compute_mode_with<F>(
+fn resolve_binary_launch_capabilities_with<F>(
     binary: &Path,
     launch_mode: &ManagedComputeLaunchMode,
+    recovery_launch: bool,
     mut supports_flag: F,
-) -> anyhow::Result<()>
+) -> anyhow::Result<ResolvedComputeLaunch>
 where
     F: FnMut(&str) -> bool,
 {
     match launch_mode {
-        ManagedComputeLaunchMode::Observer => Ok(()),
+        ManagedComputeLaunchMode::Observer => {
+            let supports_no_community = supports_flag("--no-community");
+            let supports_no_model_autodiscovery = supports_flag("--no-model-autodiscovery");
+            if supports_no_community && supports_no_model_autodiscovery {
+                return Ok(ResolvedComputeLaunch::Observer(
+                    ObserverIsolationCapabilities::Guarded,
+                ));
+            }
+            if recovery_launch {
+                return Ok(ResolvedComputeLaunch::Observer(
+                    ObserverIsolationCapabilities::LegacyDurabilityRecovery {
+                        supports_no_community,
+                        supports_no_model_autodiscovery,
+                    },
+                ));
+            }
+            let mut missing = Vec::new();
+            if !supports_no_community {
+                missing.push("--no-community");
+            }
+            if !supports_no_model_autodiscovery {
+                missing.push("--no-model-autodiscovery");
+            }
+            anyhow::bail!(
+                "arc-node at {} lacks observer isolation flag(s) {}; update arc-node before starting observer mode so default-path model auto-discovery and community registration stay disabled",
+                binary.display(),
+                missing.join(", "),
+            );
+        }
         ManagedComputeLaunchMode::FullIntegerWorker => {
             if !supports_flag("--community-rpc-url") {
                 anyhow::bail!(
@@ -3798,9 +3979,12 @@ where
                     "this arc-node cannot run a deterministic community worker without announcing an overlapping shard; update arc-node before starting worker mode"
                 );
             }
-            Ok(())
+            Ok(ResolvedComputeLaunch::FullIntegerWorker)
         }
-        ManagedComputeLaunchMode::CommunityShardWorker { pin, .. } => {
+        ManagedComputeLaunchMode::CommunityShardWorker {
+            pin,
+            max_working_set_bytes,
+        } => {
             for &flag in REQUIRED_COMMUNITY_SHARD_WORKER_FLAGS {
                 if !supports_flag(flag) {
                     anyhow::bail!(
@@ -3817,18 +4001,12 @@ where
                     binary.display()
                 );
             }
-            Ok(())
+            Ok(ResolvedComputeLaunch::CommunityShardWorker {
+                pin: *pin,
+                max_working_set_bytes: *max_working_set_bytes,
+            })
         }
     }
-}
-
-fn ensure_binary_supports_compute_mode(
-    binary: &Path,
-    launch_mode: &ManagedComputeLaunchMode,
-) -> anyhow::Result<()> {
-    ensure_binary_supports_compute_mode_with(binary, launch_mode, |flag| {
-        binary_supports_flag(binary, flag)
-    })
 }
 
 fn keep_awake_during_jobs_for_mode(
@@ -3839,15 +4017,15 @@ fn keep_awake_during_jobs_for_mode(
         && keep_awake_during_jobs_requested(config)
 }
 
-fn append_compute_launch_args_for_mode(
+fn append_compute_launch_args_for_launch(
     cmd: &mut Command,
     config: &NodeConfig,
-    launch_mode: &ManagedComputeLaunchMode,
+    resolved_launch: &ResolvedComputeLaunch,
 ) {
-    match launch_mode {
-        ManagedComputeLaunchMode::Observer => {}
-        ManagedComputeLaunchMode::FullIntegerWorker => append_compute_launch_args(cmd, config),
-        ManagedComputeLaunchMode::CommunityShardWorker {
+    match resolved_launch {
+        ResolvedComputeLaunch::Observer(isolation) => isolation.append_args(cmd),
+        ResolvedComputeLaunch::FullIntegerWorker => append_compute_launch_args(cmd, config),
+        ResolvedComputeLaunch::CommunityShardWorker {
             pin,
             max_working_set_bytes,
         } => {
@@ -3909,7 +4087,7 @@ impl ModelPreflight {
         match path.try_exists() {
             Ok(false) => return unavailable(ModelUnavailableReason::NotFound, None),
             Err(error) => {
-                return unavailable(ModelUnavailableReason::Unreadable, Some(error.to_string()))
+                return unavailable(ModelUnavailableReason::Unreadable, Some(error.to_string()));
             }
             Ok(true) => {}
         }
@@ -3941,7 +4119,18 @@ impl ModelPreflight {
     }
 }
 
+fn expand_launch_model_path(config: &mut std::borrow::Cow<'_, NodeConfig>, home: &Path) {
+    let Some(saved) = config.model_path.as_deref() else {
+        return;
+    };
+    if saved == "~" || saved.starts_with("~/") {
+        let expanded = paths::expand_tilde_in(saved, home);
+        config.to_mut().model_path = Some(expanded.to_string_lossy().into_owned());
+    }
+}
+
 fn drop_unavailable_model(config: &mut std::borrow::Cow<'_, NodeConfig>) -> Option<ModelPreflight> {
+    expand_launch_model_path(config, &paths::home_dir());
     let preflight = ModelPreflight::check(Path::new(config.model_path.as_deref()?))?;
     config.to_mut().model_path = None;
     Some(preflight)
@@ -3949,7 +4138,7 @@ fn drop_unavailable_model(config: &mut std::borrow::Cow<'_, NodeConfig>) -> Opti
 
 pub(crate) fn configured_model_unavailable(config: &NodeConfig) -> Option<ModelUnavailableReason> {
     let path = config.model_path.as_deref()?;
-    ModelPreflight::check(Path::new(path)).map(|preflight| preflight.reason)
+    ModelPreflight::check(&paths::expand_tilde(path)).map(|preflight| preflight.reason)
 }
 
 pub(crate) async fn push_log(logs: &Arc<Mutex<VecDeque<LogEntry>>>, level: &str, message: String) {
@@ -4098,71 +4287,207 @@ fn windows_binary_file_identity(path: &Path) -> Option<String> {
     Some(format!("{}:{file_index}", information.dwVolumeSerialNumber))
 }
 
-pub fn binary_supports_flag(binary: &Path, flag: &str) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex as StdMutex, OnceLock};
+const BINARY_HELP_CACHE_MAX_ENTRIES: usize = 128;
 
-    static CACHE: OnceLock<StdMutex<HashMap<String, bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
-    let canonical = binary
-        .canonicalize()
-        .unwrap_or_else(|_| binary.to_path_buf());
-    let freshness = std::fs::metadata(&canonical)
-        .map(|metadata| {
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default();
-            let created = metadata
-                .created()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default();
-            #[cfg(unix)]
-            let stable_identity = {
-                use std::os::unix::fs::MetadataExt as _;
-                format!("{}:{}", metadata.dev(), metadata.ino())
-            };
-            #[cfg(windows)]
-            let stable_identity = windows_binary_file_identity(&canonical)
-                .unwrap_or_else(|| "unavailable-file-identity".into());
-            format!("{stable_identity}:{}:{modified}:{created}", metadata.len())
-        })
-        .unwrap_or_else(|_| "missing".into());
-    let key = format!("{}\u{0}{freshness}\u{0}{flag}", canonical.display());
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return *hit;
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BinaryHelpCacheKey {
+    canonical_path: PathBuf,
+    stable_identity: String,
+    len: u64,
+    modified_nanos: Option<u128>,
+    created_nanos: Option<u128>,
+}
 
-    let mut cmd = std::process::Command::new(&canonical);
-    cmd.arg("--help");
+#[derive(Debug)]
+enum BinaryHelpProbeError {
+    Metadata {
+        binary: PathBuf,
+        error: std::io::Error,
+    },
+    NotRegularFile {
+        binary: PathBuf,
+    },
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let supported = match cmd.output() {
-        Ok(out) => {
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-                .any(|tok| tok == flag)
+    MissingFileIdentity {
+        binary: PathBuf,
+    },
+    Bounded {
+        binary: PathBuf,
+        error: crate::bounded_probe::BoundedProbeError,
+    },
+    NonZeroExit {
+        binary: PathBuf,
+        status: std::process::ExitStatus,
+    },
+}
+
+impl std::fmt::Display for BinaryHelpProbeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Metadata { binary, error } => write!(
+                formatter,
+                "cannot inspect arc-node binary {}: {error}",
+                binary.display()
+            ),
+            Self::NotRegularFile { binary } => write!(
+                formatter,
+                "arc-node binary {} is not a regular file",
+                binary.display()
+            ),
+            #[cfg(windows)]
+            Self::MissingFileIdentity { binary } => write!(
+                formatter,
+                "cannot establish Windows file identity for arc-node binary {}",
+                binary.display()
+            ),
+            Self::Bounded { binary, error } => write!(
+                formatter,
+                "capability probe (`--help`) failed for arc-node at {}: {error}",
+                binary.display()
+            ),
+            Self::NonZeroExit { binary, status } => write!(
+                formatter,
+                "arc-node at {} exited with {status} during `--help` capability probe",
+                binary.display()
+            ),
         }
-        Err(_) => false,
-    };
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, supported);
     }
-    supported
+}
+
+impl std::error::Error for BinaryHelpProbeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Metadata { error, .. } => Some(error),
+            Self::Bounded { error, .. } => Some(error),
+            Self::NotRegularFile { .. } | Self::NonZeroExit { .. } => None,
+            #[cfg(windows)]
+            Self::MissingFileIdentity { .. } => None,
+        }
+    }
+}
+
+fn binary_help_cache_key(binary: &Path) -> Result<BinaryHelpCacheKey, BinaryHelpProbeError> {
+    let canonical_path = binary
+        .canonicalize()
+        .map_err(|error| BinaryHelpProbeError::Metadata {
+            binary: binary.to_path_buf(),
+            error,
+        })?;
+    let metadata =
+        std::fs::metadata(&canonical_path).map_err(|error| BinaryHelpProbeError::Metadata {
+            binary: canonical_path.clone(),
+            error,
+        })?;
+    if !metadata.is_file() {
+        return Err(BinaryHelpProbeError::NotRegularFile {
+            binary: canonical_path,
+        });
+    }
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos());
+    let created_nanos = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos());
+    #[cfg(unix)]
+    let stable_identity = {
+        use std::os::unix::fs::MetadataExt as _;
+        format!("{}:{}", metadata.dev(), metadata.ino())
+    };
+    #[cfg(windows)]
+    let stable_identity = windows_binary_file_identity(&canonical_path).ok_or_else(|| {
+        BinaryHelpProbeError::MissingFileIdentity {
+            binary: canonical_path.clone(),
+        }
+    })?;
+    #[cfg(not(any(unix, windows)))]
+    let stable_identity = String::from("unsupported");
+    Ok(BinaryHelpCacheKey {
+        canonical_path,
+        stable_identity,
+        len: metadata.len(),
+        modified_nanos,
+        created_nanos,
+    })
+}
+
+fn parse_cli_help_tokens(stdout: &[u8]) -> std::collections::HashSet<String> {
+    String::from_utf8_lossy(stdout)
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+type BinaryHelpCache =
+    std::collections::HashMap<BinaryHelpCacheKey, Arc<std::collections::HashSet<String>>>;
+
+fn binary_help_cache() -> &'static std::sync::Mutex<BinaryHelpCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BinaryHelpCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn probe_binary_help_tokens_with_limits(
+    binary: &Path,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<Arc<std::collections::HashSet<String>>, BinaryHelpProbeError> {
+    let key = binary_help_cache_key(binary)?;
+    let cache = binary_help_cache();
+    if let Ok(guard) = cache.lock() {
+        if let Some(tokens) = guard.get(&key) {
+            return Ok(Arc::clone(tokens));
+        }
+    }
+
+    let output = crate::bounded_probe::run_bounded_stdout_command(
+        &key.canonical_path,
+        &["--help"],
+        timeout,
+        max_stdout_bytes,
+    )
+    .map_err(|error| BinaryHelpProbeError::Bounded {
+        binary: key.canonical_path.clone(),
+        error,
+    })?;
+    if !output.status.success() {
+        return Err(BinaryHelpProbeError::NonZeroExit {
+            binary: key.canonical_path,
+            status: output.status,
+        });
+    }
+
+    let tokens = Arc::new(parse_cli_help_tokens(&output.stdout));
+    if binary_help_cache_key(&key.canonical_path).ok().as_ref() == Some(&key) {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= BINARY_HELP_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&tokens));
+        }
+    }
+    Ok(tokens)
+}
+
+fn probe_binary_help_tokens(
+    binary: &Path,
+) -> Result<Arc<std::collections::HashSet<String>>, BinaryHelpProbeError> {
+    probe_binary_help_tokens_with_limits(
+        binary,
+        crate::bounded_probe::DEFAULT_PROBE_TIMEOUT,
+        crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+    )
+}
+
+pub fn binary_supports_flag(binary: &Path, flag: &str) -> bool {
+    probe_binary_help_tokens(binary)
+        .map(|tokens| tokens.contains(flag))
+        .unwrap_or(false)
 }
 
 fn unique_command_flag_value<'a>(
@@ -6623,7 +6948,7 @@ mod tests {
         let genesis = root.join("genesis.toml");
         std::fs::write(
             &binary,
-            b"#!/bin/sh\nif [ \"${1-}\" = --help ]; then\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce'\n  exit 0\nfi\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/crash-retry-fixture-starts\" ]; then starts=$(cat \"$data_dir/crash-retry-fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-starts\"\nif [ \"$starts\" -eq 3 ] && [ ! -f \"$data_dir/crash-retry-fixture-ack-observed\" ]; then printf bad > \"$data_dir/crash-retry-fixture-order-error\"; fi\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-started\"\nif [ \"$starts\" -eq 2 ]; then while [ ! -f \"$data_dir/.arc-desktop-control/request\" ]; do sleep 0.01; done; sleep 0.1; exit 0; fi\nexec sleep 60\n",
+            b"#!/bin/sh\nif [ \"${1-}\" = --help ]; then\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce --no-community --no-model-autodiscovery'\n  exit 0\nfi\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/crash-retry-fixture-starts\" ]; then starts=$(cat \"$data_dir/crash-retry-fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-starts\"\nif [ \"$starts\" -eq 3 ] && [ ! -f \"$data_dir/crash-retry-fixture-ack-observed\" ]; then printf bad > \"$data_dir/crash-retry-fixture-order-error\"; fi\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-started\"\nif [ \"$starts\" -eq 2 ]; then while [ ! -f \"$data_dir/.arc-desktop-control/request\" ]; do sleep 0.01; done; sleep 0.1; exit 0; fi\nexec sleep 60\n",
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -8204,7 +8529,7 @@ mod tests {
         let genesis = root.join("genesis.toml");
         let omit_flags = root.join("omit-flags");
         let script = format!(
-            "#!/bin/sh\nif [ \"${{1-}}\" = --help ]; then\n  if [ -f \"{}\" ]; then\n    exit 0\n  fi\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce'\n  exit 0\nfi\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/crash-retry-fixture-starts\" ]; then starts=$(cat \"$data_dir/crash-retry-fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-starts\"\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-started\"\nwhile [ ! -f \"$data_dir/.arc-desktop-control/request\" ] || [ ! -f \"$data_dir/crash-retry-fixture-ack-done\" ]; do sleep 0.01; done\nrm -f \"$data_dir/.arc-desktop-control/request\" \"$data_dir/crash-retry-fixture-ack-done\"\nexit 0\n",
+            "#!/bin/sh\nif [ \"${{1-}}\" = --help ]; then\n  if [ -f \"{}\" ]; then\n    exit 0\n  fi\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce --no-community --no-model-autodiscovery'\n  exit 0\nfi\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/crash-retry-fixture-starts\" ]; then starts=$(cat \"$data_dir/crash-retry-fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-starts\"\nprintf '%s' \"$starts\" > \"$data_dir/crash-retry-fixture-started\"\nwhile [ ! -f \"$data_dir/.arc-desktop-control/request\" ] || [ ! -f \"$data_dir/crash-retry-fixture-ack-done\" ]; do sleep 0.01; done\nrm -f \"$data_dir/.arc-desktop-control/request\" \"$data_dir/crash-retry-fixture-ack-done\"\nexit 0\n",
             omit_flags.display()
         );
         std::fs::write(&binary, script.as_bytes()).unwrap();
@@ -10113,7 +10438,7 @@ mod tests {
         let model_path = model.to_string_lossy().into_owned();
         std::fs::write(
             &binary,
-            b"#!/bin/sh\nif [ \"${1-}\" = --help ]; then\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce --community-rpc-url --full-integer-worker --threads --community-shard-worker --community-shard-coordinator-url --community-shard-coordinator-id --community-shard-transaction-domain --community-shard-expected-model-id --community-shard-max-working-set-bytes'\n  exit 0\nfi\nall=\"$*\"\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/fixture-starts\" ]; then starts=$(cat \"$data_dir/fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/fixture-starts\"\nprintf '%s\\n' \"$all\" > \"$data_dir/fixture-argv-$starts\"\nif [ \"$starts\" -eq 2 ]; then while [ ! -f \"$data_dir/.arc-desktop-control/request\" ]; do sleep 0.01; done; sleep 0.1; exit 0; fi\nexec sleep 60\n",
+            b"#!/bin/sh\nif [ \"${1-}\" = --help ]; then\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce --no-community --no-model-autodiscovery --community-rpc-url --full-integer-worker --threads --community-shard-worker --community-shard-coordinator-url --community-shard-coordinator-id --community-shard-transaction-domain --community-shard-expected-model-id --community-shard-max-working-set-bytes'\n  exit 0\nfi\nall=\"$*\"\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/fixture-starts\" ]; then starts=$(cat \"$data_dir/fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/fixture-starts\"\nprintf '%s\\n' \"$all\" > \"$data_dir/fixture-argv-$starts\"\nif [ \"$starts\" -eq 2 ]; then while [ ! -f \"$data_dir/.arc-desktop-control/request\" ]; do sleep 0.01; done; sleep 0.1; exit 0; fi\nexec sleep 60\n",
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -10159,7 +10484,9 @@ mod tests {
             Some(ModelUnavailableReason::NotFound)
         );
         let first = fixture_argv(&data, 1).await;
-        assert!(!first.contains("--model"), "{first}");
+        assert!(first.contains("--no-community"), "{first}");
+        assert!(first.contains("--no-model-autodiscovery"), "{first}");
+        assert!(!first.contains("--model "), "{first}");
         assert!(!first.contains("--community-mode"), "{first}");
         assert!(!first.contains("--community-shard-worker"), "{first}");
         assert_eq!(
@@ -10222,9 +10549,13 @@ mod tests {
         assert_eq!(relaunched.dropped_model, None);
         let third = fixture_argv(&data, 3).await;
         let recovery = fixture_argv(&data, 2).await;
-        for forbidden in ["--model", "--community-mode", "--community-shard-worker"] {
+        assert!(recovery.contains("--no-community"), "{recovery}");
+        assert!(recovery.contains("--no-model-autodiscovery"), "{recovery}");
+        for forbidden in ["--model ", "--community-mode", "--community-shard-worker"] {
             assert!(!recovery.contains(forbidden), "{recovery}");
         }
+        assert!(!third.contains("--no-community"), "{third}");
+        assert!(!third.contains("--no-model-autodiscovery"), "{third}");
         assert!(third.contains(&format!("--model {model_path}")), "{third}");
         assert!(!third.contains("--community-mode"), "{third}");
         assert!(!third.contains("--full-integer-worker"), "{third}");
@@ -10258,6 +10589,670 @@ mod tests {
         manager.lifecycle_lock = None;
         manager.active_launch_plan = None;
         drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn captured_legacy_binary_completes_durability_recovery_and_refuses_ordinary_observer() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (rpc_port, p2p_port) = reserve_test_port_range();
+        let root = resource_test_dir("legacy-observer-recovery");
+        let data = root.join("data-v3");
+        arc_crypto::secret_file::secure_private_directory_tree(&data).unwrap();
+        let configured = data.to_string_lossy().into_owned();
+        let binary = root.join("arc-node-legacy-fixture");
+        let validator_key = root.join("validator.json");
+        let seeds = root.join("testnet-seeds.txt");
+        let genesis = root.join("genesis.toml");
+        std::fs::write(
+            &binary,
+            b"#!/bin/sh\nif [ \"${1-}\" = --help ]; then\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce --no-community'\n  exit 0\nfi\nall=\"$*\"\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/fixture-starts\" ]; then starts=$(cat \"$data_dir/fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/fixture-starts\"\nprintf '%s\\n' \"$all\" > \"$data_dir/fixture-argv-$starts\"\nprintf 'comm=%s;model=%s\\n' \"${ARC_COMMUNITY_RPC_URLS-UNSET}\" \"${ARC_MODEL_URL-UNSET}\" > \"$data_dir/fixture-env-$starts\"\nwhile [ ! -f \"$data_dir/.arc-desktop-control/request\" ] || [ ! -f \"$data_dir/crash-retry-fixture-ack-done\" ]; do sleep 0.01; done\nrm -f \"$data_dir/.arc-desktop-control/request\" \"$data_dir/crash-retry-fixture-ack-done\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&validator_key, b"exact validator identity").unwrap();
+        std::fs::write(&seeds, b"seed.example:9001\n").unwrap();
+        std::fs::write(&genesis, b"[chain]\nname='arc-testnet'\n").unwrap();
+        let config = NodeConfig {
+            role: "observer".into(),
+            model_path: None,
+            data_dir: configured.clone(),
+            rpc_port,
+            p2p_port,
+            worker_threads: None,
+            ..NodeConfig::default()
+        };
+        let resources = TestnetResources {
+            seeds_file: Some(seeds),
+            genesis_file: Some(genesis),
+        };
+        let plan =
+            ManagedLaunchPlan::capture(&config, &validator_key, &binary, &resources).unwrap();
+
+        let mut ordinary = NodeManager::new();
+        ordinary.configure_managed_data_dir(&configured).unwrap();
+        ordinary.update_lifecycle_lock = Some(acquire_managed_lifecycle_lock(&configured).unwrap());
+        ordinary.update_restart_plan = Some(plan.clone());
+        ordinary.update_restart_was_desired = true;
+        let ordinary_err = ordinary.abort_update_relaunch().await.unwrap_err();
+        let ordinary_msg = format!("{ordinary_err:#}");
+        assert!(
+            ordinary_msg.contains("--no-model-autodiscovery"),
+            "{ordinary_msg}"
+        );
+        assert!(ordinary_msg.contains("update arc-node"), "{ordinary_msg}");
+        assert!(!data.join("fixture-starts").exists());
+        drop(ordinary);
+
+        let mut control = prepare_desktop_shutdown_control(&data).unwrap();
+        control
+            .arm_receipt(&plan.binary.path, &plan.genesis.path)
+            .unwrap();
+        assert!(managed_shutdown_recovery_required(&configured).unwrap());
+
+        let mut recovery = NodeManager::new();
+        recovery.configure_managed_data_dir(&configured).unwrap();
+        recovery.lifecycle_lock = Some(acquire_managed_lifecycle_lock(&configured).unwrap());
+        recovery.active_launch_plan = Some(plan.clone());
+        recovery.desired_running = true;
+        recovery
+            .crash_restart_policy
+            .schedule_after_crash(Instant::now());
+        recovery.crash_restart_policy.retry_at = Some(Instant::now());
+        let ack_task = spawn_recovery_ack_task(&configured, &plan, None);
+        recovery.supervise_managed_node().await;
+        ack_task.await.unwrap();
+
+        let recovery_argv = fixture_argv(&data, 1).await;
+        assert!(recovery_argv.contains("--no-community"), "{recovery_argv}");
+        assert!(
+            !recovery_argv.contains("--no-model-autodiscovery"),
+            "{recovery_argv}"
+        );
+        assert!(!recovery_argv.contains("--model "), "{recovery_argv}");
+        assert_eq!(
+            std::fs::read_to_string(data.join("fixture-env-1")).unwrap(),
+            "comm=UNSET;model=UNSET\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("fixture-starts")).unwrap(),
+            "1",
+            "only the durability recovery launch may execute on the legacy binary"
+        );
+        assert!(
+            !managed_shutdown_recovery_required(&configured).unwrap(),
+            "captured legacy recovery launch must clear the armed WAL receipt"
+        );
+        let logs = recovery.logs.lock().await;
+        assert!(
+            logs.iter().any(|entry| {
+                entry.level == "warn"
+                    && entry.message.contains("--no-model-autodiscovery")
+                    && entry
+                        .message
+                        .contains("residual legacy default-path model auto-discovery")
+            }),
+            "legacy durability recovery must explicitly warn about residual unguarded model auto-discovery"
+        );
+        drop(logs);
+        assert!(recovery.child.is_none());
+        assert!(!recovery.desired_running);
+        let crash = recovery.crash_info.lock().await.clone().unwrap();
+        assert!(
+            crash.message.contains("--no-model-autodiscovery"),
+            "{}",
+            crash.message
+        );
+        assert!(
+            crash.message.contains("update arc-node"),
+            "{}",
+            crash.message
+        );
+        drop(recovery);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configure_node_process_scrubs_polluted_env_in_spawned_child() {
+        let script = "printf 'comm=%s;model=%s;keep=%s\\n' \"${ARC_COMMUNITY_RPC_URLS-UNSET}\" \"${ARC_MODEL_URL-UNSET}\" \"${ARC_TEST_KEEP_ENV-UNSET}\"";
+
+        let mut unscrubbed = Command::new("/bin/sh");
+        unscrubbed
+            .arg("-c")
+            .arg(script)
+            .env("ARC_COMMUNITY_RPC_URLS", "https://polluted.invalid")
+            .env("ARC_MODEL_URL", "https://polluted.invalid/model.gguf")
+            .env("ARC_TEST_KEEP_ENV", "preserved");
+        let unscrubbed_out = unscrubbed.output().await.unwrap();
+        assert!(unscrubbed_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&unscrubbed_out.stdout),
+            "comm=https://polluted.invalid;model=https://polluted.invalid/model.gguf;keep=preserved\n"
+        );
+
+        let mut scrubbed = Command::new("/bin/sh");
+        scrubbed
+            .arg("-c")
+            .arg(script)
+            .env("ARC_COMMUNITY_RPC_URLS", "https://polluted.invalid")
+            .env("ARC_MODEL_URL", "https://polluted.invalid/model.gguf")
+            .env("ARC_TEST_KEEP_ENV", "preserved");
+        configure_node_process(&mut scrubbed);
+        let scrubbed_out = scrubbed.output().await.unwrap();
+        assert!(scrubbed_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&scrubbed_out.stdout),
+            "comm=UNSET;model=UNSET;keep=preserved\n"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn configure_node_process_scrubs_polluted_env_in_spawned_child() {
+        let script = "if defined ARC_COMMUNITY_RPC_URLS (echo comm=%ARC_COMMUNITY_RPC_URLS%) else (echo comm=UNSET) & if defined ARC_MODEL_URL (echo model=%ARC_MODEL_URL%) else (echo model=UNSET) & if defined ARC_TEST_KEEP_ENV (echo keep=%ARC_TEST_KEEP_ENV%) else (echo keep=UNSET)";
+
+        let mut unscrubbed = Command::new("cmd.exe");
+        unscrubbed
+            .args(["/C", script])
+            .env("ARC_COMMUNITY_RPC_URLS", "https://polluted.invalid")
+            .env("ARC_MODEL_URL", "https://polluted.invalid/model.gguf")
+            .env("ARC_TEST_KEEP_ENV", "preserved");
+        let unscrubbed_out = unscrubbed.output().await.unwrap();
+        assert!(unscrubbed_out.status.success());
+        let unscrubbed_text = String::from_utf8_lossy(&unscrubbed_out.stdout);
+        assert!(
+            unscrubbed_text.contains("comm=https://polluted.invalid"),
+            "{unscrubbed_text}"
+        );
+        assert!(
+            unscrubbed_text.contains("model=https://polluted.invalid/model.gguf"),
+            "{unscrubbed_text}"
+        );
+        assert!(
+            unscrubbed_text.contains("keep=preserved"),
+            "{unscrubbed_text}"
+        );
+
+        let mut scrubbed = Command::new("cmd.exe");
+        scrubbed
+            .args(["/C", script])
+            .env("ARC_COMMUNITY_RPC_URLS", "https://polluted.invalid")
+            .env("ARC_MODEL_URL", "https://polluted.invalid/model.gguf")
+            .env("ARC_TEST_KEEP_ENV", "preserved");
+        configure_node_process(&mut scrubbed);
+        let scrubbed_out = scrubbed.output().await.unwrap();
+        assert!(scrubbed_out.status.success());
+        let scrubbed_text = String::from_utf8_lossy(&scrubbed_out.stdout);
+        assert!(scrubbed_text.contains("comm=UNSET"), "{scrubbed_text}");
+        assert!(scrubbed_text.contains("model=UNSET"), "{scrubbed_text}");
+        assert!(scrubbed_text.contains("keep=preserved"), "{scrubbed_text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_start_recovers_captured_legacy_binary_then_refuses_ordinary_observer() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (rpc_port, p2p_port) = reserve_test_port_range();
+        let root = resource_test_dir("cold-start-legacy-observer");
+        let data = root.join("data-v3");
+        arc_crypto::secret_file::secure_private_directory_tree(&data).unwrap();
+        let configured = data.to_string_lossy().into_owned();
+        let legacy_binary = root.join("arc-node-cold-legacy-fixture");
+        let validator_key = root.join("validator.json");
+        let seeds = root.join("testnet-seeds.txt");
+        let genesis = root.join("genesis.toml");
+        std::fs::write(
+            &legacy_binary,
+            b"#!/bin/sh\nif [ \"${1-}\" = --help ]; then\n  printf '%s\\n' '--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce --no-community'\n  exit 0\nfi\nall=\"$*\"\ndata_dir=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --data-dir ]; then data_dir=\"$2\"; shift 2; else shift; fi\ndone\nstarts=0\nif [ -f \"$data_dir/fixture-starts\" ]; then starts=$(cat \"$data_dir/fixture-starts\"); fi\nstarts=$((starts + 1))\nprintf '%s' \"$starts\" > \"$data_dir/fixture-starts\"\nprintf '%s\\n' \"$all\" > \"$data_dir/fixture-argv-$starts\"\nwhile [ ! -f \"$data_dir/.arc-desktop-control/request\" ] || [ ! -f \"$data_dir/crash-retry-fixture-ack-done\" ]; do sleep 0.01; done\nrm -f \"$data_dir/.arc-desktop-control/request\" \"$data_dir/crash-retry-fixture-ack-done\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&legacy_binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&validator_key, b"exact validator identity").unwrap();
+        std::fs::write(&seeds, b"seed.example:9001\n").unwrap();
+        std::fs::write(&genesis, b"[chain]\nname='arc-testnet'\n").unwrap();
+
+        let config = NodeConfig {
+            role: "observer".into(),
+            model_path: None,
+            data_dir: configured.clone(),
+            rpc_port,
+            p2p_port,
+            worker_threads: None,
+            ..NodeConfig::default()
+        };
+        let resources = TestnetResources {
+            seeds_file: Some(seeds),
+            genesis_file: Some(genesis),
+        };
+
+        let prep_lock = acquire_managed_lifecycle_lock(&configured).unwrap();
+        let stable_resources =
+            materialize_stable_testnet_resources(&data, &resources, &prep_lock).unwrap();
+        let mut control = prepare_desktop_shutdown_control(&data).unwrap();
+        let persisted_binary = persist_managed_executable_identity(&data, &legacy_binary).unwrap();
+        drop(prep_lock);
+
+        let stable_genesis = stable_resources.genesis_file.as_ref().unwrap();
+        control
+            .arm_receipt(&persisted_binary, stable_genesis)
+            .unwrap();
+        assert!(managed_shutdown_recovery_required(&configured).unwrap());
+
+        let mut recovery = NodeManager::new();
+        recovery.configure_managed_data_dir(&configured).unwrap();
+        recovery.test_binary_override = Some(root.join("unused-during-cold-recovery"));
+        let recovery_lock = acquire_managed_lifecycle_lock(&configured).unwrap();
+        recovery
+            .start(&config, &validator_key, &resources, recovery_lock)
+            .await
+            .unwrap();
+        assert!(recovery.active_recovery_launch);
+
+        let recovery_argv = fixture_argv(&data, 1).await;
+        assert!(recovery_argv.contains("--no-community"), "{recovery_argv}");
+        assert!(
+            !recovery_argv.contains("--no-model-autodiscovery"),
+            "{recovery_argv}"
+        );
+        assert!(!recovery_argv.contains("--model "), "{recovery_argv}");
+        {
+            let logs = recovery.logs.lock().await;
+            assert!(
+                logs.iter().any(|entry| {
+                    entry.level == "warn"
+                        && entry.message.contains("--no-model-autodiscovery")
+                        && entry
+                            .message
+                            .contains("residual legacy default-path model auto-discovery")
+                }),
+                "cold durability recovery must warn about residual legacy model auto-discovery"
+            );
+        }
+
+        let recovery_plan = ManagedLaunchPlan::capture(
+            &config,
+            &validator_key,
+            &persisted_binary,
+            &stable_resources,
+        )
+        .unwrap();
+        let ack_task = spawn_recovery_ack_task(&configured, &recovery_plan, None);
+        recovery.stop().await.unwrap();
+        ack_task.await.unwrap();
+        assert!(!managed_shutdown_recovery_required(&configured).unwrap());
+        drop(recovery);
+
+        let mut ordinary = NodeManager::new();
+        ordinary.configure_managed_data_dir(&configured).unwrap();
+        ordinary.test_binary_override = Some(legacy_binary.clone());
+        let ordinary_lock = acquire_managed_lifecycle_lock(&configured).unwrap();
+        let ordinary_err = ordinary
+            .start(&config, &validator_key, &resources, ordinary_lock)
+            .await
+            .expect_err("cold ordinary observer start must fail closed on legacy binary");
+        let ordinary_msg = format!("{ordinary_err:#}");
+        assert!(
+            ordinary_msg.contains("--no-model-autodiscovery"),
+            "{ordinary_msg}"
+        );
+        assert!(ordinary_msg.contains("update arc-node"), "{ordinary_msg}");
+        assert_eq!(
+            std::fs::read_to_string(data.join("fixture-starts")).unwrap(),
+            "1",
+            "ordinary cold start must fail before spawning the legacy binary"
+        );
+        drop(ordinary);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_help_probe_enforces_stdout_only_status_bounds_and_non_poisoning_cache() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+
+        let probe_count = dir.path().join("probe-count");
+        let single = write_script(
+            "single-probe",
+            &format!(
+                "#!/bin/sh\nprintf '1\\n' >> \"{}\"\nprintf '%s\\n' '--no-community --no-model-autodiscovery'\nexit 0\n",
+                probe_count.display()
+            ),
+        );
+        assert!(binary_supports_flag(&single, "--no-community"));
+        assert!(binary_supports_flag(&single, "--no-model-autodiscovery"));
+        assert!(!binary_supports_flag(&single, "--missing-flag"));
+        assert_eq!(
+            std::fs::read_to_string(&probe_count).unwrap(),
+            "1\n",
+            "identical binary identity must probe --help once and reuse cached whole tokens"
+        );
+
+        let replacement = write_script(
+            "single-probe.next",
+            "#!/bin/sh\nprintf '%s\\n' '--no-community'\nexit 0\n",
+        );
+        std::fs::rename(&replacement, &single).unwrap();
+        assert!(binary_supports_flag(&single, "--no-community"));
+        assert!(!binary_supports_flag(&single, "--no-model-autodiscovery"));
+
+        for (name, exit_code) in [("nonzero-1", 1), ("nonzero-2", 2)] {
+            let nonzero = write_script(
+                name,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' '--no-model-autodiscovery'\nprintf '%s\\n' '--no-model-autodiscovery' >&2\nexit {exit_code}\n"
+                ),
+            );
+            assert!(matches!(
+                probe_binary_help_tokens(&nonzero),
+                Err(BinaryHelpProbeError::NonZeroExit { .. })
+            ));
+            assert!(!binary_supports_flag(&nonzero, "--no-model-autodiscovery"));
+        }
+
+        let stderr_only = write_script(
+            "stderr-only",
+            "#!/bin/sh\nprintf '%s\\n' '--no-community --no-model-autodiscovery' >&2\nexit 0\n",
+        );
+        assert!(!binary_supports_flag(
+            &stderr_only,
+            "--no-model-autodiscovery"
+        ));
+        assert!(!binary_supports_flag(&stderr_only, "--no-community"));
+
+        let substring_only = write_script(
+            "substring-only",
+            "#!/bin/sh\nprintf '%s\\n' '--no-model-autodiscovery-v2 foo--no-model-autodiscovery no-model-autodiscovery'\nexit 0\n",
+        );
+        assert!(!binary_supports_flag(
+            &substring_only,
+            "--no-model-autodiscovery"
+        ));
+
+        let hang_pid_file = dir.path().join("hang-descendant.pid");
+        let hanging = write_script(
+            "hanging-descendant",
+            &format!(
+                "#!/bin/sh\nsleep 60 &\nprintf '%s\\n' \"$!\" > \"{}\"\nexit 0\n",
+                hang_pid_file.display()
+            ),
+        );
+        let hang_started = Instant::now();
+        let hang_error = probe_binary_help_tokens_with_limits(
+            &hanging,
+            Duration::from_millis(250),
+            crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        )
+        .expect_err("hanging --help with descendant holding stdout open must fail closed");
+        assert!(matches!(
+            hang_error,
+            BinaryHelpProbeError::Bounded {
+                error: crate::bounded_probe::BoundedProbeError::Timeout(_),
+                ..
+            }
+        ));
+        assert!(hang_started.elapsed() < Duration::from_secs(4));
+        let pid_deadline = Instant::now() + Duration::from_secs(2);
+        let descendant_pid: libc::pid_t = loop {
+            if let Ok(text) = std::fs::read_to_string(&hang_pid_file) {
+                if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < pid_deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let exit_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let live = unsafe { libc::kill(descendant_pid, 0) };
+            if live != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(
+                Instant::now() < exit_deadline,
+                "descendant PID {descendant_pid} survived probe timeout"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let oversized = write_script(
+            "oversized-help",
+            "#!/bin/sh\nline='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\ni=0\nwhile [ \"$i\" -lt 1100 ]; do\n  printf '%s\\n' \"$line\"\n  i=$((i + 1))\ndone\nprintf '%s\\n' '--no-model-autodiscovery'\nexit 0\n",
+        );
+        let oversized_err = probe_binary_help_tokens(&oversized)
+            .expect_err("oversized --help stdout must fail closed");
+        assert!(matches!(
+            oversized_err,
+            BinaryHelpProbeError::Bounded {
+                error: crate::bounded_probe::BoundedProbeError::OutputLimitExceeded {
+                    stream: "stdout",
+                    limit: crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+                },
+                ..
+            }
+        ));
+        assert!(!binary_supports_flag(
+            &oversized,
+            "--no-model-autodiscovery"
+        ));
+
+        let fail_once_marker = dir.path().join("fail-once");
+        std::fs::write(&fail_once_marker, b"fail").unwrap();
+        let transient = write_script(
+            "transient-nonzero",
+            &format!(
+                "#!/bin/sh\nif [ -f \"{}\" ]; then\n  exit 1\nfi\nprintf '%s\\n' '--no-community --no-model-autodiscovery'\nexit 0\n",
+                fail_once_marker.display()
+            ),
+        );
+        assert!(matches!(
+            probe_binary_help_tokens(&transient),
+            Err(BinaryHelpProbeError::NonZeroExit { .. })
+        ));
+        assert!(!binary_supports_flag(
+            &transient,
+            "--no-model-autodiscovery"
+        ));
+        std::fs::remove_file(&fail_once_marker).unwrap();
+        assert!(
+            binary_supports_flag(&transient, "--no-model-autodiscovery"),
+            "transient non-zero exit must not poison cache for unchanged binary identity"
+        );
+        assert!(binary_supports_flag(&transient, "--no-community"));
+
+        let hang_once_marker = dir.path().join("hang-once");
+        std::fs::write(&hang_once_marker, b"hang").unwrap();
+        let transient_hang = write_script(
+            "transient-hang",
+            &format!(
+                "#!/bin/sh\nif [ -f \"{}\" ]; then\n  sleep 60\nfi\nprintf '%s\\n' '--no-model-autodiscovery'\nexit 0\n",
+                hang_once_marker.display()
+            ),
+        );
+        assert!(matches!(
+            probe_binary_help_tokens_with_limits(
+                &transient_hang,
+                Duration::from_millis(200),
+                crate::bounded_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            ),
+            Err(BinaryHelpProbeError::Bounded {
+                error: crate::bounded_probe::BoundedProbeError::Timeout(_),
+                ..
+            })
+        ));
+        std::fs::remove_file(&hang_once_marker).unwrap();
+        assert!(
+            binary_supports_flag(&transient_hang, "--no-model-autodiscovery"),
+            "transient timeout must not poison cache for unchanged binary identity"
+        );
+
+        let closed_bg_pid_file = dir.path().join("closed-bg-descendant.pid");
+        let closed_bg = write_script(
+            "closed-stdout-bg",
+            &format!(
+                "#!/bin/sh\nsleep 60 >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{}\"\nprintf '%s\\n' '--no-community --no-model-autodiscovery'\nexit 0\n",
+                closed_bg_pid_file.display()
+            ),
+        );
+        assert!(binary_supports_flag(&closed_bg, "--no-model-autodiscovery"));
+        let bg_pid_deadline = Instant::now() + Duration::from_secs(2);
+        let closed_bg_pid: libc::pid_t = loop {
+            if let Some(pid) = std::fs::read_to_string(&closed_bg_pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < bg_pid_deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let bg_exit_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let bg_live = unsafe { libc::kill(closed_bg_pid, 0) };
+            if bg_live != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(
+                Instant::now() < bg_exit_deadline,
+                "closed-stdout background descendant PID {closed_bg_pid} survived successful help probe"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unresolved_probe_ownership_blocks_launch_and_retry_without_caching() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct KillPidOnDrop(Option<libc::pid_t>);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take().filter(|pid| *pid > 0) {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let (rpc_port, p2p_port) = reserve_test_port_range();
+        let root = resource_test_dir("unresolved-probe-ownership");
+        let data = root.join("data-v3");
+        arc_crypto::secret_file::secure_private_directory_tree(&data).unwrap();
+        let configured = data.to_string_lossy().into_owned();
+        let binary = root.join("arc-node-escaped-probe-fixture");
+        let escaped_pid_file = root.join("escaped-probe.pid");
+        let launch_marker = root.join("launched-after-unresolved-probe");
+        let validator_key = root.join("validator.json");
+        let seeds = root.join("testnet-seeds.txt");
+        let genesis = root.join("genesis.toml");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/usr/bin/env python3\nimport os, sys, time\nif len(sys.argv) > 1 and sys.argv[1] == '--help':\n    r, w = os.pipe()\n    pid = os.fork()\n    if pid == 0:\n        os.close(r)\n        os.setsid()\n        os.close(1)\n        with open({:?}, 'w') as f:\n            f.write(f'{{os.getpid()}}\\n')\n        os.write(w, b'1')\n        os.close(w)\n        time.sleep(10)\n        os._exit(0)\n    os.close(w)\n    os.read(r, 1)\n    os.close(r)\n    os.write(1, b'--validator-key-file --desktop-shutdown-token-file --desktop-lifecycle-nonce --no-community --no-model-autodiscovery\\n')\n    os._exit(0)\nwith open({:?}, 'w') as f:\n    f.write('launched\\n')\nos._exit(0)\n",
+                escaped_pid_file.to_string_lossy(),
+                launch_marker.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&validator_key, b"exact validator identity").unwrap();
+        std::fs::write(&seeds, b"seed.example:9001\n").unwrap();
+        std::fs::write(&genesis, b"[chain]\nname='arc-testnet'\n").unwrap();
+
+        let config = NodeConfig {
+            role: "observer".into(),
+            model_path: None,
+            data_dir: configured.clone(),
+            rpc_port,
+            p2p_port,
+            worker_threads: None,
+            ..NodeConfig::default()
+        };
+        let resources = TestnetResources {
+            seeds_file: Some(seeds),
+            genesis_file: Some(genesis),
+        };
+        let plan =
+            ManagedLaunchPlan::capture(&config, &validator_key, &binary, &resources).unwrap();
+
+        let mut supervised = NodeManager::new();
+        supervised.configure_managed_data_dir(&configured).unwrap();
+        supervised.lifecycle_lock = Some(acquire_managed_lifecycle_lock(&configured).unwrap());
+        supervised.active_launch_plan = Some(plan);
+        supervised.desired_running = true;
+        supervised
+            .crash_restart_policy
+            .schedule_after_crash(Instant::now());
+        supervised.crash_restart_policy.retry_at = Some(Instant::now());
+        supervised.supervise_managed_node().await;
+
+        let first_pid = std::fs::read_to_string(&escaped_pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<libc::pid_t>().ok());
+        let first_cleanup = KillPidOnDrop(first_pid);
+        assert!(
+            first_pid.is_some(),
+            "escaped probe fixture should record its descendant PID"
+        );
+        assert!(supervised.child.is_none());
+        assert!(
+            !supervised.desired_running,
+            "unresolved probe ownership must stop automatic retries"
+        );
+        assert!(supervised.crash_restart_policy.retry_at.is_none());
+        let crash = supervised.crash_info.lock().await.clone().unwrap();
+        assert!(
+            crash.message.contains("probe teardown failed"),
+            "{}",
+            crash.message
+        );
+        assert!(
+            !launch_marker.exists(),
+            "unresolved probe ownership must refuse launching arc-node"
+        );
+        drop(first_cleanup);
+        drop(supervised);
+
+        let _ = std::fs::remove_file(&escaped_pid_file);
+        let mut cold = NodeManager::new();
+        cold.configure_managed_data_dir(&configured).unwrap();
+        cold.test_binary_override = Some(binary.clone());
+        let cold_lock = acquire_managed_lifecycle_lock(&configured).unwrap();
+        let cold_result = cold
+            .start(&config, &validator_key, &resources, cold_lock)
+            .await;
+        let second_pid = std::fs::read_to_string(&escaped_pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<libc::pid_t>().ok());
+        let second_cleanup = KillPidOnDrop(second_pid);
+        assert!(
+            second_pid.is_some(),
+            "cold launch must re-run probe instead of hitting a stale cache"
+        );
+        let cold_err = cold_result.expect_err("unresolved probe ownership must fail closed");
+        let cold_msg = format!("{cold_err:#}");
+        assert!(cold_msg.contains("probe teardown failed"), "{cold_msg}");
+        assert!(!launch_marker.exists());
+        let cache_key = binary_help_cache_key(&binary).unwrap();
+        assert!(
+            !binary_help_cache().lock().unwrap().contains_key(&cache_key),
+            "unresolved probe teardown must never populate the help cache"
+        );
+        drop(second_cleanup);
+        drop(cold);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -10423,11 +11418,59 @@ mod tests {
         let _ = unrelated.wait();
         result.unwrap();
     }
+
+    include!("quiescence_response_regressions.rs");
 }
 
 #[cfg(test)]
 mod effective_launch_config_tests {
     use super::*;
+
+    #[test]
+    fn legacy_tilde_model_path_survives_preflight_without_rewriting_saved_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let model = home.path().join(".arc/models/llama-2-7b-chat.Q4_K_M.gguf");
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::write(&model, b"model preflight fixture").unwrap();
+        let stored = NodeConfig {
+            role: "worker".into(),
+            model_path: Some("~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf".into()),
+            compute_consent: Some(true),
+            ..NodeConfig::default()
+        };
+        let mut launched = effective_launch_config_for_ram(&stored, 16);
+        expand_launch_model_path(&mut launched, home.path());
+        assert_eq!(launched.model_path.as_deref(), model.to_str());
+        assert!(drop_unavailable_model(&mut launched).is_none());
+        assert!(configured_model_unavailable(&launched).is_none());
+        let mut command = Command::new("arc-node");
+        append_compute_launch_args(&mut command, &launched);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--model" && pair[1] == model.as_os_str()));
+        assert_eq!(
+            stored.model_path.as_deref(),
+            Some("~/.arc/models/llama-2-7b-chat.Q4_K_M.gguf")
+        );
+        for consent in [Some(true), Some(false)] {
+            let restricted = NodeConfig {
+                compute_consent: consent,
+                ..stored.clone()
+            };
+            let mut launched = effective_launch_config_for_ram(&restricted, 8);
+            expand_launch_model_path(&mut launched, home.path());
+            assert_eq!(launched.model_path, None);
+            assert_eq!(launched.role, "observer");
+        }
+        let opted_out = NodeConfig {
+            compute_consent: Some(false),
+            ..stored
+        };
+        let mut launched = effective_launch_config_for_ram(&opted_out, 16);
+        expand_launch_model_path(&mut launched, home.path());
+        assert_eq!(launched.model_path, None);
+    }
 
     fn worker_with_model(consent: Option<bool>) -> NodeConfig {
         NodeConfig {
@@ -10783,20 +11826,22 @@ mod managed_shard_launch_tests {
         }
     }
 
-    fn build_args_and_rayon_env(
+    fn build_launch_args_and_env(
         config: &NodeConfig,
         mode: &ManagedComputeLaunchMode,
+        resolved: &ResolvedComputeLaunch,
         logical_cores: u32,
-    ) -> (Vec<String>, Option<String>) {
+    ) -> (Vec<String>, Option<String>, Vec<String>) {
         let mut cmd = Command::new("arc-node-not-executed");
         if let Some(n) = resolve_launch_worker_threads(config, mode, logical_cores) {
             cmd.env("RAYON_NUM_THREADS", n.to_string());
             cmd.arg("--threads").arg(n.to_string());
         }
+        configure_node_process(&mut cmd);
         if keep_awake_during_jobs_for_mode(config, mode) {
             cmd.arg("--prevent-sleep-during-jobs");
         }
-        append_compute_launch_args_for_mode(&mut cmd, config, mode);
+        append_compute_launch_args_for_launch(&mut cmd, config, resolved);
         let std_cmd = cmd.as_std();
         let args = std_cmd
             .get_args()
@@ -10806,6 +11851,33 @@ mod managed_shard_launch_tests {
             .get_envs()
             .find(|(k, _)| *k == "RAYON_NUM_THREADS")
             .and_then(|(_, v)| v.map(|value| value.to_str().unwrap().to_owned()));
+        let removed_envs = std_cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then(|| k.to_str().unwrap().to_owned()))
+            .collect();
+        (args, rayon_env, removed_envs)
+    }
+
+    fn build_args_and_rayon_env(
+        config: &NodeConfig,
+        mode: &ManagedComputeLaunchMode,
+        logical_cores: u32,
+    ) -> (Vec<String>, Option<String>) {
+        let resolved = resolve_binary_launch_capabilities_with(
+            Path::new("/tmp/modern-arc-node"),
+            mode,
+            false,
+            |_| true,
+        )
+        .unwrap();
+        let (args, rayon_env, removed_envs) =
+            build_launch_args_and_env(config, mode, &resolved, logical_cores);
+        for &var in INHERITED_UNMANAGED_NODE_ENV_VARS {
+            assert!(
+                removed_envs.iter().any(|removed| removed == var),
+                "managed launch must scrub inherited {var}"
+            );
+        }
         (args, rayon_env)
     }
 
@@ -10987,7 +12059,7 @@ mod managed_shard_launch_tests {
         .unwrap();
         assert_eq!(mode, ManagedComputeLaunchMode::Observer);
         let (args, rayon_env) = build_args_and_rayon_env(&effective, &mode, 8);
-        assert!(args.is_empty());
+        assert_eq!(args, vec!["--no-community", "--no-model-autodiscovery"]);
         assert!(rayon_env.is_none());
         assert_eq!(
             std::fs::read(dir.path().join("store.json")).unwrap(),
@@ -11045,17 +12117,19 @@ mod managed_shard_launch_tests {
             pin: valid_test_pin(),
             max_working_set_bytes: 7 * crate::hardware::GIB,
         };
-        let err = ensure_binary_supports_compute_mode_with(
+        let err = resolve_binary_launch_capabilities_with(
             Path::new("/tmp/old-arc-node"),
             &shard_mode,
+            false,
             |flag| flag == "--full-integer-worker" || flag == "--community-rpc-url",
         )
         .unwrap_err();
         assert!(err.to_string().contains("update arc-node"));
         for &missing in REQUIRED_COMMUNITY_SHARD_WORKER_FLAGS {
-            let error = ensure_binary_supports_compute_mode_with(
+            let error = resolve_binary_launch_capabilities_with(
                 Path::new("/tmp/incomplete-shard-node"),
                 &shard_mode,
+                false,
                 |flag| flag != missing,
             )
             .unwrap_err();
@@ -11119,10 +12193,266 @@ mod managed_shard_launch_tests {
         )
         .unwrap();
         assert_eq!(recovery_mode, ManagedComputeLaunchMode::Observer);
-        ensure_binary_supports_compute_mode_with(&binary, &recovery_mode, |_| false).unwrap();
-        let (recovery_args, _) = build_args_and_rayon_env(&config, &recovery_mode, 8);
+        let legacy_recovery =
+            resolve_binary_launch_capabilities_with(&binary, &recovery_mode, true, |_| false)
+                .unwrap();
+        assert_eq!(
+            legacy_recovery,
+            ResolvedComputeLaunch::Observer(
+                ObserverIsolationCapabilities::LegacyDurabilityRecovery {
+                    supports_no_community: false,
+                    supports_no_model_autodiscovery: false,
+                }
+            )
+        );
+        let warning = legacy_recovery
+            .legacy_recovery_warning(&binary)
+            .expect("legacy recovery without isolation flags must report residual limits");
+        assert!(warning.contains("--no-community"), "{warning}");
+        assert!(warning.contains("--no-model-autodiscovery"), "{warning}");
+        let (recovery_args, _, removed_envs) =
+            build_launch_args_and_env(&config, &recovery_mode, &legacy_recovery, 8);
         assert!(recovery_args.is_empty());
+        assert!(removed_envs
+            .iter()
+            .any(|var| var == "ARC_COMMUNITY_RPC_URLS"));
+        assert!(removed_envs.iter().any(|var| var == "ARC_MODEL_URL"));
     }
+
+    #[test]
+    fn observer_isolation_covers_opt_out_low_ram_and_unavailable_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_model = dir.path().join("missing.gguf");
+        let unreadable_model_dir = dir.path().join("directory-not-model.gguf");
+        std::fs::create_dir(&unreadable_model_dir).unwrap();
+
+        let opt_out = NodeConfig {
+            compute_consent: Some(false),
+            ..consenting_worker("/models/standard.gguf", None)
+        };
+        let low_ram = consenting_worker("/models/standard.gguf", None);
+        let missing_cfg = consenting_worker(&missing_model.to_string_lossy(), None);
+        let unreadable_cfg = consenting_worker(&unreadable_model_dir.to_string_lossy(), None);
+
+        let cases = [
+            ("opt-out", opt_out, 16u64),
+            ("low-ram", low_ram, 8u64),
+            ("missing-model", missing_cfg, 16u64),
+            ("unreadable-model", unreadable_cfg, 16u64),
+        ];
+        for (label, stored, ram_gb) in cases {
+            let mut effective = effective_launch_config_for_ram(&stored, ram_gb);
+            let _ = drop_unavailable_model(&mut effective);
+            let mode = resolve_managed_compute_launch_mode(
+                &effective,
+                ram_gb * crate::hardware::GIB,
+                false,
+                None,
+                Some(valid_test_pin()),
+            )
+            .unwrap();
+            assert_eq!(mode, ManagedComputeLaunchMode::Observer, "{label}");
+            let resolved = resolve_binary_launch_capabilities_with(
+                Path::new("/tmp/modern-arc-node"),
+                &mode,
+                false,
+                |flag| REQUIRED_OBSERVER_ISOLATION_FLAGS.contains(&flag),
+            )
+            .unwrap();
+            assert_eq!(
+                resolved,
+                ResolvedComputeLaunch::Observer(ObserverIsolationCapabilities::Guarded),
+                "{label}"
+            );
+            assert!(resolved
+                .legacy_recovery_warning(Path::new("/tmp/modern-arc-node"))
+                .is_none());
+            let (args, rayon_env, removed_envs) =
+                build_launch_args_and_env(&effective, &mode, &resolved, 8);
+            assert_eq!(
+                args,
+                vec!["--no-community", "--no-model-autodiscovery"],
+                "{label}"
+            );
+            assert!(rayon_env.is_none(), "{label}");
+            assert!(
+                removed_envs
+                    .iter()
+                    .any(|var| var == "ARC_COMMUNITY_RPC_URLS"),
+                "{label}"
+            );
+            assert!(
+                removed_envs.iter().any(|var| var == "ARC_MODEL_URL"),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_observer_fails_closed_on_missing_guard_and_workers_skip_observer_probes() {
+        let binary = Path::new("/tmp/arc-node");
+        for missing in ["--no-community", "--no-model-autodiscovery", "both"] {
+            let error = resolve_binary_launch_capabilities_with(
+                binary,
+                &ManagedComputeLaunchMode::Observer,
+                false,
+                |flag| match missing {
+                    "both" => false,
+                    other => flag != other,
+                },
+            )
+            .expect_err("ordinary observer must fail closed when isolation flags are unsupported");
+            let text = error.to_string();
+            assert!(text.contains("update arc-node"), "{text}");
+            match missing {
+                "both" => {
+                    assert!(text.contains("--no-community"), "{text}");
+                    assert!(text.contains("--no-model-autodiscovery"), "{text}");
+                }
+                flag => assert!(text.contains(flag), "{text}"),
+            }
+        }
+
+        let mut whole_probed = Vec::new();
+        let whole_resolved = resolve_binary_launch_capabilities_with(
+            binary,
+            &ManagedComputeLaunchMode::FullIntegerWorker,
+            false,
+            |flag| {
+                whole_probed.push(flag.to_string());
+                flag == "--community-rpc-url" || flag == "--full-integer-worker"
+            },
+        )
+        .unwrap();
+        assert_eq!(whole_resolved, ResolvedComputeLaunch::FullIntegerWorker);
+        assert_eq!(
+            whole_probed,
+            vec!["--community-rpc-url", "--full-integer-worker"]
+        );
+
+        let mut shard_probed = Vec::new();
+        let shard_mode = ManagedComputeLaunchMode::CommunityShardWorker {
+            pin: valid_test_pin(),
+            max_working_set_bytes: 7 * crate::hardware::GIB,
+        };
+        let shard_resolved =
+            resolve_binary_launch_capabilities_with(binary, &shard_mode, false, |flag| {
+                shard_probed.push(flag.to_string());
+                REQUIRED_COMMUNITY_SHARD_WORKER_FLAGS.contains(&flag)
+            })
+            .unwrap();
+        assert!(matches!(
+            shard_resolved,
+            ResolvedComputeLaunch::CommunityShardWorker { .. }
+        ));
+        assert!(
+            !shard_probed
+                .iter()
+                .any(|flag| flag == "--no-community" || flag == "--no-model-autodiscovery"),
+            "partial-shard worker must not issue spurious observer flag probes: {shard_probed:?}"
+        );
+
+        let worker_cfg = consenting_worker("/models/standard.gguf", None);
+        let (whole_args, _, whole_removed) = build_launch_args_and_env(
+            &worker_cfg,
+            &ManagedComputeLaunchMode::FullIntegerWorker,
+            &whole_resolved,
+            8,
+        );
+        assert!(whole_args.iter().any(|arg| arg == "--community-rpc-url"));
+        assert!(whole_args.iter().any(|arg| arg == "--full-integer-worker"));
+        assert!(!whole_args.iter().any(|arg| arg == "--no-community"));
+        assert!(!whole_args
+            .iter()
+            .any(|arg| arg == "--no-model-autodiscovery"));
+        assert!(whole_removed
+            .iter()
+            .any(|var| var == "ARC_COMMUNITY_RPC_URLS"));
+        assert!(whole_removed.iter().any(|var| var == "ARC_MODEL_URL"));
+
+        let (shard_args, _, shard_removed) =
+            build_launch_args_and_env(&worker_cfg, &shard_mode, &shard_resolved, 8);
+        assert!(shard_args
+            .iter()
+            .any(|arg| arg == "--community-shard-worker"));
+        assert!(!shard_args.iter().any(|arg| arg == "--community-rpc-url"));
+        assert!(!shard_args.iter().any(|arg| arg == "--no-community"));
+        assert!(!shard_args
+            .iter()
+            .any(|arg| arg == "--no-model-autodiscovery"));
+        assert!(shard_removed
+            .iter()
+            .any(|var| var == "ARC_COMMUNITY_RPC_URLS"));
+        assert!(shard_removed.iter().any(|var| var == "ARC_MODEL_URL"));
+    }
+
+    #[test]
+    fn legacy_durability_recovery_retains_supported_no_community_and_reports_residual_limit() {
+        let binary = Path::new("/tmp/captured-v0828-arc-node");
+        let config = consenting_worker("/models/standard.gguf", None);
+
+        let v0828_recovery = resolve_binary_launch_capabilities_with(
+            binary,
+            &ManagedComputeLaunchMode::Observer,
+            true,
+            |flag| flag == "--no-community",
+        )
+        .unwrap();
+        assert_eq!(
+            v0828_recovery,
+            ResolvedComputeLaunch::Observer(
+                ObserverIsolationCapabilities::LegacyDurabilityRecovery {
+                    supports_no_community: true,
+                    supports_no_model_autodiscovery: false,
+                }
+            )
+        );
+        let warning = v0828_recovery
+            .legacy_recovery_warning(binary)
+            .expect("captured v0.8.28 recovery must warn about missing --no-model-autodiscovery");
+        assert!(warning.contains("--no-model-autodiscovery"), "{warning}");
+        assert!(!warning.contains("--no-community"), "{warning}");
+        assert!(
+            warning.contains("residual legacy default-path model auto-discovery"),
+            "{warning}"
+        );
+        let (args, rayon_env, removed_envs) = build_launch_args_and_env(
+            &config,
+            &ManagedComputeLaunchMode::Observer,
+            &v0828_recovery,
+            8,
+        );
+        assert_eq!(args, vec!["--no-community"]);
+        assert!(rayon_env.is_none());
+        assert!(removed_envs
+            .iter()
+            .any(|var| var == "ARC_COMMUNITY_RPC_URLS"));
+        assert!(removed_envs.iter().any(|var| var == "ARC_MODEL_URL"));
+
+        let modern_recovery = resolve_binary_launch_capabilities_with(
+            binary,
+            &ManagedComputeLaunchMode::Observer,
+            true,
+            |flag| REQUIRED_OBSERVER_ISOLATION_FLAGS.contains(&flag),
+        )
+        .unwrap();
+        assert_eq!(
+            modern_recovery,
+            ResolvedComputeLaunch::Observer(ObserverIsolationCapabilities::Guarded)
+        );
+        assert!(modern_recovery.legacy_recovery_warning(binary).is_none());
+        let (modern_args, _, _) = build_launch_args_and_env(
+            &config,
+            &ManagedComputeLaunchMode::Observer,
+            &modern_recovery,
+            8,
+        );
+        assert_eq!(
+            modern_args,
+            vec!["--no-community", "--no-model-autodiscovery"]
+        );
+    }
+
     #[test]
     fn direct_mode_resolution_respects_withdrawn_consent_and_rechecks_resume_memory() {
         let withdrawn = NodeConfig {

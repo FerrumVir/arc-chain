@@ -7,7 +7,6 @@ import { Titlebar } from "./components/Titlebar";
 import { DataMigrationBanner } from "./components/DataMigrationBanner";
 import { PreviousInstallNotice } from "./components/PreviousInstallNotice";
 import { NodeCareNotice } from "./components/NodeCare";
-import { LegacyUpgradeDialog } from "./components/LegacyUpgradeDialog";
 import { ComputePromptDialog } from "./components/ComputePromptDialog";
 import { Onboarding } from "./screens/Onboarding";
 import { Dashboard } from "./screens/Dashboard";
@@ -28,7 +27,6 @@ import { dismissBootSplash } from "./lib/boot";
 import { EASE_OUT } from "./lib/motion";
 import type {
   DataMigrationNotice,
-  LegacyComputeQuestion,
   PreviousInstallNotice as PreviousInstallNoticeData,
 } from "./lib/types";
 
@@ -105,8 +103,6 @@ function RunningApp() {
     useState<DataMigrationNotice | null>(null);
   const [previousInstall, setPreviousInstall] =
     useState<PreviousInstallNoticeData | null>(null);
-  const [legacyQuestion, setLegacyQuestion] =
-    useState<LegacyComputeQuestion | null>(null);
   const [computePrompt, setComputePrompt] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
 
@@ -130,20 +126,17 @@ function RunningApp() {
         loadedConfig,
         loadedMigration,
         loadedPreviousInstall,
-        loadedQuestion,
       ] = await Promise.all([
         api.loadIdentity().catch(() => null),
         api.loadConfig().catch(() => null),
         api.loadDataMigrationNotice().catch(() => null),
         api.loadPreviousInstallNotice().catch(() => null),
-        api.loadLegacyComputeQuestion().catch(() => null),
       ]);
       if (loadedIdentity) setIdentity(loadedIdentity);
       if (loadedConfig) setConfig(loadedConfig);
       if (loadedIdentity && loadedConfig) setOnboarded(true);
       if (active) setDataMigration(loadedMigration);
       if (active) setPreviousInstall(loadedPreviousInstall);
-      if (active) setLegacyQuestion(loadedQuestion);
       if (active) setConfigHydrated(true);
       if (active && (onboardedFlag || (loadedIdentity && loadedConfig))) {
         stopWaitingToBeSeen = api.whenMainWindowSeen(() => {
@@ -221,13 +214,7 @@ function RunningApp() {
             >
               <Titlebar />
               <Sidebar />
-              {legacyQuestion && (
-                <LegacyUpgradeDialog
-                  question={legacyQuestion}
-                  onAnswered={() => setLegacyQuestion(null)}
-                />
-              )}
-              {computePrompt && bootDismissed && !legacyQuestion && (
+              {computePrompt && bootDismissed && (
                 <ComputePromptDialog onClose={() => setComputePrompt(false)} />
               )}
               <main className="main" data-testid="main" ref={mainRef}>
