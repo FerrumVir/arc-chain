@@ -80,6 +80,62 @@ wait_node_info() {
 
 main_pid() { systemctl show -p MainPID --value arc-node; }
 
+running_node_pid() {
+    local expected_tag="$1"
+    local expected_exe="$arc_dir/legacy-bridge/releases/$expected_tag/$asset"
+    local mpid exe child ppid
+    mpid="$(main_pid)"
+    if [ -z "$mpid" ] || [ "$mpid" = 0 ]; then
+        return 1
+    fi
+    exe="$(readlink "/proc/$mpid/exe" 2>/dev/null || true)"
+    if [ "$exe" = "$expected_exe" ]; then
+        printf '%s\n' "$mpid"
+        return 0
+    fi
+    for child in /proc/[0-9]*; do
+        child="${child#/proc/}"
+        [ "$child" = "$mpid" ] && continue
+        ppid="$(awk '/^PPid:/ {print $2}' "/proc/$child/status" 2>/dev/null || true)"
+        if [ "$ppid" = "$mpid" ]; then
+            exe="$(readlink "/proc/$child/exe" 2>/dev/null || true)"
+            if [ "$exe" = "$expected_exe" ]; then
+                printf '%s\n' "$child"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+wait_promoted_shard_worker() {
+    local expected_tag="$1" expected_version="$2" expected_sha="$3" expected_address="$4"
+    local info_out="$5" argv_out="$6" seconds="${7:-600}" deadline pid exe
+    deadline=$(( $(date +%s) + seconds ))
+    while true; do
+        pid="$(main_pid)"
+        if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -e "/proc/$pid/exe" ]; then
+            exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+            if [ "$exe" = "$arc_dir/legacy-bridge/releases/$expected_tag/$asset" ]; then
+                tr '\0' '\n' < "/proc/$pid/cmdline" > "$argv_out" 2>/dev/null || true
+                if grep -qx -- --community-shard-worker "$argv_out" \
+                    && local_curl 2 http://127.0.0.1:9944/node/info > "$info_out"; then
+                    if [ "$(sha "$exe")" = "$expected_sha" ] \
+                        && jq -e --arg version "$expected_version" --arg address "$expected_address" \
+                            '.stake == 0 and .version == $version and (.validator | ltrimstr("0x")) == $address' \
+                            "$info_out" >/dev/null; then
+                        return 0
+                    fi
+                fi
+            fi
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            return 1
+        fi
+        sleep 1
+    done
+}
+
 argv_value_in() {
     local file="$1" flag="$2"
     awk -v flag="$flag" 'found { print; exit } $0 == flag { found = 1 }' "$file"
@@ -117,10 +173,8 @@ PY
 assert_running_node() {
     local expected_tag="$1" expected_version="$2" expected_sha="$3" expected_address="$4" info_out="$5" argv_out="$6"
     local pid exe
-    pid="$(main_pid)"
-    if [ -z "$pid" ] || [ "$pid" = 0 ]; then
-        fail "arc-node has no active systemd MainPID"
-    fi
+    pid="$(running_node_pid "$expected_tag")" \
+        || fail "arc-node has no active running node matching $expected_tag"
     exe="$(readlink "/proc/$pid/exe")"
     [ "$exe" = "$arc_dir/legacy-bridge/releases/$expected_tag/$asset" ] \
         || fail "unexpected running node executable $exe (expected $expected_tag)"
@@ -396,7 +450,7 @@ grep -q 'auto-update complete' "$arc_dir/auto-update.log"
 
 log "The running node is the pinned v0.8 binary, stake 0, fresh state"
 wait_health http://127.0.0.1:9944 60 || fail "the bridged node does not answer /health"
-pid="$(main_pid)"
+pid="$(running_node_pid "$node_tag")" || fail "no running node matches $node_tag"
 exe="$(readlink "/proc/$pid/exe")"
 printf 'pid %s exe %s\n' "$pid" "$exe"
 [ "$exe" = "$arc_dir/legacy-bridge/releases/$node_tag/$asset" ] || fail "unexpected node executable $exe"
@@ -412,22 +466,40 @@ case "$node_data" in
     *) fail "the node data directory $node_data is not a fresh bridge directory" ;;
 esac
 [ "$node_data" != "$arc_dir/data" ]
-for forbidden in --validator-seed --insecure-dev-validator-seed --shard-range --model; do
+for forbidden in --validator-seed --insecure-dev-validator-seed --shard-range; do
     if grep -qx -- "$forbidden" "$evidence/bridged-node.argv"; then
         fail "the bridged node was started with $forbidden"
     fi
 done
-if [ "$privacy_safe" = true ]; then
-    grep -qx -- --community-mode "$evidence/bridged-node.argv" \
-        || fail "a privacy-safe node build must register as a stake-0 community observer"
-    if grep -qx -- --no-community "$evidence/bridged-node.argv"; then
-        fail "a privacy-safe node build was started without community registration"
-    fi
-    [ "$(grep -cx -- --community-rpc-url "$evidence/bridged-node.argv")" = "$(jq -er '.community_rpc_origins | length' "$pins")" ] \
-        || fail "the node was not given every pinned community origin"
+promoted_fresh_shard=false
+if [ "$scenario" = fresh ] && grep -qx -- --community-shard-worker "$evidence/bridged-node.argv"; then
+    promoted_fresh_shard=true
+fi
+if [ "$promoted_fresh_shard" = true ]; then
+    [ "$privacy_safe" = true ] || fail "a non-privacy-safe build must never activate compute"
+    [ "$(argv_value --threads)" = 1 ] || fail "promoted shard worker did not pin --threads 1"
+    grep -qx -- --model "$evidence/bridged-node.argv" || fail "promoted shard worker omitted --model"
+    for forbidden in --full-integer-worker --community-mode --community-rpc-url --no-community; do
+        if grep -qx -- "$forbidden" "$evidence/bridged-node.argv"; then
+            fail "promoted shard worker passed forbidden flag $forbidden"
+        fi
+    done
 else
-    grep -qx -- --no-community "$evidence/bridged-node.argv" \
-        || fail "a node build that publishes hostnames must run without community registration"
+    if grep -qx -- --model "$evidence/bridged-node.argv"; then
+        fail "an observer node was started with --model"
+    fi
+    if [ "$privacy_safe" = true ]; then
+        grep -qx -- --community-mode "$evidence/bridged-node.argv" \
+            || fail "a privacy-safe node build must register as a stake-0 community observer"
+        if grep -qx -- --no-community "$evidence/bridged-node.argv"; then
+            fail "a privacy-safe node build was started without community registration"
+        fi
+        [ "$(grep -cx -- --community-rpc-url "$evidence/bridged-node.argv")" = "$(jq -er '.community_rpc_origins | length' "$pins")" ] \
+            || fail "the node was not given every pinned community origin"
+    else
+        grep -qx -- --no-community "$evidence/bridged-node.argv" \
+            || fail "a node build that publishes hostnames must run without community registration"
+    fi
 fi
 [ "$(argv_value --rpc)" = 127.0.0.1:9944 ] || fail "the node RPC is not loopback-only"
 local_curl 5 http://127.0.0.1:9944/node/info > "$evidence/node-info.json"
@@ -440,7 +512,11 @@ jq -e '.chain_participation_enabled == false' "$evidence/health.json" >/dev/null
 [ ! -e "$arc_dir/data/genesis.network-hash" ] || fail "v0.8 touched the v0.7 data directory"
 node_dir="$(dirname "$node_data")"
 state_json="$node_dir/bridge-state.json"
-jq -e '.stake == 0 and .legacy_kind == "headless" and (.compute | startswith("off:"))' "$state_json" >/dev/null
+if [ "$promoted_fresh_shard" = true ]; then
+    jq -e '.stake == 0 and .legacy_kind == "headless" and (.compute | startswith("on (partial shard, "))' "$state_json" >/dev/null
+else
+    jq -e '.stake == 0 and .legacy_kind == "headless" and (.compute | startswith("off:"))' "$state_json" >/dev/null
+fi
 jq -e --argjson safe "$privacy_safe" '.community_registration == $safe' "$state_json" >/dev/null \
     || fail "bridge-state community_registration does not follow the pin"
 jq -e --slurpfile info "$evidence/node-info.json" '.node_address == ($info[0].validator | ltrimstr("0x"))' \
@@ -449,6 +525,7 @@ grep -q 'Your ARC node is upgrading to the new network' "$arc_dir/node.log"
 
 if [ "$scenario" = previous-bridge ]; then
     log "The update preserves the existing bridge identity, state and compute choice"
+    [ "$pid" = "$(main_pid)" ] || fail "an explicitly opted-out node must exec directly without a supervisor"
     [ "$node_data" = "$prior_data" ] || fail "the update replaced the existing bridge data directory"
     [ "$state_json" = "$prior_state" ] || fail "the update replaced the existing bridge context"
     [ "$(jq -er .node_address "$state_json")" = "$prior_address" ] || fail "the update changed the bridge identity"
@@ -475,7 +552,7 @@ jq -e '.entries | has("state.wal")' "$pre_bridge" >/dev/null || fail "the pre-br
 cp "$pre_bridge" "$evidence/v07-data.pre-bridge.json"
 
 log "No v0.7 seed leaks into anything the bridge wrote or started"
-if grep -rqF -- "$seed" "$arc_dir/legacy-bridge" "$evidence/bridged-node.argv"; then
+if grep -rqF --exclude-dir=models -- "$seed" "$arc_dir/legacy-bridge" "$evidence/bridged-node.argv"; then
     fail "the v0.7 seed appears in bridge output"
 fi
 "$arc_dir/bin/arc-node" --legacy-bridge-verify-archive --hash > "$evidence/verify-archive.txt"
@@ -529,7 +606,7 @@ sudo systemctl stop arc-node
 printf 'x' >> "$arc_dir/legacy-bridge/releases/$node_tag/$asset"
 sudo systemctl start arc-node
 wait_health http://127.0.0.1:9944 90 || fail "the node did not recover from a corrupted cache"
-[ "$(sha "$(readlink "/proc/$(main_pid)/exe")")" = "$node_sha256" ]
+[ "$(sha "$(readlink "/proc/$(running_node_pid "$node_tag")/exe")")" = "$node_sha256" ]
 grep -q "cached $asset does not match its pinned digest" "$arc_dir/legacy-bridge/bridge.log"
 
 log "Compute stays off without a verified model; validator command lines are refused"
@@ -726,6 +803,52 @@ if [ "$scenario" = previous-bridge ]; then
         '.schema == "arc.inference.readiness.v1" and .safe_to_dispatch == false and .community_dispatch_ready == false and .local_model_ready == false and .sharded_pipeline_ready == false and .live_community_workers == 0 and .model_id == null and .required_community_execution_profile == $profile and .mutation_free_observation == true' \
         "$evidence/auto-shard-isolated-readiness.json" >/dev/null \
         || fail "an isolated partial worker returned an invalid or falsely ready inference readiness snapshot"
+    sudo systemctl stop arc-node
+
+    log "An installed worker with missing consent automatically reuses the pinned model and activates partial shards without opt-in"
+    rm -- "$node_dir/compute-consent" "$node_dir/compute-model.json"
+    assert_absent_path "$node_dir/compute-consent" "default-enrolled fixture consent"
+    assert_absent_path "$node_dir/compute-model.json" "default-enrolled fixture model record"
+    assert_absent_path "$node_dir/compute-worker-mode" "default-enrolled fixture mode file"
+    assert_regular_file "$expected_model_path" "existing pinned model before default-enrolled update"
+    install -m 0755 "$state/releases/$prior_tag/$asset" "$arc_dir/bin/arc-node"
+    printf '%s\n' "$prior_version" > "$arc_dir/version.txt"
+    sudo systemctl start arc-node
+    wait_health http://127.0.0.1:9944 60 || fail "the previous bridge did not start as observer for default-enrolled upgrade"
+    rm -rf "${arc_dir:?}/legacy-bridge/releases/${node_tag:?}"
+    assert_absent_path "$arc_dir/legacy-bridge/releases/$node_tag" "cold-cache clear before default-enrolled upgrade"
+    assert_regular_file "$arc_dir/legacy-bridge/releases/$prior_node_tag/$asset" "prior node payload before default-enrolled upgrade"
+    assert_regular_file "$expected_model_path" "existing pinned model before default-enrolled updater run"
+    sudo systemctl start arc-updater.service
+    cp "$arc_dir/auto-update.log" "$evidence/auto-update.default-enrolled.log"
+    [ "$(cat "$arc_dir/version.txt")" = "$bridge_version" ] || fail "the real 30-second updater rolled back the default-enrolled worker"
+    [ "$(sha "$arc_dir/bin/arc-node")" = "$bridge_sha" ] || fail "default-enrolled update did not retain the candidate launcher"
+    wait_promoted_shard_worker "$node_tag" "$node_version" "$node_sha256" "$prior_address" \
+        "$evidence/node-info.default-enrolled.json" "$evidence/default-enrolled.argv" 600 \
+        || fail "the default-enrolled worker did not automatically promote to partial shards"
+    grep -qx -- --community-shard-worker "$evidence/default-enrolled.argv" \
+        || fail "default-enrolled upgrade did not activate partial shards"
+    for forbidden in --full-integer-worker --community-mode --community-rpc-url --no-community; do
+        if grep -qx -- "$forbidden" "$evidence/default-enrolled.argv"; then
+            fail "default-enrolled shard worker passed forbidden flag $forbidden"
+        fi
+    done
+    [ "$(argv_value_in "$evidence/default-enrolled.argv" --threads)" = 1 ] \
+        || fail "default-enrolled shard worker did not pin --threads 1"
+    [ "$(argv_value_in "$evidence/default-enrolled.argv" --model)" = "$expected_model_path" ] \
+        || fail "default-enrolled upgrade did not reuse the existing pinned model"
+    assert_absent_path "$node_dir/compute-consent" "default-enrolled activation must not fabricate an explicit consent file"
+    assert_regular_file "$node_dir/compute-model.json" "verified model record written by default-enrolled activation"
+    assert_regular_file "$prior_keyfile" "private key after default-enrolled activation"
+    [ "$(sha "$prior_keyfile")" = "$prior_key_sha256" ] \
+        || fail "default-enrolled activation changed the private key"
+    assert_regular_file "$node_data/genesis.network-hash" "genesis binding after default-enrolled activation"
+    [ "$(sha "$node_data/genesis.network-hash")" = "$prior_genesis_sha256" ] \
+        || fail "default-enrolled activation changed the genesis binding"
+    assert_wal_prefix_preserved "$evidence/prior-bridge-state.wal" "$node_data/state.wal" "default-enrolled automatic activation"
+    assert_regular_file "$arc_dir/legacy-bridge/preserved/arc-node.before-bridge" "original rollback binary after default-enrolled activation"
+    [ "$(sha "$arc_dir/legacy-bridge/preserved/arc-node.before-bridge")" = "$legacy_node_sha256" ] \
+        || fail "default-enrolled activation replaced the original rollback binary"
     sudo systemctl stop arc-node
 fi
 

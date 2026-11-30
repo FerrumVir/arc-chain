@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow};
 
 use crate::archive;
 use crate::argv::{self, ArgvError, LegacyKind};
+use crate::auto_activate;
 use crate::consent::{self, WorkerModePreference};
 use crate::exit::{self, EX_OK};
 use crate::fetch::Fetcher;
@@ -47,6 +48,18 @@ fn dispatch(args: &[OsString]) -> Result<i32> {
             print!("{}", help_text());
             Ok(EX_OK)
         }
+        Some(command) if command == auto_activate::PREPARE_MODEL_SUBCOMMAND => {
+            let launcher =
+                std::env::current_exe().context("cannot locate the bridge executable")?;
+            let root = layout::root_for_launcher(&launcher)?;
+            auto_activate::run_prepare_model_command(&launcher, &root, &args[1..])
+        }
+        Some(command) if command == auto_activate::DESKTOP_SUPERVISOR_SUBCOMMAND => {
+            let launcher =
+                std::env::current_exe().context("cannot locate the bridge executable")?;
+            let root = layout::root_for_launcher(&launcher)?;
+            auto_activate::run_desktop_supervisor_command(&launcher, &root, &args[1..])
+        }
         Some(command) if command.starts_with("--legacy-bridge-") => operator(command, &args[1..]),
         _ => bridge(args),
     }
@@ -70,14 +83,16 @@ Released v0.7 updaters install this program as <ARC dir>/bin/arc-node and
 start it with their old command line. It leaves the v0.7 data directory
 untouched, installs the pinned, signature-verified arc-node v0.8 under
 <ARC dir>/{BRIDGE_DIR_NAME}/, and runs it at stake 0 with a fresh identity in a
-fresh data directory. Compute stays off until you opt in.
+fresh data directory. Installed workers are enrolled for compute by default
+unless explicitly opted out with --legacy-bridge-compute off.
 
-Consenting headless nodes default to --worker-mode auto: when the pinned
-release provides shard pins and this machine passes fresh memory and
---check-header-only preflight, the node runs as a partial-shard worker (with
-rewards disabled); otherwise auto falls back to the full integer worker.
-Explicit shard mode fails closed if qualification fails; explicit full
-mode skips partial-shard preflight.
+Enrolled nodes default to --worker-mode auto: when the pinned release provides
+shard pins and this machine passes fresh memory and
+--check-header-only preflight, the node verifies or prepares the pinned model
+while serving as an observer and activates as a partial-shard worker (with
+rewards disabled). Ineligible or low-memory machines stay observers without
+forcing unsafe full-worker fallback. Explicit shard mode fails closed if
+qualification fails; explicit full mode skips partial-shard preflight.
 
 Operator commands:
   arc-node --legacy-bridge-status [--context NAME]
@@ -136,10 +151,30 @@ fn bridge(args: &[OsString]) -> Result<i32> {
     release::probe_version(&fetched.cli, &pins.node_release.version)?;
     let address = release::ensure_identity(&layout, &fetched.cli, &mut log)?;
     let compute = consent::decide(&layout, &invocation, &pins)?;
+    if consent::should_auto_prepare(&layout, &pins, &compute)? {
+        let ctx = auto_activate::ActivationContext {
+            layout: &layout,
+            invocation: &invocation,
+            pins: &pins,
+            release: &fetched,
+            archived: &archived,
+            address: &address,
+        };
+        return auto_activate::supervise_auto_activation(&ctx, lock, &mut log);
+    }
     let role =
         shard_policy::resolve_worker_role(&layout, &pins, &fetched.node, &compute, &mut log)?;
     let plan = launch::plan_for_role(&layout, &invocation, &pins, &fetched, &role);
     launch::check_autodiscovery(&plan)?;
+    #[cfg(windows)]
+    auto_activate::reconcile_windows_shutdown_receipt_if_present(
+        &layout,
+        &invocation,
+        &pins,
+        &fetched,
+        platform,
+        &mut log,
+    )?;
 
     let record = BridgeState {
         schema: STATE_SCHEMA.to_string(),
@@ -187,7 +222,7 @@ fn community_status_summary(record: &BridgeState) -> &'static str {
     }
 }
 
-fn announce(log: &mut Log, record: &BridgeState, pins: &Pins, next: &str) {
+pub(crate) fn announce(log: &mut Log, record: &BridgeState, pins: &Pins, next: &str) {
     log.info("------------------------------------------------------------");
     log.info(&format!(
         "Your ARC node is upgrading to the new network. It now runs arc-node {} as a stake-0 community node.",
@@ -480,13 +515,11 @@ fn status(launcher: &Path, root: &Path, options: &OperatorOptions) -> Result<i32
             community_status_summary(&node.state)
         );
         println!("  compute:             {}", node.state.compute);
-        if node.layout.kind == LegacyKind::Headless {
-            let worker_mode = match consent::read_worker_mode(&node.layout) {
-                Ok(mode) => mode.label().to_string(),
-                Err(error) => format!("invalid ({error:#})"),
-            };
-            println!("  worker mode:         {worker_mode}");
-        }
+        let worker_mode = match consent::read_worker_mode(&node.layout) {
+            Ok(mode) => mode.label().to_string(),
+            Err(error) => format!("invalid ({error:#})"),
+        };
+        println!("  worker mode:         {worker_mode}");
         println!(
             "  restart:             {}",
             state::restart_hint(&node.state.supervisor)
@@ -530,11 +563,6 @@ fn compute_command_with_pins(
         None
     };
     let node = select(bridged_nodes(launcher, root)?, options.context.as_deref())?;
-    if node.layout.kind == LegacyKind::Desktop {
-        return Err(exit::refused(
-            "this node belongs to the ARC desktop app; update the app and choose there whether to contribute compute",
-        ));
-    }
     let restart = state::restart_hint(&node.state.supervisor);
     if !enable {
         consent::write_consent(&node.layout, false)?;
@@ -603,11 +631,6 @@ fn worker_mode_command(launcher: &Path, root: &Path, options: &OperatorOptions) 
         }
     };
     let node = select(bridged_nodes(launcher, root)?, options.context.as_deref())?;
-    if node.layout.kind == LegacyKind::Desktop {
-        return Err(exit::refused(
-            "this node belongs to the ARC desktop app; worker mode overrides apply only to headless bridged nodes",
-        ));
-    }
     consent::write_worker_mode(&node.layout, mode)?;
     let restart = state::restart_hint(&node.state.supervisor);
     println!(
@@ -1004,9 +1027,27 @@ mod tests {
             OsString::from("desktop-0123456789ab"),
         ])
         .unwrap();
-        let err = worker_mode_command(&launcher, &root, &desktop_override).unwrap_err();
-        assert_eq!(exit::code_for(&err), exit::EX_CONFIG);
-        assert!(!desktop_layout.worker_mode_file().exists());
+        assert_eq!(
+            worker_mode_command(&launcher, &root, &desktop_override).unwrap(),
+            EX_OK
+        );
+        assert_eq!(
+            consent::read_worker_mode(&desktop_layout).unwrap(),
+            WorkerModePreference::Shard
+        );
+        assert!(!desktop_layout.consent_file().exists());
+
+        let desktop_off = OperatorOptions::parse(&[
+            OsString::from("off"),
+            OsString::from("--context"),
+            OsString::from("desktop-0123456789ab"),
+        ])
+        .unwrap();
+        assert_eq!(
+            compute_command(&launcher, &root, &desktop_off).unwrap(),
+            EX_OK
+        );
+        assert_eq!(consent::read_consent(&desktop_layout).unwrap(), Some(false));
 
         let valid_model = temp.path().join("verified.gguf");
         let model_bytes = b"exact pinned model bytes";

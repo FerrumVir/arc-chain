@@ -37,12 +37,20 @@ impl Layout {
         self.bridge_dir.join("models")
     }
 
+    pub fn model_destination(&self, file_name: &str) -> PathBuf {
+        self.models_dir().join(file_name)
+    }
+
     pub fn log_file(&self) -> PathBuf {
         self.bridge_dir.join("bridge.log")
     }
 
     pub fn lock_file(&self) -> PathBuf {
         self.bridge_dir.join(".bridge.lock")
+    }
+
+    pub fn prep_lock_file(&self) -> PathBuf {
+        self.node_dir.join(".model-prep.lock")
     }
 
     pub fn identity_dir(&self) -> PathBuf {
@@ -108,16 +116,14 @@ pub fn root_for_launcher(launcher: &Path) -> Result<PathBuf> {
         .ok_or_else(|| exit::refused("the bin/ directory has no parent ARC directory"))
 }
 
-pub fn resolve(launcher: &Path, invocation: &LegacyInvocation, cwd: &Path) -> Result<Layout> {
-    let root = root_for_launcher(launcher)?;
-    let given = if invocation.data_dir.is_absolute() {
-        invocation.data_dir.clone()
-    } else {
-        cwd.join(&invocation.data_dir)
-    };
-    let legacy = canonical_or_lexical(&given);
+pub fn expected_node_dir_name(kind: LegacyKind, legacy_data_dir: &Path) -> String {
+    let fingerprint = sha256_bytes(legacy_data_dir.to_string_lossy().as_bytes());
+    format!("{}-{}", kind.label(), &fingerprint[..12])
+}
+
+fn validate_legacy_data_dir(kind: LegacyKind, root: &Path, legacy: &Path) -> Result<bool> {
     let legacy_data_dir_is_root = legacy == root;
-    match invocation.kind {
+    match kind {
         LegacyKind::Headless => {
             if cfg!(windows) {
                 return Err(exit::refused(
@@ -142,13 +148,22 @@ pub fn resolve(launcher: &Path, invocation: &LegacyInvocation, cwd: &Path) -> Re
             }
         }
     }
+    Ok(legacy_data_dir_is_root)
+}
+
+pub fn resolve(launcher: &Path, invocation: &LegacyInvocation, cwd: &Path) -> Result<Layout> {
+    let root = root_for_launcher(launcher)?;
+    let given = if invocation.data_dir.is_absolute() {
+        invocation.data_dir.clone()
+    } else {
+        cwd.join(&invocation.data_dir)
+    };
+    let legacy = canonical_or_lexical(&given);
+    let legacy_data_dir_is_root = validate_legacy_data_dir(invocation.kind, &root, &legacy)?;
     let bridge_dir = root.join(BRIDGE_DIR_NAME);
-    let fingerprint = sha256_bytes(legacy.to_string_lossy().as_bytes());
-    let node_dir = bridge_dir.join("nodes").join(format!(
-        "{}-{}",
-        invocation.kind.label(),
-        &fingerprint[..12]
-    ));
+    let node_dir = bridge_dir
+        .join("nodes")
+        .join(expected_node_dir_name(invocation.kind, &legacy));
     Ok(Layout {
         kind: invocation.kind,
         root,
@@ -184,6 +199,29 @@ pub fn from_existing_node(
         node_dir: node_dir.to_path_buf(),
         root,
     })
+}
+
+pub fn from_bound_existing_node(
+    launcher: &Path,
+    node_dir: &Path,
+    legacy_data_dir: &Path,
+) -> Result<Layout> {
+    let layout = from_existing_node(launcher, node_dir, legacy_data_dir)?;
+    let _ = validate_legacy_data_dir(layout.kind, &layout.root, &layout.legacy_data_dir)?;
+    let actual_name = node_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| exit::refused("bridged node directory name is not UTF-8"))?;
+    let expected_name = expected_node_dir_name(layout.kind, &layout.legacy_data_dir);
+    if actual_name != expected_name {
+        return Err(exit::refused(format!(
+            "bridged node directory {} does not match legacy data directory {} (expected {})",
+            node_dir.display(),
+            layout.legacy_data_dir.display(),
+            expected_name
+        )));
+    }
+    Ok(layout)
 }
 
 pub fn canonical_or_lexical(path: &Path) -> PathBuf {
@@ -313,6 +351,15 @@ pub struct BridgeLock {
 }
 
 pub fn lock(layout: &Layout, wait: Duration) -> Result<BridgeLock> {
+    lock_cancellable(layout, wait, || false)?
+        .ok_or_else(|| exit::temporary("bridge startup lock wait was cancelled"))
+}
+
+pub fn lock_cancellable(
+    layout: &Layout,
+    wait: Duration,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Option<BridgeLock>> {
     let path = layout.lock_file();
     let file = OpenOptions::new()
         .read(true)
@@ -323,19 +370,55 @@ pub fn lock(layout: &Layout, wait: Duration) -> Result<BridgeLock> {
         .with_context(|| format!("cannot open {}", path.display()))?;
     let started = Instant::now();
     loop {
+        if cancelled() {
+            return Ok(None);
+        }
         match file.try_lock() {
-            Ok(()) => return Ok(BridgeLock { _file: file }),
+            Ok(()) => return Ok(Some(BridgeLock { _file: file })),
             Err(fs::TryLockError::WouldBlock) => {
                 if started.elapsed() >= wait {
                     return Err(exit::temporary(
                         "another bridge instance is still preparing this node",
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                let remaining = wait.saturating_sub(started.elapsed());
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
             }
             Err(fs::TryLockError::Error(error)) => {
                 return Err(error).with_context(|| format!("cannot lock {}", path.display()));
             }
+        }
+    }
+}
+
+pub fn try_lock_prep(layout: &Layout) -> Result<Option<BridgeLock>> {
+    let path = layout.prep_lock_file();
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(exit::refused(format!(
+                    "{} must be a regular file, not a link or directory",
+                    path.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(BridgeLock { _file: file })),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("cannot lock {}", path.display()))
         }
     }
 }
@@ -633,6 +716,13 @@ mod tests {
         assert_eq!(code_for(&second), EX_TEMPFAIL);
         drop(held);
         assert!(lock(&layout, Duration::from_secs(1)).is_ok());
+
+        let prep_held = try_lock_prep(&layout)
+            .unwrap()
+            .expect("first prep lock should succeed");
+        assert!(try_lock_prep(&layout).unwrap().is_none());
+        drop(prep_held);
+        assert!(try_lock_prep(&layout).unwrap().is_some());
     }
 
     #[cfg(unix)]
@@ -699,5 +789,74 @@ mod tests {
         write_atomic(&path, b"one").unwrap();
         write_atomic(&path, b"two").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"two");
+    }
+
+    #[test]
+    fn from_bound_existing_node_enforces_exact_hash_and_legacy_data_dir_binding() {
+        let temp = TempDir::new("layout-bound");
+        let root = temp.path().join(".arc");
+        let launcher = fake_arc_dir(&root);
+        let resolved = resolve(
+            &launcher,
+            &invocation(LegacyKind::Desktop, &root),
+            temp.path(),
+        )
+        .unwrap();
+        prepare(&resolved).unwrap();
+
+        let bound =
+            from_bound_existing_node(&launcher, &resolved.node_dir, &resolved.legacy_data_dir)
+                .unwrap();
+        assert_eq!(bound, resolved);
+
+        let wrong_hash = resolved.nodes_dir().join("desktop-0123456789ab");
+        fs::create_dir_all(&wrong_hash).unwrap();
+        let hash_err = from_bound_existing_node(&launcher, &wrong_hash, &resolved.legacy_data_dir)
+            .unwrap_err();
+        assert_eq!(code_for(&hash_err), EX_CONFIG);
+
+        let other_dir = temp.path().join("other");
+        fs::create_dir_all(&other_dir).unwrap();
+        let dir_err =
+            from_bound_existing_node(&launcher, &resolved.node_dir, &other_dir).unwrap_err();
+        assert_eq!(code_for(&dir_err), EX_CONFIG);
+    }
+
+    #[test]
+    fn lock_cancellable_exits_promptly_when_cancelled_while_contended() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = TempDir::new("layout-lock-cancel");
+        let root = temp.path().join(".arc");
+        let launcher = fake_arc_dir(&root);
+        let layout = resolve(
+            &launcher,
+            &invocation(LegacyKind::Desktop, &root),
+            temp.path(),
+        )
+        .unwrap();
+        prepare(&layout).unwrap();
+
+        let held = lock(&layout, Duration::from_secs(1)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let acquired = lock_cancellable(&layout, Duration::from_secs(30), || {
+            cancel.load(Ordering::SeqCst)
+        })
+        .unwrap();
+        handle.join().unwrap();
+        drop(held);
+        assert!(acquired.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancellable lock waited too long ({:?})",
+            started.elapsed()
+        );
     }
 }

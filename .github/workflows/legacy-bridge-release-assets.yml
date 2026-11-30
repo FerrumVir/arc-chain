@@ -178,12 +178,17 @@ jobs:
             "$verifier" "$pubkey" payload signature
             rm -f payload signature
           done
-          if git cat-file -e "$DESKTOP_TAG:desktop/src/components/LegacyUpgradeDialog.tsx" 2>/dev/null \
-            && git show "$DESKTOP_TAG:desktop/src-tauri/src/legacy_upgrade.rs" 2>/dev/null | grep -q '^pub fn hold_at_startup('; then
-            echo true > handoff-desktop/has-consent-question
-          else
-            echo false > handoff-desktop/has-consent-question
-          fi
+          mkdir -p desktop-activation-source
+          git archive "$DESKTOP_TAG" \
+            desktop/package.json desktop/src/App.tsx desktop/src/lib/tauri.ts \
+            desktop/src-tauri/src/lib.rs desktop/src-tauri/src/legacy_upgrade.rs \
+            desktop/src-tauri/src/commands.rs desktop/src-tauri/src/background_promotion.rs \
+            | tar -x -C desktop-activation-source
+          python3 scripts/legacy-bridge/pin-release.py \
+            --check-desktop-activation \
+            --requested-desktop-tag "$DESKTOP_TAG" \
+            --desktop-source-root desktop-activation-source \
+            > handoff-desktop/automatic-activation-source.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: desktop-latest-json
@@ -220,13 +225,14 @@ jobs:
             install -m 0755 "$found" "$release_dir/$asset"
           done
           install -m 0644 collected/desktop-latest-json/latest.json "$release_dir/latest.json"
-          consent_question="$(cat collected/desktop-latest-json/has-consent-question)"
+          automatic_activation="$(jq -er '.automatic_activation == true' collected/desktop-latest-json/automatic-activation-source.json)"
+          install -m 0644 collected/desktop-latest-json/automatic-activation-source.json handoff/automatic-activation-source.json
           python3 scripts/legacy-bridge/pin-release.py \
             --assemble-handoff \
             --pins "$pins" \
             --release-dir "$release_dir" \
             --handoff-dir handoff \
-            --consent-question "$consent_question" \
+            --automatic-activation "$automatic_activation" \
             --source-commit "$SOURCE_SHA" \
             --workflow-run "$RUN_ID/$RUN_ATTEMPT"
           (cd "$release_dir" && sha256sum arc-node-* latest.json > SHA256SUMS)

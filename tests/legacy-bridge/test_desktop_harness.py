@@ -456,6 +456,70 @@ class HarnessSafetyHelperTests(unittest.TestCase):
                         HARNESS.stop_and_verify_child_exit(leaking_node, 4242, timeout_seconds=0.5)
         self.assertEqual(leaking_node.stopped, 1)
 
+    def test_stop_and_verify_tree_exit_checks_every_descendant_and_fails_on_orphan(self):
+        class FakeNode:
+            def __init__(self):
+                self.stopped = 0
+
+            def stop(self):
+                self.stopped += 1
+
+        node = FakeNode()
+        alive_state = {1001: [True, False], 1002: [True, False]}
+
+        def fake_alive(pid):
+            return alive_state[pid].pop(0)
+
+        with patch.object(HARNESS, "pid_alive", side_effect=fake_alive):
+            with patch.object(HARNESS.time, "sleep", return_value=None):
+                HARNESS.stop_and_verify_tree_exit(node, [1001, 1002, 1001], timeout_seconds=5.0)
+        self.assertEqual(node.stopped, 1)
+
+        leaking_node = FakeNode()
+        with patch.object(HARNESS, "pid_alive", side_effect=lambda pid: pid == 2002):
+            with patch.object(HARNESS.time, "monotonic", side_effect=[0.0, 0.0, 1.0]):
+                with patch.object(HARNESS.time, "sleep", return_value=None):
+                    with self.assertRaisesRegex(AssertionError, "2002"):
+                        HARNESS.stop_and_verify_tree_exit(
+                            leaking_node,
+                            [2001, 2002],
+                            timeout_seconds=0.5,
+                        )
+        self.assertEqual(leaking_node.stopped, 1)
+
+    def test_collect_descendant_pids_walks_helper_observer_and_prep_grandchildren(self):
+        pairs = [
+            (200, 100),
+            (300, 200),
+            (301, 200),
+            (400, 301),
+            (999, 1),
+            (100, 100),
+        ]
+        self.assertEqual(
+            HARNESS.collect_descendant_pids(100, pairs),
+            {100, 200, 300, 301, 400},
+        )
+        self.assertEqual(HARNESS.collect_descendant_pids(999, pairs), {999})
+
+    def test_headless_acceptance_covers_default_enrolled_automatic_activation(self):
+        headless = (HERE / "headless-v07-acceptance.sh").read_text(encoding="utf-8")
+        default_start = headless.index(
+            "An installed worker with missing consent automatically reuses the pinned model and activates partial shards without opt-in"
+        )
+        block = headless[default_start:]
+        for required in (
+            'rm -- "$node_dir/compute-consent" "$node_dir/compute-model.json"',
+            'assert_absent_path "$node_dir/compute-consent"',
+            "sudo systemctl start arc-updater.service",
+            "wait_promoted_shard_worker",
+            "--community-shard-worker",
+            '--threads)" = 1',
+            'assert_regular_file "$node_dir/compute-model.json"',
+            "assert_wal_prefix_preserved",
+        ):
+            self.assertIn(required, block)
+
     def test_wal_prefix_retention_checks(self):
         with tempfile.TemporaryDirectory() as directory:
             data_dir = Path(directory)

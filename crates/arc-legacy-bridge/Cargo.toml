@@ -15,13 +15,16 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+arc-crypto = { path = "../arc-crypto" }
 base64 = "0.22"
 ed25519-dalek.workspace = true
 hex.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -30,6 +33,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",

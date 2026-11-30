@@ -641,11 +641,14 @@ Linux, Windows and the opt-in macOS leg. These are release qualification gates,
 not evidence that operator machines have adopted the candidate. Legacy
 headless updaters pull on their existing schedule; v0.7 desktop app updates
 still require their local update check. Neither path supplies remote control
-or proves a count of active operators. Bridge compute consent choices are
-unchanged: absent consent, saved opt-outs and v0.7 desktops remain observers.
-For consenting headless nodes with a verified regular model file (symlinked
-model paths are rejected before compute activation for every role), the bridge
-defaults to `auto` worker mode (persisted separately in `compute-worker-mode`
+or proves a count of active operators. The unpublished automatic-activation candidate treats absent compute consent as
+enrolled and preserves an explicit saved opt-out. Eligible enrolled headless and
+desktop installations reuse or download the pinned canonical model while an
+observer serves health, then drain that observer before activating compute.
+Preparation retains bounded retries, disk and memory admission, exact model
+verification, and cancellation; explicit opt-outs prevent preparation. Symlinked
+model paths are rejected before activation for every role. The bridge defaults
+to `auto` worker mode (persisted separately in `compute-worker-mode`
 so `BridgeState` keeps its v0.7.14 schema): on Linux, macOS and Windows, when
 optional `shard_worker` pins (derived from the tag's `install.sh` by
 `pin-release.py`) are present, it checks fresh host memory (16 GB nominal
@@ -665,11 +668,19 @@ Unresolved child-process, Windows Job Object, or pipe-reader teardown failures
 during memory probing or header-admission preflight propagate as typed fatal
 cleanup errors and refuse node launch in both `auto` and `shard` modes rather
 than falling back, while verified-cleanup timeouts, output-cap overflows, probe
-unavailability, and admission failures preserve `auto` fallback. The
+unavailability, and admission failures keep `auto` in observer mode for retry.
+Automatic activation never falls back to whole-model compute. The
 launched `arc-node` still performs full-file BLAKE3 model verification after
 early `/health` bind before registration or weights (`install.sh` retains full
 `--check-only`); unsupported platforms fail closed before probing or spawning,
-and v0.7 Windows desktops remain observer-only until the v0.8 desktop update.
+and Windows desktop promotion requires an authenticated clean shutdown receipt.
+Windows recovery verifies the exact prior owner-signed cached release before
+draining an armed receipt; missing prior verified bytes preserve the recovery
+fence. A private lifecycle nonce binds the namespace and spawned node. macOS
+desktop helpers use close-on-exec EOF supervision and validate the exact legacy
+path to node-directory binding. Unix promotion checks shutdown again after
+restoring signal handlers, and exhausted stop grace is not restarted. These
+changes still require native qualification and the v0.8.29 repin before release.
 The pinned `v0.8.28` node release supports bounded `--check-header-only`
 qualification.
 Explicit `full` bypasses preflight, and explicit `shard` fails closed.

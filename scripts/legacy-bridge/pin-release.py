@@ -550,17 +550,87 @@ def validate_desktop_latest_manifest(desktop: object, pinned_tag: str, pinned_ve
     return desktop_tag, raw_version
 
 
+DESKTOP_ACTIVATION_SOURCES = (
+    "desktop/package.json",
+    "desktop/src/App.tsx",
+    "desktop/src/lib/tauri.ts",
+    "desktop/src-tauri/src/lib.rs",
+    "desktop/src-tauri/src/legacy_upgrade.rs",
+    "desktop/src-tauri/src/commands.rs",
+    "desktop/src-tauri/src/background_promotion.rs",
+)
+
+
+def check_desktop_activation_source(source_root: Path, expected_tag: str) -> dict:
+    source: dict[str, str] = {}
+    hashes: dict[str, str] = {}
+    for relative in DESKTOP_ACTIVATION_SOURCES:
+        path = source_root / relative
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"missing regular automatic-activation source: {relative}")
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_METADATA_BYTES + 1)
+        if len(raw) > MAX_METADATA_BYTES:
+            raise ValueError(f"automatic-activation source exceeds size limit: {relative}")
+        source[relative] = raw.decode("utf-8")
+        hashes[relative] = hashlib.sha256(raw).hexdigest()
+    version = json.loads(source["desktop/package.json"]).get("version")
+    if not isinstance(version, str) or SEMVER_RE.fullmatch(version) is None:
+        raise ValueError("desktop activation source has no strict package version")
+    if f"v{version}" != expected_tag:
+        raise ValueError("desktop activation source version differs from the pinned release")
+    if tuple(map(int, version.split("."))) < (0, 8, 29):
+        raise ValueError("automatic installed-worker activation requires desktop v0.8.29 or newer")
+    app = source["desktop/src/App.tsx"]
+    api = source["desktop/src/lib/tauri.ts"]
+    startup = source["desktop/src-tauri/src/lib.rs"]
+    legacy = source["desktop/src-tauri/src/legacy_upgrade.rs"]
+    commands = source["desktop/src-tauri/src/commands.rs"]
+    retry = source["desktop/src-tauri/src/background_promotion.rs"]
+    forbidden = {
+        "legacy compute modal": "LegacyUpgradeDialog" in app,
+        "legacy compute question IPC": any(
+            token in api or token in startup
+            for token in ("load_legacy_compute_question", "answer_legacy_compute_question")
+        ),
+        "legacy startup opt-in hold": any(
+            token in startup for token in ("hold_at_startup(", "hold_until_answered(")
+        ),
+        "permanent inactive recovery exit": "outcome.ends_loop()" in retry,
+    }
+    for name, present in forbidden.items():
+        if present:
+            raise ValueError(f"remove {name}; enrolled workers must activate without another opt-in")
+    required = {
+        "installed compute defaults": "apply_compute_default(" in startup or "apply_compute_default(" in legacy,
+        "verified model startup promotion": "promote_consented_install_on_startup(" in startup,
+        "bounded recovery reconciliation": "background_promotion::run_retry_loop(" in startup,
+        "released legacy store regressions": "v07-desktop-stores.json" in legacy,
+        "persisted compute choices": "compute_consent" in commands and "save_to(" in commands,
+    }
+    for name, present in required.items():
+        if not present:
+            raise ValueError(f"automatic activation is missing {name}; restore its implementation and regression coverage")
+    return {
+        "schema": "arc.desktop-automatic-activation-source.v1",
+        "desktop_release": expected_tag,
+        "automatic_activation": True,
+        "evidence_scope": "source contract; native behavior requires separate release qualification",
+        "source_sha256": hashes,
+    }
+
+
 def assemble_handoff(
     pins_path: Path,
     release_dir: Path,
     handoff_dir: Path,
     *,
-    consent_question: bool,
+    automatic_activation: bool,
     source_commit: str,
     workflow_run: str,
 ) -> dict:
-    if type(consent_question) is not bool:
-        raise ValueError("consent_question must be a boolean")
+    if type(automatic_activation) is not bool:
+        raise ValueError("automatic_activation must be a boolean")
     if not isinstance(source_commit, str) or SHA40_RE.fullmatch(source_commit) is None:
         raise ValueError(f"source_commit must be 40 lowercase hex characters, got {source_commit!r}")
     if not isinstance(workflow_run, str) or not workflow_run.strip() or "\n" in workflow_run or "\r" in workflow_run:
@@ -598,8 +668,8 @@ def assemble_handoff(
         blockers.append(
             f"pinned arc-node {pinned_tag} publishes worker hostnames (needs a build with PR #134)"
         )
-    if not consent_question:
-        blockers.append(f"desktop release {desktop_tag} has no first-launch compute question")
+    if not automatic_activation:
+        blockers.append(f"desktop release {desktop_tag} has not passed the automatic installed-worker activation contract")
     provenance = {
         "schema": "arc.legacy-bridge.handoff.v1",
         "bridge_tag": "v" + pins["bridge_version"],
@@ -609,6 +679,7 @@ def assemble_handoff(
         "pinned_node_commit": node_release["commit"],
         "desktop_release": desktop_tag,
         "assets": present_assets,
+        "automatic_activation": automatic_activation,
         "eligible_for_latest": not blockers,
         "blockers": blockers,
     }
@@ -621,13 +692,14 @@ def assemble_handoff(
         "  launcher as `bin/arc-node`. It leaves the v0.7 data directory exactly\n"
         f"  as it is, downloads arc-node {pinned_version} pinned by\n"
         "  tag and SHA-256 after checking the owner-signed release manifest,\n"
-        "  and runs it at stake 0 in a fresh data directory. Compute stays\n"
-        "  off until you opt in with\n"
-        "  `~/.arc/bin/arc-node --legacy-bridge-compute on --download-model`\n"
-        "  (or `--model /path/to/llama-2-7b-chat.Q4_K_M.gguf`).\n"
+        "  and runs it at stake 0 in a fresh data directory. Enrolled workers\n"
+        "  prepare the verified model and activate compute automatically,\n"
+        "  subject to available resources and recovery completion. The operator\n"
+        "  can stop contribution with `--legacy-bridge-compute off`.\n"
         "- Desktop v0.7 apps: starting the node installs the same launcher.\n"
         f"  Settings > Check for updates installs ARC Node {desktop_version}, which\n"
-        "  asks once whether to keep contributing compute.\n\n"
+        "  automatically resumes enrolled workers after recovery without another\n"
+        "  compute question. Existing explicit off choices remain available in Settings.\n\n"
         "New installs should use the current v0.8 release and its installer,\n"
         "not this release.\n"
     )
@@ -647,7 +719,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--requested-desktop-tag", default="", help="explicit workflow_dispatch desktop_tag")
     parser.add_argument("--release-dir", type=Path, help="staged handoff release directory")
     parser.add_argument("--handoff-dir", type=Path, help="output directory for provenance and release notes")
-    parser.add_argument("--consent-question", help="whether the verified desktop release carries the consent dialog")
+    parser.add_argument("--automatic-activation", help="whether the verified desktop release passed the automatic activation contract")
+    parser.add_argument("--desktop-source-root", type=Path, help="extracted source of the exact pinned desktop release")
     parser.add_argument("--source-commit", help="40-hex git commit SHA for handoff provenance")
     parser.add_argument("--workflow-run", help="run_id/run_attempt identifier for handoff provenance")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -655,7 +728,18 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--resolve-desktop-tag", action="store_true")
     mode.add_argument("--assemble-handoff", action="store_true")
+    mode.add_argument("--check-desktop-activation", action="store_true")
     args = parser.parse_args(argv)
+    if args.check_desktop_activation:
+        try:
+            if args.desktop_source_root is None:
+                raise ValueError("--check-desktop-activation requires --desktop-source-root")
+            expected_tag = resolve_desktop_tag(args.pins, args.requested_desktop_tag)
+            print(json.dumps(check_desktop_activation_source(args.desktop_source_root, expected_tag), indent=2))
+        except (ValueError, OSError, UnicodeError, json.JSONDecodeError) as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
+        return 0
     if args.resolve_desktop_tag:
         try:
             if args.tag or args.bridge_version:
@@ -672,19 +756,19 @@ def main(argv: list[str] | None = None) -> int:
             if (
                 args.release_dir is None
                 or args.handoff_dir is None
-                or args.consent_question is None
+                or args.automatic_activation is None
                 or args.source_commit is None
                 or args.workflow_run is None
             ):
                 raise ValueError(
-                    "--assemble-handoff requires --release-dir, --handoff-dir, --consent-question, --source-commit, and --workflow-run"
+                    "--assemble-handoff requires --release-dir, --handoff-dir, --automatic-activation, --source-commit, and --workflow-run"
                 )
-            consent_question = parse_strict_bool_flag(args.consent_question, "--consent-question")
+            automatic_activation = parse_strict_bool_flag(args.automatic_activation, "--automatic-activation")
             provenance = assemble_handoff(
                 args.pins,
                 args.release_dir,
                 args.handoff_dir,
-                consent_question=consent_question,
+                automatic_activation=automatic_activation,
                 source_commit=args.source_commit,
                 workflow_run=args.workflow_run,
             )

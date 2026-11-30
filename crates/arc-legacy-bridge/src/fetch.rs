@@ -203,7 +203,7 @@ pub fn file_matches(path: &Path, sha256: &str, size: u64) -> Result<bool> {
     Ok(digest == sha256)
 }
 
-fn partial_path(dest: &Path) -> Result<PathBuf> {
+pub(crate) fn partial_path(dest: &Path) -> Result<PathBuf> {
     let name = dest
         .file_name()
         .and_then(|name| name.to_str())

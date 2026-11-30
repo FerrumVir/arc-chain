@@ -367,7 +367,7 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
                     str(ok_release),
                     "--handoff-dir",
                     str(ok_handoff),
-                    "--consent-question",
+                    "--automatic-activation",
                     "true",
                     "--source-commit",
                     "b" * 40,
@@ -384,6 +384,7 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
             self.assertEqual(saved_provenance["pinned_node_release"], "v0.8.27")
             self.assertEqual(saved_provenance["desktop_release"], "v0.8.27")
             self.assertIs(saved_provenance["eligible_for_latest"], True)
+            self.assertIs(saved_provenance["automatic_activation"], True)
             self.assertEqual(saved_provenance["blockers"], [])
             self.assertEqual(set(saved_provenance["assets"]), PIN_RELEASE.HANDOFF_REQUIRED_ASSETS)
             self.assertEqual(
@@ -393,6 +394,9 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
             notes = (ok_handoff / "RELEASE-NOTES.md").read_text(encoding="utf-8")
             self.assertIn("arc-node 0.8.27", notes)
             self.assertIn("ARC Node 0.8.27", notes)
+            self.assertIn("activate compute automatically", notes)
+            self.assertNotIn("asks once", notes)
+            self.assertNotIn("off until you opt in", notes)
 
             blocked_pins = root / "unsafe.json"
             blocked_pins.write_text(
@@ -403,7 +407,7 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
                 blocked_pins,
                 ok_release,
                 blocked_handoff,
-                consent_question=False,
+                automatic_activation=False,
                 source_commit="b" * 40,
                 workflow_run="12345/2",
             )
@@ -422,7 +426,7 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
                     str(mismatch_release),
                     "--handoff-dir",
                     str(mismatch_handoff),
-                    "--consent-question",
+                    "--automatic-activation",
                     "true",
                     "--source-commit",
                     "b" * 40,
@@ -442,7 +446,7 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
                     pins_path,
                     mismatch_release,
                     mismatch_handoff,
-                    consent_question=True,
+                    automatic_activation=True,
                     source_commit="b" * 40,
                     workflow_run="12345/3",
                 )
@@ -461,7 +465,7 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
                     str(bad_url_release),
                     "--handoff-dir",
                     str(bad_url_handoff),
-                    "--consent-question",
+                    "--automatic-activation",
                     "true",
                     "--source-commit",
                     "b" * 40,
@@ -484,7 +488,7 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
                     pins_path,
                     missing_release,
                     missing_handoff,
-                    consent_question=True,
+                    automatic_activation=True,
                     source_commit="b" * 40,
                     workflow_run="12345/5",
                 )
@@ -499,11 +503,91 @@ class HandoffDesktopTagAndAssemblyTests(unittest.TestCase):
                     pins_path,
                     extra_release,
                     extra_handoff,
-                    consent_question=True,
+                    automatic_activation=True,
                     source_commit="b" * 40,
                     workflow_run="12345/6",
                 )
             self.assertFalse((extra_handoff / "legacy-bridge-provenance.json").exists())
+
+    def test_handoff_cannot_publish_a_repeat_opt_in_release_as_automatic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            pins_path = root / "active.json"
+            pins_path.write_text(
+                json.dumps(self.make_pins("v0.8.29", privacy_safe=True)) + "\n",
+                encoding="utf-8",
+            )
+            release = self.stage_release_dir(root, self.make_latest_json("v0.8.29"))
+            blocked = PIN_RELEASE.assemble_handoff(
+                pins_path,
+                release,
+                root / "blocked",
+                automatic_activation=False,
+                source_commit="b" * 40,
+                workflow_run="12345/1",
+            )
+            self.assertIs(blocked["eligible_for_latest"], False)
+            self.assertIs(blocked["automatic_activation"], False)
+            self.assertEqual(len(blocked["blockers"]), 1)
+            self.assertIn("automatic installed-worker activation contract", blocked["blockers"][0])
+            for invalid in (None, 0, 1, "true", "false", [], {}):
+                with self.subTest(invalid=invalid):
+                    invalid_handoff = root / "invalid"
+                    with self.assertRaisesRegex(ValueError, "automatic_activation must be a boolean"):
+                        PIN_RELEASE.assemble_handoff(
+                            pins_path,
+                            release,
+                            invalid_handoff,
+                            automatic_activation=invalid,
+                            source_commit="b" * 40,
+                            workflow_run="12345/1",
+                        )
+                    self.assertFalse(invalid_handoff.exists())
+
+    def test_desktop_activation_source_contract_rejects_old_holds_and_missing_recovery(self):
+        sources = {
+            "desktop/package.json": '{"version":"0.8.29"}',
+            "desktop/src/App.tsx": "<ComputePromptDialog />",
+            "desktop/src/lib/tauri.ts": "setComputeContribution",
+            "desktop/src-tauri/src/lib.rs": (
+                "apply_compute_default(); promote_consented_install_on_startup(); "
+                "background_promotion::run_retry_loop();"
+            ),
+            "desktop/src-tauri/src/legacy_upgrade.rs": "v07-desktop-stores.json",
+            "desktop/src-tauri/src/commands.rs": "compute_consent; store.save_to();",
+            "desktop/src-tauri/src/background_promotion.rs": "Inactive; schedule.after_tick();",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, contents in sources.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents, encoding="utf-8")
+            proof = PIN_RELEASE.check_desktop_activation_source(root, "v0.8.29")
+            self.assertIs(proof["automatic_activation"], True)
+            self.assertIn("source contract", proof["evidence_scope"])
+            self.assertEqual(set(proof["source_sha256"]), set(sources))
+            regressions = (
+                ("desktop/src/App.tsx", "<LegacyUpgradeDialog />"),
+                ("desktop/src/lib/tauri.ts", "load_legacy_compute_question"),
+                ("desktop/src-tauri/src/lib.rs", sources["desktop/src-tauri/src/lib.rs"] + "hold_at_startup();"),
+                ("desktop/src-tauri/src/background_promotion.rs", "if outcome.ends_loop() { return; }"),
+                ("desktop/src-tauri/src/lib.rs", "apply_compute_default();"),
+                ("desktop/src-tauri/src/legacy_upgrade.rs", ""),
+                ("desktop/package.json", '{"version":"0.8.28"}'),
+            )
+            for relative, contents in regressions:
+                with self.subTest(relative=relative, contents=contents):
+                    path = root / relative
+                    path.write_text(contents, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        PIN_RELEASE.check_desktop_activation_source(root, "v0.8.29")
+                    path.write_text(sources[relative], encoding="utf-8")
+            workflow = (ROOT / ".github/workflows/legacy-bridge-release-assets.yml").read_text(encoding="utf-8")
+            self.assertIn('--check-desktop-activation', self.workflow_job(workflow, "desktop"))
+            self.assertIn('git archive "$DESKTOP_TAG"', self.workflow_job(workflow, "desktop"))
+            self.assertIn('--automatic-activation "$automatic_activation"', self.workflow_job(workflow, "assemble"))
+            self.assertNotIn("has-consent-question", workflow)
 
     def test_pin_release_write_updates_only_pins_file_not_fixtures(self):
         with tempfile.TemporaryDirectory() as directory:
