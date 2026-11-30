@@ -614,8 +614,79 @@ request-success evidence.
 
 ## Releases and versions
 
-The checked-in candidate is 0.8.28; the published release remains
-0.8.27. v0.8.27 ships under `desktop-update-existing-validators-v1`, while
+The separate legacy bridge candidate is unpublished v0.7.15 and pins the
+immutable, owner-signed v0.8.28 node release at
+`ed043e3a4ac71c32283a1fbc39b9c89005e4c1ff`. `pins/active.json` was regenerated
+from the published release with `pin-release.py --tag v0.8.28 --write`.
+The authentic published `SHA256SUMS` and `SHA256SUMS.sig` fixtures and their
+Rust `include_bytes!`/assertion references bind the same release.
+Automatic handoff runs derive
+`desktop_tag` from `pins/active.json`, and any explicit `desktop_tag` or
+`latest.json` mismatch against `pins/active.json` fails closed before
+fetch/build/signature checks and again at handoff assembly. GitHub's published
+global Latest remains v0.7.14 until the candidate's repin, legacy acceptance,
+handoff, and non-Latest published-asset canary qualify. Modern v0.8 releases
+(including v0.8.28) must remain non-Latest; v0.7 desktop Settings checks will
+see v0.8.28 only after qualified v0.7.15 carrying the v0.8.28 `latest.json` is
+promoted to global Latest. The headless acceptance runs both a fresh v0.7
+install and an existing immutable v0.7.14 bridge; the latter checks that the
+update from v0.8.13 to the pinned v0.8.28 node release preserves the bridge
+identity, data directory, WAL prefix, genesis
+binding and saved compute opt-out. It also
+reopens upgraded data with the previous node, recovers through the real updater,
+and qualifies an explicitly opted-in worker against the old 30-second health
+deadline on a remote runner with enough memory. Desktop acceptance exercises
+the same bridge-to-bridge rollback after its normal child-kill lifecycle on
+Linux, Windows and the opt-in macOS leg. These are release qualification gates,
+not evidence that operator machines have adopted the candidate. Legacy
+headless updaters pull on their existing schedule; v0.7 desktop app updates
+still require their local update check. Neither path supplies remote control
+or proves a count of active operators. Bridge compute consent choices are
+unchanged: absent consent, saved opt-outs and v0.7 desktops remain observers.
+For consenting headless nodes with a verified regular model file (symlinked
+model paths are rejected before compute activation for every role), the bridge
+defaults to `auto` worker mode (persisted separately in `compute-worker-mode`
+so `BridgeState` keeps its v0.7.14 schema): on Linux, macOS and Windows, when
+optional `shard_worker` pins (derived from the tag's `install.sh` by
+`pin-release.py`) are present, it checks fresh host memory (16 GB nominal
+floor, 6 GiB available, 4 GiB OS reserve, half-visible cap, clamped on Linux
+by effective cgroup v1/v2 limits including ancestors and on Windows by
+physical, commit, virtual and hard working-set limits only when
+`IsProcessInJob` positively reports not in a Job Object; any direct or nested
+Windows Job Object membership or failed query fails closed before spawning
+preflight because `QueryInformationJobObject(NULL, ...)` only inspects the
+immediate job and not ancestor limits or aggregate job headroom), runs a
+bounded 10-second unverified header-admission check (`community-shard-worker --check-header-only`, supervised in a Unix
+process group or suspended-spawn kill-on-close Windows Job Object, requiring
+exact outer fields with `mode="header-admission-only"`, `artifact_verified=false`,
+and at least 6 admitted layers), rechecks memory after preflight, and launches
+`--community-shard-worker` (rewards disabled) without whole-model flags.
+Unresolved child-process, Windows Job Object, or pipe-reader teardown failures
+during memory probing or header-admission preflight propagate as typed fatal
+cleanup errors and refuse node launch in both `auto` and `shard` modes rather
+than falling back, while verified-cleanup timeouts, output-cap overflows, probe
+unavailability, and admission failures preserve `auto` fallback. The
+launched `arc-node` still performs full-file BLAKE3 model verification after
+early `/health` bind before registration or weights (`install.sh` retains full
+`--check-only`); unsupported platforms fail closed before probing or spawning,
+and v0.7 Windows desktops remain observer-only until the v0.8 desktop update.
+The pinned `v0.8.28` node release supports bounded `--check-header-only`
+qualification.
+Explicit `full` bypasses preflight, and explicit `shard` fails closed.
+The legacy workflow also accepts a published bridge tag and its expected Linux
+x86_64 SHA-256 from the qualified handoff. This separate read-only canary
+checks the immutable non-Latest release against the exact checked-out tag,
+compiled pins and signed node manifest, then gives the downloaded launcher
+to the unmodified previous-bridge headless updater acceptance on an isolated
+Linux runner. It builds no replacement launcher and records published-asset
+evidence separately. Promote the bridge to Latest only after that canary
+passes; its runner does not count as an independent operator.
+Rollback and original-binary preservation classify exact version output and
+reject every bridge executable, including an older bridge version. An existing
+preserved original is never replaced by a later updater's previous binary.
+
+The checked-in and published node release is 0.8.28.
+v0.8.28 ships under `desktop-update-existing-validators-v1`, while
 validators remain on v0.8.26. The headless installer defaults `--worker-mode`
 to `auto`. With a model it qualifies the pinned community partial-shard mode
 through the node's offline `community-shard-worker --check-only` command. The
@@ -679,7 +750,7 @@ Other packaging commands remain single-attempt.
 - `.github/workflows/release.yml` runs on a `v*.*.*` tag push or a manual
   dispatch (lines 8-12). The current procedures are
   `scripts/release/EXISTING-CHAIN-UPDATE.md` and `scripts/recovery/README.md`.
-- The doc contract test pins the published version at 0.8.27 and the candidate
+- The doc contract test pins the published version at 0.8.28 and the candidate
   at 0.8.28, pins the exact published installer digest, requires the
   `desktop-update-existing-validators-v1` release profile, and keeps the actual
   validator baseline at v0.8.26. Active install links change only after
