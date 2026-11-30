@@ -1221,6 +1221,45 @@ class ObserverModelPolicyQualificationTests(unittest.TestCase):
                     observer_cwd=observer_cwd,
                 )
 
+    def test_child_discovery_reads_executables_only_after_parent_and_group_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc_root = root / "proc"
+            binary = root / "arc-node"
+            binary.write_bytes(b"fixture")
+            tracer_pid, child_pid = 4000, 4001
+            make_fake_proc_entry(proc_root, 1, "root-service", "S", 0, 1, 100, binary)
+            make_fake_proc_entry(proc_root, 2, "foreign-parent", "S", 1, tracer_pid, 200, binary)
+            make_fake_proc_entry(proc_root, 3, "foreign-group", "S", tracer_pid, 5000, 300, binary)
+            make_fake_proc_entry(proc_root, child_pid, "arc-node", "S", tracer_pid, tracer_pid, 400, binary)
+            resolved_executables = []
+            original_resolve = Path.resolve
+
+            def checked_resolve(path: Path, strict: bool = False) -> Path:
+                if path.name == "exe":
+                    resolved_executables.append(int(path.parent.name))
+                    if path.parent.name != str(child_pid):
+                        raise PermissionError(errno.EACCES, "unrelated root-owned process", str(path))
+                return original_resolve(path, strict=strict)
+
+            with mock.patch.object(Path, "resolve", checked_resolve):
+                child = OBSERVER_QUAL.discover_verified_traced_child(
+                    tracer_pid, tracer_pid, binary, proc_root=proc_root
+                )
+            self.assertEqual(child.pid, child_pid)
+            self.assertEqual(resolved_executables, [child_pid])
+
+            def denied_candidate(path: Path, strict: bool = False) -> Path:
+                if path == proc_root / str(child_pid) / "exe":
+                    raise PermissionError(errno.EACCES, "owned candidate became unreadable", str(path))
+                return original_resolve(path, strict=strict)
+
+            with mock.patch.object(Path, "resolve", denied_candidate):
+                with self.assertRaisesRegex(PermissionError, "owned candidate became unreadable"):
+                    OBSERVER_QUAL.discover_verified_traced_child(
+                        tracer_pid, tracer_pid, binary, proc_root=proc_root
+                    )
+
     def test_pidfd_supervision_races_idempotency_overflow_disarm_and_unreaped_descendant_teardown(
         self,
     ) -> None:

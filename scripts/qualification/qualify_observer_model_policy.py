@@ -536,6 +536,9 @@ def read_pidfd_target_pid(pidfd: int, proc_root: Path = Path("/proc")) -> int | 
 def read_proc_process_info(
     pid: int,
     proc_root: Path = Path("/proc"),
+    *,
+    required_ppid: int | None = None,
+    required_pgid: int | None = None,
 ) -> VerifiedProcess | None:
     entry = proc_root / str(pid)
     try:
@@ -556,12 +559,14 @@ def read_proc_process_info(
         starttime = int(fields[19])
     except ValueError:
         return None
-    exe_link = entry / "exe"
-    if not exe_link.exists() and not exe_link.is_symlink():
+    if required_ppid is not None and ppid != required_ppid:
         return None
+    if required_pgid is not None and pgid != required_pgid:
+        return None
+    exe_link = entry / "exe"
     try:
-        exe_path = str(Path(os.path.realpath(exe_link)))
-    except OSError:
+        exe_path = str(exe_link.resolve(strict=True))
+    except FileNotFoundError:
         return None
     return VerifiedProcess(
         pid=pid,
@@ -619,7 +624,12 @@ def discover_verified_traced_child(
         pid = int(entry.name)
         if pid == tracer_pid:
             continue
-        info = read_proc_process_info(pid, proc_root=proc_root)
+        info = read_proc_process_info(
+            pid,
+            proc_root=proc_root,
+            required_ppid=tracer_pid,
+            required_pgid=owned_pgid,
+        )
         if info is None:
             continue
         if info.pgid != owned_pgid or info.ppid != tracer_pid:

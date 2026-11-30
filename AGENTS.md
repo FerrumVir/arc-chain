@@ -798,7 +798,11 @@ cached). Captured older-binary durability recovery (`recovery_launch`) remains a
 separate typed compatibility path that passes whichever isolation flags the
 captured executable supports, scrubs those environment variables, and logs a
 warning naming any residual legacy limitation until recovery completes and
-`arc-node` is updated. Headless `install.sh` observer installs enforce the
+`arc-node` is updated. The isolated observer model-policy qualification filters
+Linux process parent and group identity before reading executable links, avoiding
+unrelated privileged processes; an unreadable owned candidate still fails closed
+and the pidfd identity checks remain required before signaling.
+Headless `install.sh` observer installs enforce the
 authenticated release version floor
 (`OBSERVER_NO_MODEL_AUTODISCOVERY_MIN_VERSION=0.8.29`) before entering the
 install transaction without executing an unbounded Bash `--help` probe, render
