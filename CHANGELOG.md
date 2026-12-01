@@ -18,6 +18,34 @@ All notable changes to ARC Chain are tracked here. This project follows
 >   which was merged to main only on 2026-06-16 (f6bee03).
 > - **Nothing on the live network runs v0.7.11.**
 
+## v0.8.31 - Release-preparation snapshot (2026-12-01)
+
+> **Candidate note:** This entry records the v0.8.31 release-preparation
+> snapshot. It does not claim publication, deployment, six-range community
+> coverage, or 100 active operators.
+
+- Manual Start and Restart immediately reconcile a saved model awaiting
+  verification through the existing owned background loop. Cancellation,
+  update fences, shutdown, newer lifecycle actions and manual stop suppress
+  stale work and stale failure status; bounded reference traces and
+  deterministic concurrency regressions cover these transitions.
+- Below-memory-floor onboarding waits for the hardware recommendation,
+  disables compute controls, avoids model preparation and saves unresolved
+  consent instead of inventing an opt-out. Existing explicit opt-outs remain
+  off, and a later eligible startup can apply default enrollment.
+- Invalid saved models preserve the existing compute-notice provenance.
+  Remote UI qualification retains all worker-state and onboarding screenshots
+  in one run and checks their presence before uploading evidence.
+- The TypeScript SDK's development dependency is pinned to cross-spawn
+  7.1.2 to address GHSA-ghv9-86vm-4v8m without a security-gate exception.
+
+As observed on 1 December 2026, all six validators completed the qualified
+v0.8.30 rollout and independent finality checks. Its publication attempt
+failed the newly reported cross-spawn dependency audit before any release
+was published. The v0.8.30 tag remains fixed; v0.8.29 remains the published
+modern release, and the v0.7.15 legacy bridge still pins v0.8.29. The
+v0.8.31 candidate retains the v0.8.30 settlement corrections below.
+
 ## v0.8.30 - Release-preparation snapshot (2026-11-30)
 
 > **Candidate note:** This entry records the v0.8.30 release-preparation

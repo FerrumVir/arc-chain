@@ -15,8 +15,12 @@ upstream components vendored for reproducibility are identified under
 
 ## v0.8.29 release status and quickstart
 
-**Published update:** v0.8.29 ships under the `desktop-update-existing-validators-v1`
-release profile while validators remain on v0.8.26. It enrolls eligible desktop
+**Published update:** v0.8.29 remains the latest published modern release
+(non-global `Latest`); it shipped under the
+`desktop-update-existing-validators-v1` release profile against an attested
+validator baseline of v0.8.26 at publication, and the global `Latest` legacy
+bridge v0.7.15 still pins v0.8.29 with an unchanged `install.sh` SHA-256. It
+enrolls eligible desktop
 and headless installations without a saved compute opt-out by default, prepares
 and verifies the pinned canonical model under bounded recovery and admission
 checks, selects partial-shard worker mode when eligible, and guards model-free
@@ -27,7 +31,22 @@ automatic model preparation or shard admission stays observer without falling
 back to whole-model execution. See the [headless guide](docs/HEADLESS_INSTALL.md)
 for mode choices, `--observer-only` / `--enable-compute` controls, and upgrade steps.
 
-Partial-worker readiness and submitted shard steps are not whole jobs
+**Release and deployment status (2026-12-01):** All six live production
+validators upgraded and independently finalized on exact v0.8.30
+(`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, binary SHA-256
+`3b9836d50c1b52f001cf2c049e047bc3e99cb6a5c52cd5bf4c8a148e702c2829`; six-host
+quorum and handoff run `46676619180/1` passed), so live validators no longer
+run v0.8.26. However, v0.8.30 release run `46677060581` failed the quality gate
+because freshly indexed `GHSA-ghv9-86vm-4v8m` flagged `sdks/typescript`
+devDependency `cross-spawn` `7.0.6` before any release was published; no
+v0.8.30 release was published, and the immutable v0.8.30 tag remains fixed and
+not published. Candidate v0.8.31 is checked in on this branch and is not
+published or deployed. Keep install commands pinned to v0.8.29 until a new
+release is actually published.
+
+As observed on 2026-12-01, live community capacity is two ready partial workers,
+five eligible whole workers, and one relay (historical 12-temporary-worker
+benchmarks are not operators). Partial-worker readiness and submitted shard steps are not whole jobs
 or rewards. Multi-worker partial-shard rewards remain disabled. Release
 qualification and publication are not live fleet-adoption proof and do not
 establish six-range community coverage, unbounded scaling, or 100 active operators.
@@ -53,12 +72,16 @@ The dated v0.8.16 observation below remains a historical record.
 This README does not use the moving `latest` release as an install source. The
 immutable v0.8.x release is intentionally not promoted to GitHub's global
 `latest` channel while unsigned v0.7 updaters remain in the field. The
-legacy updater is not a supported migration mechanism. This release uses
-`desktop-update-existing-validators-v1`, while validators remain on v0.8.26, and
-refuses legacy migration; an exact tag does not change that release profile.
+legacy updater is not a supported migration mechanism. The published v0.8.29 release uses
+`desktop-update-existing-validators-v1` (which attested a v0.8.26 validator
+baseline at publication) and refuses legacy migration; an exact tag does not
+change that release profile. As of 2026-12-01, all six live validators run
+deployed-but-unpublished v0.8.30 (publication blocked before release), the
+v0.7.15 global `Latest` legacy bridge still pins v0.8.29, and candidate v0.8.31
+is not published or deployed.
 
-The protected v0.8.0 tag has no published assets. The current release is
-v0.8.29. The
+The protected v0.8.0 tag has no published assets, and the immutable v0.8.30 tag
+has no published release. The latest published modern release is v0.8.29. The
 [exact v0.8.29 release](https://github.com/FerrumVir/arc-chain/releases/tag/v0.8.29)
 carries the signed release assets, `SHA256SUMS`, and `SHA256SUMS.sig`, so an
 SSH/EC2/VPS operator can run this quickstart (eligible hosts enroll in bounded

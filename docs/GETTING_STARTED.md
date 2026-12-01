@@ -1,5 +1,26 @@
 # Getting Started with ARC Node
 
+> **Release and deployment status (2026-12-01):** v0.8.29 remains the latest
+> published modern release (non-global `Latest`); it shipped under
+> `desktop-update-existing-validators-v1` against an attested validator
+> baseline of v0.8.26 at publication, and the global `Latest` legacy bridge
+> v0.7.15 still pins v0.8.29. All six live production validators upgraded and
+> independently finalized on exact v0.8.30
+> (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, binary SHA-256
+> `3b9836d50c1b52f001cf2c049e047bc3e99cb6a5c52cd5bf4c8a148e702c2829`; six-host
+> quorum and handoff run `46676619180/1` passed), so live validators no longer
+> run v0.8.26. However, v0.8.30 release run `46677060581` failed the quality
+> gate because freshly indexed `GHSA-ghv9-86vm-4v8m` flagged `sdks/typescript`
+> devDependency `cross-spawn` `7.0.6` before any release was published; no
+> v0.8.30 release was published, and the immutable v0.8.30 tag remains fixed
+> and not published. Candidate v0.8.31 is not published or deployed. As
+> observed on 2026-12-01, live community capacity is two ready partial workers,
+> five eligible whole workers, and one relay (multi-worker partial-shard
+> rewards remain disabled, there is no complete six-range community pipeline or
+> 100-operator claim, and historical 12-temporary-worker benchmarks are not
+> operators). Keep desktop downloads pinned to published v0.8.29 until a new
+> release is actually published.
+
 > **Status (2026-11-02):** v0.8.16 was released on 2026-10-27. On 2026-10-31
 > at 03:23 UTC, all six validators reported v0.8.16 and returned the same
 > block hash and state root at height 14,743,000, so the public seeds are no

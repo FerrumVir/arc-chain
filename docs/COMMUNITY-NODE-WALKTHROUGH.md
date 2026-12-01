@@ -8,12 +8,26 @@ At the 2026-08-31 source-freeze review cutoff, the v0.8.0 recovery candidate
 was not published or deployed; that is a tag-stable historical statement, not
 a live probe. Use this script only when the complete v0.8.29 CLI release is
 visible on GitHub and signed evidence proves the seed rollout checklist below
-has been completed. v0.8.29 ships under `desktop-update-existing-validators-v1`,
-while validators remain on v0.8.26. Do not record against a mixed v0.7.2/v0.7.9
+has been completed. v0.8.29 remains the latest published modern release (non-global `Latest`); it
+shipped under `desktop-update-existing-validators-v1` against an attested
+validator baseline of v0.8.26 at publication, and the global `Latest` legacy
+bridge v0.7.15 still pins v0.8.29 with an unchanged installer SHA-256. As of
+2026-12-01, all six live production validators upgraded and independently
+finalized on exact v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, binary
+SHA-256 `3b9836d50c1b52f001cf2c049e047bc3e99cb6a5c52cd5bf4c8a148e702c2829`;
+six-host quorum and handoff run `46676619180/1` passed), while v0.8.30 release
+run `46677060581` failed the quality gate because freshly indexed
+`GHSA-ghv9-86vm-4v8m` flagged `sdks/typescript` devDependency `cross-spawn`
+`7.0.6` before any release was published; no v0.8.30 release was published, and
+the immutable v0.8.30 tag remains fixed and not published. Candidate v0.8.31 is
+not published or deployed. Keep install commands pinned to v0.8.29 until a new
+release is actually published, and do not record against a mixed v0.7.2/v0.7.9
 fleet as though these branch fixes are already live.
 
 The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
-This walkthrough deliberately qualifies the whole-model headless reward path
+As observed on 2026-12-01, live community capacity is two ready partial workers,
+five eligible whole workers, and one relay (historical 12-temporary-worker
+benchmarks are not operators). This walkthrough deliberately qualifies the whole-model headless reward path
 with `--worker-mode full`. Omitting `--model` on an eligible v0.8.29 host
 enrolls bounded canonical model preparation and partial-shard admission by
 default (use `--observer-only` for a guarded model-free observer), and omitting

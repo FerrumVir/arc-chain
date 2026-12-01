@@ -43,10 +43,27 @@ lets you inspect the script first.
 
 The v0.8.x release is intentionally not GitHub's global `latest` while legacy
 v0.7 updaters remain deployed. Those unsigned updaters are not a migration
-path. This release uses `desktop-update-existing-validators-v1`, while
-validators remain on v0.8.26.
+path. Published v0.8.29 uses `desktop-update-existing-validators-v1` (with an
+attested validator baseline of v0.8.26 at publication), and the global `Latest`
+legacy bridge v0.7.15 still pins v0.8.29 with an unchanged installer SHA-256.
 The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 An exact protected tag and verified installer do not reconstruct those inputs.
+
+**Release and deployment status (2026-12-01):** All six live production
+validators upgraded and independently finalized on exact v0.8.30
+(`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, binary SHA-256
+`3b9836d50c1b52f001cf2c049e047bc3e99cb6a5c52cd5bf4c8a148e702c2829`; six-host
+quorum and handoff run `46676619180/1` passed), so live validators no longer
+run v0.8.26. However, v0.8.30 release run `46677060581` failed the quality gate
+because freshly indexed `GHSA-ghv9-86vm-4v8m` flagged `sdks/typescript`
+devDependency `cross-spawn` `7.0.6` before any release was published; no
+v0.8.30 release was published, and the immutable v0.8.30 tag remains fixed and
+not published. Candidate v0.8.31 is not published or deployed. Keep install
+commands pinned to published v0.8.29 until a new release is actually published.
+As observed on 2026-12-01, live community capacity is two ready partial workers,
+five eligible whole workers, and one relay (no complete six-range community
+pipeline and no 100-operator claim; historical 12-temporary-worker benchmarks
+are not operators).
 
 Installs whose released v0.7 updater still runs unattended can instead use a
 separately qualified, owner-published legacy bridge release. The bridge uses
