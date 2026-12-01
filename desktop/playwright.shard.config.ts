@@ -3,7 +3,11 @@ import base from "./playwright.config";
 
 export default defineConfig({
   ...base,
-  testMatch: ["partial-worker-ui.spec.ts", "compute-contribution.spec.ts"],
+  testMatch: [
+    "partial-worker-ui.spec.ts",
+    "compute-contribution.spec.ts",
+    "onboarding.spec.ts",
+  ],
   workers: 1,
   retries: 0,
   webServer: {

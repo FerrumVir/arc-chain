@@ -436,6 +436,11 @@ unresolved shutdown recovery retain observer mode. An absent pin preserves the
 whole-worker path for rollback tests.
 Settings reads preserve saved compute choices and model selection. Memory limits
 apply to the launch configuration without inventing a saved compute opt-out.
+Below-memory-floor onboarding waits for hardware recommendations before
+enabling observer skip or continue, disables the compute controls with observer
+copy, avoids model downloads, and saves unresolved `computeConsent: null`
+(preserving any existing explicit opt-out) so a later upgrade to eligible memory
+can activate compute.
 Desktop lifecycle and private-directory namespace ownership explicitly unlock
 when released, so an inherited duplicate descriptor cannot retain an aborted
 update's ownership. A duplicate closing later cannot release the next owner's
@@ -451,7 +456,15 @@ starting compute; a later enrollment or resource change can resume preparation.
 Home-relative legacy model paths expand only in the launch configuration and
 preflight, preserving saved model selections. These
 checks preserve a manually stopped node and use an already verified cached model
-without requiring download conditions.
+without requiring download conditions. Manual start and restart wake the
+existing background reconciliation loop through a coordinator-owned
+launch-reconcile watch when matching pending model verification remains armed,
+handing off cleanly across a dying preparation flight while letting manual stop,
+update fencing, shutdown, or superseded launches suppress promotion without
+recording `ModelDownloadWait::Failed`. Invalid
+saved-model verification falls back to observer mode without overwriting
+`compute_default_notice_pending`, preserving explicit-consent repair gating and
+background-default notice provenance.
 Native ExitRequested, tray Quit and window close without a tray use the per-app
 shutdown boundary. Repeated requests share one drain; stop failures retain the
 owned child and recovery fences for retry. An idle unproven receipt remains
@@ -555,8 +568,11 @@ computing leases clear their displayed range; partial steps do not count as
 whole answers or rewards. Legacy whole-worker payloads omit these fields.
 The desktop rejects unknown or contradictory worker payloads, displays partial
 steps separately, and clears expired assignments. The Linux candidate workflow's
-`desktop-ui` mode builds the frontend, checks state transitions and captures the
-ready, computing, failed and stopped views in a single browser worker.
+`desktop-ui` mode builds the frontend, checks state transitions, captures the
+partial-worker ready, computing, failed and stopped views alongside
+`below-memory-floor-compute.png` in a single browser worker, and verifies all
+five required PNG files and the HTML report are non-empty before artifact
+upload.
 
 `scripts/qualification/run-recovery-peer-tests.py` runs the exact mandatory
 recovery and sharding tests on a single build worker and rejects missing cases
@@ -785,9 +801,26 @@ Rollback and original-binary preservation classify exact version output and
 reject every bridge executable, including an older bridge version. An existing
 preserved original is never replaced by a later updater's previous binary.
 
-The checked-in candidate is 0.8.29; the published release is 0.8.29.
-v0.8.29 ships under `desktop-update-existing-validators-v1`, while
-validators remain on v0.8.26. The headless installer defaults `--worker-mode`
+The checked-in candidate is 0.8.31 (unpublished and undeployed); the latest
+published modern release remains 0.8.29 (non-global `Latest`), and the global
+`Latest` legacy bridge v0.7.15 still pins v0.8.29 with an unchanged `install.sh`
+SHA-256. v0.8.29 shipped under `desktop-update-existing-validators-v1` with an
+attested validator baseline of v0.8.26 at publication. As of 2026-12-01, all
+six live production validators upgraded and independently finalized on exact
+v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, binary SHA-256
+`3b9836d50c1b52f001cf2c049e047bc3e99cb6a5c52cd5bf4c8a148e702c2829`; six-host
+quorum and handoff run `46676619180/1` passed), so live validators no longer
+run v0.8.26. However, v0.8.30 release run `46677060581` failed the quality gate
+because freshly indexed `GHSA-ghv9-86vm-4v8m` flagged `sdks/typescript`
+devDependency `cross-spawn` `7.0.6` before any release was published; no
+v0.8.30 release was published, and the immutable v0.8.30 tag remains fixed and
+not published. Candidate v0.8.31 pins `cross-spawn` `7.1.2` in
+`sdks/typescript` to address `GHSA-ghv9-86vm-4v8m` without an audit exception
+and remains unpublished and undeployed (do not repin active install links until
+a new release is actually published). As observed on 2026-12-01, live community
+capacity is two ready partial workers, five eligible whole workers, and one
+relay—not a complete six-range community pipeline and not 100 active operators
+(historical 12-temporary-worker benchmarks are not operators). The headless installer defaults `--worker-mode`
 to `auto`. With a model it qualifies the pinned community partial-shard mode
 through the node's offline `community-shard-worker --check-only` command. The
 qualification requires the desktop's nominal 16 GB floor, available-memory
@@ -929,24 +962,32 @@ Other packaging commands remain single-attempt.
   (0.8.20 at 8949910b).
 - List tags by date with `git for-each-ref --sort=-creatordate refs/tags`. An
   older pre-release tag sorts above v0.8.x under version sort.
-- `CHANGELOG.md` is newest first. Its v0.8.29 entry is a release-preparation
-  snapshot dated 2026-11-29 and makes no publication or fleet-activation claim.
+- `CHANGELOG.md` is newest first. Its v0.8.31 entry is a release-preparation
+  snapshot dated 2026-12-01 for the unpublished, undeployed candidate,
+  recording the deployed-but-unpublished v0.8.30 validator rollout and failed
+  publication audit without claiming v0.8.31 publication or deployment.
 - `.github/workflows/release.yml` runs on a `v*.*.*` tag push or a manual
   dispatch (lines 8-12). The current procedures are
   `scripts/release/EXISTING-CHAIN-UPDATE.md` and `scripts/recovery/README.md`.
-- The doc contract test pins both the published version and the candidate at
-  0.8.29, pins the exact published installer digest, requires the
-  `desktop-update-existing-validators-v1` release profile, and keeps the actual
-  validator baseline at v0.8.26. Active install links change only after
-  immutable publication is verified; historical version observations remain
-  dated. The contract checks the current-status heading link, enforces headless
-  `--worker-mode` (`auto`, `full`, `shard`), same-version `worker-policy.conf`
-  reconciliation, and explicit `--worker-mode full` in the whole-job reward
-  walkthrough, fails if current docs claim `--model` is always whole-model, and
-  keeps partial-shard rewards disabled. Each active install guide must state
-  that this update profile refuses legacy v0.7 migration; a separately
-  qualified cutover release with authentic cutover and retirement evidence is
-  required.
+- The doc contract test pins the unpublished candidate at 0.8.31 (snapshot date
+  2026-12-01), the latest published modern release at 0.8.29 (with the global
+  `Latest` legacy bridge v0.7.15 still pinning v0.8.29 and the exact published
+  installer digest unchanged), the published v0.8.29 release's historical
+  attested validator baseline at v0.8.26 under
+  `desktop-update-existing-validators-v1`, and the dated live validator
+  deployment at v0.8.30 (tagged and deployed, publication blocked before
+  release). It fails if active docs describe v0.8.26 as the live validator
+  fleet, conflate the v0.8.30 tag or validator deployment with a published
+  release, or repin active install links to unpublished v0.8.30 or v0.8.31; historical
+  version observations remain dated. The contract checks the current-status
+  heading link, enforces headless `--worker-mode` (`auto`, `full`, `shard`),
+  same-version `worker-policy.conf` reconciliation, and explicit
+  `--worker-mode full` in the whole-job reward walkthrough, fails if current
+  docs claim `--model` is always whole-model, and keeps hardware, pipeline,
+  operator-count, and partial-shard reward boundaries intact. Each active
+  install guide must state that this update profile refuses legacy v0.7
+  migration; a separately qualified cutover release with authentic cutover and
+  retirement evidence is required.
 - JavaScript audit gates use `scripts/release/npm-audit-gate.py` and the
   dated `npm-audit-exceptions.json` policy; see the dependency audit policy in
   `scripts/release/EXISTING-CHAIN-UPDATE.md`. Every root advisory must match

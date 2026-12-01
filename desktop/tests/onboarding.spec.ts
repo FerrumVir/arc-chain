@@ -328,4 +328,203 @@ test.describe("Onboarding wizard", () => {
     expect(saved?.modelPath).toBeNull();
     expect(saved?.workerThreads).toBeNull();
   });
+
+  test("below-memory-floor setup disables compute, skips downloads, and persists unresolved consent", async ({
+    page,
+  }, testInfo) => {
+    await page.setViewportSize({ width: 960, height: 640 });
+    await page.addInitScript(() => {
+      const forbiddenCalls: string[] = [];
+      const mock: Record<string, unknown> = {
+        recommended_tier: "none",
+        detect_hardware: {
+          platform: "macOS",
+          arch: "arm64",
+          cpuModel: "Apple M1",
+          cpuCores: 8,
+          ramGb: 8,
+          gpuName: "Apple M1",
+          gpuVramGb: 8,
+          recommendedModel: "none",
+          recommendedRole: "observer",
+        },
+      };
+      for (const cmd of [
+        "download_model",
+        "existing_model_for_tier",
+        "promote_consented_install",
+      ]) {
+        Object.defineProperty(mock, cmd, {
+          enumerable: false,
+          configurable: true,
+          get() {
+            forbiddenCalls.push(cmd);
+            return {
+              __reject: `below-memory-floor setup must not invoke ${cmd}`,
+            };
+          },
+        });
+      }
+      const win = window as unknown as {
+        __ARC_MOCK__: Record<string, unknown>;
+        __ARC_FORBIDDEN_CALLS__: string[];
+      };
+      win.__ARC_MOCK__ = mock;
+      win.__ARC_FORBIDDEN_CALLS__ = forbiddenCalls;
+    });
+    await page.goto("/");
+    await wheelIntoView(page, page.getByTestId("btn-continue-welcome"));
+    await page.getByTestId("btn-continue-welcome").click();
+    await page.getByTestId("btn-reveal-seed").click();
+    await wheelIntoView(page, page.getByTestId("btn-continue-identity"));
+    await page.getByTestId("btn-continue-identity").click();
+
+    await expect(page.getByTestId("compute-choice-default")).toHaveText(
+      PLAIN_COPY.setup.compute.belowMemoryFloor,
+    );
+    const computeSwitch = page.getByRole("switch", {
+      name: PLAIN_COPY.setup.compute.control,
+    });
+    await expect(computeSwitch).toBeDisabled();
+    await expect(computeSwitch).not.toBeChecked();
+    await expect(page.getByTestId("tier-standard")).toBeDisabled();
+    await expect(page.getByTestId("tier-standard")).toHaveAttribute("aria-pressed", "false");
+    await expect(page.getByTestId("tier-standard")).not.toContainText("Recommended");
+    await expect(page.getByTestId("tier-skip")).toHaveAttribute("aria-pressed", "true");
+
+    await computeSwitch.scrollIntoViewIfNeeded();
+    await expect(computeSwitch).toBeInViewport({ ratio: 1 });
+    const screenshotPath = testInfo.outputPath("below-memory-floor-compute.png");
+    await page.screenshot({ path: screenshotPath });
+    await testInfo.attach("below-memory-floor-compute", {
+      path: screenshotPath,
+      contentType: "image/png",
+    });
+
+    await wheelIntoView(page, page.getByTestId("btn-continue-model"));
+    await page.getByTestId("btn-continue-model").click();
+
+    const summary = page.getByTestId("launch-summary");
+    await expect(summary).toContainText(PLAIN_COPY.setup.readyWithoutModel);
+    await expect(summary).not.toContainText("downloads its AI model");
+
+    await wheelIntoView(page, page.getByTestId("btn-launch"));
+    await page.getByTestId("btn-launch").click();
+    await expect(page.getByTestId("inference-screen")).toBeVisible({ timeout: 15_000 });
+    const saved = await savedConfig(page);
+    expect(saved?.computeConsent).toBeNull();
+    expect(saved?.role).toBe("observer");
+    expect(saved?.modelPath).toBeNull();
+    expect(saved?.workerThreads).toBeNull();
+
+    await page.getByTestId("nav-settings").click();
+    const settingsToggle = page.getByTestId("compute-consent-toggle");
+    await expect(settingsToggle).toBeDisabled();
+    await expect(settingsToggle).not.toBeChecked();
+    const forbiddenCalls = await page.evaluate(
+      () =>
+        (window as unknown as { __ARC_FORBIDDEN_CALLS__?: string[] })
+          .__ARC_FORBIDDEN_CALLS__ ?? [],
+    );
+    expect(forbiddenCalls).toEqual([]);
+  });
+
+  test("waits for memory recommendation before allowing observer skip on below-memory-floor hardware", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 960, height: 640 });
+    await page.addInitScript(() => {
+      const forbiddenCalls: string[] = [];
+      let resolveTier: ((tier: string) => void) | null = null;
+      const tierPromise = new Promise<string>((resolve) => {
+        resolveTier = resolve;
+      });
+      const mock: Record<string, unknown> = {
+        recommended_tier: tierPromise,
+        detect_hardware: {
+          platform: "macOS",
+          arch: "arm64",
+          cpuModel: "Apple M1",
+          cpuCores: 8,
+          ramGb: 8,
+          gpuName: "Apple M1",
+          gpuVramGb: 8,
+          recommendedModel: "none",
+          recommendedRole: "observer",
+        },
+      };
+      for (const cmd of [
+        "download_model",
+        "existing_model_for_tier",
+        "promote_consented_install",
+      ]) {
+        Object.defineProperty(mock, cmd, {
+          enumerable: false,
+          configurable: true,
+          get() {
+            forbiddenCalls.push(cmd);
+            return {
+              __reject: `below-memory-floor setup must not invoke ${cmd}`,
+            };
+          },
+        });
+      }
+      const win = window as unknown as {
+        __ARC_MOCK__: Record<string, unknown>;
+        __ARC_FORBIDDEN_CALLS__: string[];
+        __ARC_RESOLVE_RECOMMENDED_TIER__: (tier: string) => void;
+      };
+      win.__ARC_MOCK__ = mock;
+      win.__ARC_FORBIDDEN_CALLS__ = forbiddenCalls;
+      win.__ARC_RESOLVE_RECOMMENDED_TIER__ = (tier: string) => {
+        resolveTier?.(tier);
+      };
+    });
+    await page.goto("/");
+    await wheelIntoView(page, page.getByTestId("btn-continue-welcome"));
+    await page.getByTestId("btn-continue-welcome").click();
+    await page.getByTestId("btn-reveal-seed").click();
+    await wheelIntoView(page, page.getByTestId("btn-continue-identity"));
+    await page.getByTestId("btn-continue-identity").click();
+
+    await expect(page.getByTestId("step-model")).toBeVisible();
+    await expect(page.getByTestId("compute-switch")).toBeDisabled();
+    await expect(page.getByTestId("tier-skip")).toBeDisabled();
+    await expect(page.getByTestId("btn-continue-model")).toBeDisabled();
+
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __ARC_RESOLVE_RECOMMENDED_TIER__: (tier: string) => void;
+        }
+      ).__ARC_RESOLVE_RECOMMENDED_TIER__("none");
+    });
+
+    await expect(page.getByTestId("compute-choice-default")).toHaveText(
+      PLAIN_COPY.setup.compute.belowMemoryFloor,
+    );
+    await expect(page.getByTestId("compute-switch")).toBeDisabled();
+    await expect(page.getByTestId("tier-standard")).toBeDisabled();
+    await expect(page.getByTestId("tier-skip")).toBeEnabled();
+    await expect(page.getByTestId("tier-skip")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("btn-continue-model")).toBeEnabled();
+
+    await wheelIntoView(page, page.getByTestId("btn-continue-model"));
+    await page.getByTestId("btn-continue-model").click();
+    await wheelIntoView(page, page.getByTestId("btn-launch"));
+    await page.getByTestId("btn-launch").click();
+    await expect(page.getByTestId("inference-screen")).toBeVisible({ timeout: 15_000 });
+
+    const saved = await savedConfig(page);
+    expect(saved?.computeConsent).toBeNull();
+    expect(saved?.role).toBe("observer");
+    expect(saved?.modelPath).toBeNull();
+    expect(saved?.workerThreads).toBeNull();
+    const forbiddenCalls = await page.evaluate(
+      () =>
+        (window as unknown as { __ARC_FORBIDDEN_CALLS__?: string[] })
+          .__ARC_FORBIDDEN_CALLS__ ?? [],
+    );
+    expect(forbiddenCalls).toEqual([]);
+  });
 });

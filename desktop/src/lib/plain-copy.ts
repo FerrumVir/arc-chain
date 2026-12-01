@@ -212,7 +212,7 @@ export const PLAIN_COPY = {
       body: "ARC Node can run AI jobs for the ARC network on this computer. It uses up to a quarter of your processor, at low priority so your own apps come first, and about 8 GB of memory while it is ready for jobs. It keeps running on battery. First it downloads the ARC model, about 4 GB, in the background. You can turn this off here or at any time in Settings.",
       control: "Contribute compute",
       belowMemoryFloor:
-        "This computer has less than 16 GB of memory, which the ARC model needs, so this starts off. If you turn it on, setup downloads the model (about 4 GB) before your node starts. ARC Node can then run AI jobs for the ARC network on this computer. It uses up to a quarter of your processor, at low priority so your own apps come first, and about 8 GB of memory while it is ready for jobs. It keeps running on battery.",
+        "This computer has less than 16 GB of memory, so it cannot run the ARC model. Your node starts as an observer without downloading the model, and still relays and verifies.",
       turnOn: "Turn on",
       notNow: "Not now",
     },
