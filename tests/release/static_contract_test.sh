@@ -923,7 +923,8 @@ github_owned_actions_are_node24_exact_sha_allowlisted() {
 
 release_supply_chain_and_npm_audits_are_blocking() {
     local actual_dependabot_directories ci_audit_block expected_npm_directories
-    local manifest_count quality_block supply_block
+    local manifest_count npm_audit_helper quality_block supply_block
+    npm_audit_helper="$REPO_ROOT/scripts/release/audit-npm-lockfiles.sh"
     ci_audit_block="$(awk '
         /^  audit:/ { capture=1 }
         capture { print }
@@ -1039,14 +1040,18 @@ release_supply_chain_and_npm_audits_are_blocking() {
         fi
     done
 
+    grep -Fq -- 'run: bash scripts/release/audit-npm-lockfiles.sh' <<<"$quality_block" || {
+        printf 'release-quality must invoke the shared blocking lockfile audit helper\n'
+        return 1
+    }
     for required in \
         'python3 -I -B scripts/release/npm-audit-gate.py --package "$package" --level low --lock-only' \
         'if [ "$package" = sdks/typescript ]; then' \
         'python3 -I -B scripts/release/npm-audit-gate.py --package "$package" --level low --omit-dev --lock-only' \
         'python3 -I -B scripts/release/npm-audit-gate.py --package "$package" --level high --lock-only'
     do
-        grep -Fq -- "$required" <<<"$quality_block" || {
-            printf 'release-quality does not run the shared blocking npm audit loop: %s\n' \
+        grep -Fq -- "$required" "$npm_audit_helper" || {
+            printf 'shared release npm audit helper omits the blocking policy: %s\n' \
                 "$required"
             return 1
         }
@@ -1067,8 +1072,8 @@ release_supply_chain_and_npm_audits_are_blocking() {
         }
     done
     grep -Fq 'for package in dashboard desktop sdk sdk/typescript sdks/typescript; do' \
-        <<<"$quality_block" || {
-            printf 'release-quality npm audit loop does not enumerate all five lockfiles\n'
+        "$npm_audit_helper" || {
+            printf 'shared release npm audit helper must enumerate all five lockfiles\n'
             return 1
         }
 
