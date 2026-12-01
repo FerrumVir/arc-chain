@@ -18019,12 +18019,26 @@ mod startup_model_verification_tests {
         .await
         .expect("observer check must not wait on state.store");
         assert!(!observer_while_store_held);
+        let fenced_stop_error = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stop_node_inner_with_coordinator(&state, &coordinator),
+        )
+        .await
+        .expect("fenced stop must not wait on state.store")
+        .expect_err("stop must preserve the updater's lifecycle ownership");
+        assert!(fenced_stop_error
+            .contains("a signed desktop update already owns the managed-node lifecycle fence"));
+        drop(store_guard);
+
+        abort_update_relaunch_inner(&state).await.unwrap();
+        assert!(update_gate.block_reason().is_none());
+        let store_guard = state.store.lock().await;
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             stop_node_inner_with_coordinator(&state, &coordinator),
         )
         .await
-        .expect("stop drain must not deadlock while state.store is held")
+        .expect("released stop drain must not deadlock while state.store is held")
         .unwrap();
         drop(store_guard);
     }
