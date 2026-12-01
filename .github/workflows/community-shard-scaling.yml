@@ -113,7 +113,7 @@ jobs:
         set -Eeuo pipefail
         python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence \
           --evidence-dir "$EVIDENCE_DIR"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       if: ${{ always() && steps.verify_public_0.outcome == 'success' }}
       with:
         name: qual-validate-r${{ github.run_id }}-a${{ github.run_attempt }}
@@ -241,7 +241,7 @@ jobs:
         python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence \
           --evidence-dir "$EVIDENCE_DIR" \
           --private-key-path "$PRIVATE_KEY_PATH"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       if: ${{ always() && steps.verify_public_1.outcome == 'success' }}
       with:
         name: qual-worker-identity-r${{ github.run_id }}-a${{ github.run_attempt }}-slot-${{ matrix.slot }}
@@ -300,7 +300,7 @@ jobs:
         python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence \
           --evidence-dir "$EVIDENCE_DIR" \
           --private-key-path "$PRIVATE_KEY_PATH"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       if: ${{ always() && steps.verify_public_2.outcome == 'success' }}
       with:
         name: qual-worker-evidence-r${{ github.run_id }}-a${{ github.run_attempt }}-slot-${{ matrix.slot }}
@@ -358,7 +358,7 @@ jobs:
       run: |
         set -Eeuo pipefail
         python3 scripts/qualification/scaling_phase.py publish cohort --mode "$QUALIFICATION_MODE" --workflow-run-id "$WORKFLOW_RUN_ID" --workflow-run-attempt "$WORKFLOW_RUN_ATTEMPT" --cohort-dir "$EVIDENCE_DIR" --output-dir "$PHASE_DIR"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: qual-${{ env.QUALIFICATION_MODE }}-cohort-r${{ github.run_id }}-a${{ github.run_attempt }}
         path: ${{ runner.temp }}/scaling-phase-cohort
@@ -393,7 +393,7 @@ jobs:
       run: |
         set -Eeuo pipefail
         python3 scripts/qualification/scaling_phase.py publish expand --mode "$QUALIFICATION_MODE" --workflow-run-id "$WORKFLOW_RUN_ID" --workflow-run-attempt "$WORKFLOW_RUN_ATTEMPT" --cohort-dir "$EVIDENCE_DIR" --output-dir "$PHASE_DIR"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       if: ${{ env.QUALIFICATION_MODE == 'scaling' }}
       with:
         name: qual-${{ env.QUALIFICATION_MODE }}-expand-r${{ github.run_id }}-a${{ github.run_attempt }}
@@ -429,7 +429,7 @@ jobs:
       run: |
         set -Eeuo pipefail
         python3 scripts/qualification/scaling_phase.py publish stop-added --mode "$QUALIFICATION_MODE" --workflow-run-id "$WORKFLOW_RUN_ID" --workflow-run-attempt "$WORKFLOW_RUN_ATTEMPT" --cohort-dir "$EVIDENCE_DIR" --output-dir "$PHASE_DIR"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       if: ${{ env.QUALIFICATION_MODE == 'scaling' }}
       with:
         name: qual-${{ env.QUALIFICATION_MODE }}-stop-added-r${{ github.run_id }}-a${{ github.run_attempt }}
@@ -465,7 +465,7 @@ jobs:
         set -Eeuo pipefail
         python3 scripts/qualification/scaling_phase.py publish 'done' --mode "$QUALIFICATION_MODE" --workflow-run-id "$WORKFLOW_RUN_ID" --workflow-run-attempt "$WORKFLOW_RUN_ATTEMPT" --cohort-dir "$EVIDENCE_DIR" --output-dir "$PHASE_DIR"
       if: always()
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: qual-${{ env.QUALIFICATION_MODE }}-done-r${{ github.run_id }}-a${{ github.run_attempt }}
         path: ${{ runner.temp }}/scaling-phase-done
@@ -486,7 +486,7 @@ jobs:
       shell: bash
       run: |
         python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence --evidence-dir "$EVIDENCE_DIR"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       if: ${{ always() && steps.verify_controller.outcome == 'success' }}
       with:
         name: qual-controller-evidence-r${{ github.run_id }}-a${{ github.run_attempt }}
@@ -537,7 +537,7 @@ jobs:
         set -Eeuo pipefail
         python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence \
           --evidence-dir "$EVIDENCE_DIR"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       if: ${{ always() && steps.verify_public_5.outcome == 'success' }}
       with:
         name: qual-summary-r${{ github.run_id }}-a${{ github.run_attempt }}
