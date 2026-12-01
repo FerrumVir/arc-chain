@@ -54,16 +54,49 @@ jobs:
       - name: Check worker and recovery state transitions
         working-directory: desktop
         run: |
-          test "$(CI='' npx playwright test --list | sed -n 's/^Total: //p' | tail -n 1)" = '485 tests in 35 files'
+          test "$(CI='' npx playwright test --list | sed -n 's/^Total: //p' | tail -n 1)" = '486 tests in 35 files'
           npm run test:unit
-      - name: Render partial worker states
+      - name: Render partial worker and activation UI states
         working-directory: desktop
         run: |
           npx playwright install --with-deps chromium
           npx playwright test --config playwright.shard.config.ts --workers=1 --retries=0
-      - name: Verify automatic activation onboarding and compute choices
+      - name: Verify required rendered UI screenshots
         working-directory: desktop
-        run: npx playwright test tests/onboarding.spec.ts tests/compute-contribution.spec.ts --workers=1 --retries=0
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -d test-results || {
+            echo "::error::desktop/test-results directory is missing before artifact upload" >&2
+            exit 1
+          }
+          required_pngs=(
+            partial-worker-ready.png
+            partial-worker-computing.png
+            partial-worker-failed.png
+            partial-worker-stopped.png
+            below-memory-floor-compute.png
+          )
+          missing=()
+          for png in "${required_pngs[@]}"; do
+            mapfile -t matches < <(find test-results -type f -name "$png" | sort)
+            if [[ "${#matches[@]}" -ne 1 ]]; then
+              missing+=("$png (found ${#matches[@]} matching files under desktop/test-results)")
+            elif [[ ! -s "${matches[0]}" ]]; then
+              missing+=("$png (empty file at desktop/${matches[0]})")
+            fi
+          done
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing or empty required desktop UI screenshots before artifact upload:" >&2
+            printf '  - %s\n' "${missing[@]}" >&2
+            echo "PNG files present under desktop/test-results:" >&2
+            find test-results -type f -name '*.png' | sort >&2 || true
+            exit 1
+          fi
+          test -s playwright-report/index.html || {
+            echo "::error::Missing or empty desktop/playwright-report/index.html before artifact upload" >&2
+            exit 1
+          }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:

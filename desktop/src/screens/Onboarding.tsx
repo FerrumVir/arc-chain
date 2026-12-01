@@ -114,7 +114,7 @@ export function Onboarding({
   }, [step, identity, identityAttempt]);
 
   useEffect(() => {
-    if (step !== "model" || tiers.length > 0) return;
+    if (step !== "model" || tiersLoaded) return;
     let cancelled = false;
     setTiersError(null);
     Promise.all([api.listModelTiers(), api.recommendedTier()]).then(
@@ -123,7 +123,9 @@ export function Onboarding({
         setTiers(loadedTiers);
         setRecommendedTier(rec);
         const recommendedOffered = loadedTiers.some((tier) => tier.id === rec);
-        setSelectedTier((current) => current ?? (recommendedOffered ? rec : "skip"));
+        setSelectedTier((current) =>
+          rec === "none" ? "skip" : (current ?? (recommendedOffered ? rec : "skip")),
+        );
         setTiersLoaded(true);
       },
       (err) => {
@@ -133,7 +135,7 @@ export function Onboarding({
     return () => {
       cancelled = true;
     };
-  }, [step, tiers.length, tiersAttempt]);
+  }, [step, tiersLoaded, tiersAttempt]);
 
   useEffect(() => {
     if (!isTauri) return;
@@ -153,6 +155,7 @@ export function Onboarding({
     };
   }, []);
 
+  const tiersLoading = !tiersLoaded && !tiersError;
   const belowMemoryFloor = tiersLoaded && recommendedTier === "none";
 
   const downloadModelInBackground = () => {
@@ -794,7 +797,10 @@ export function Onboarding({
 
                 <button
                   type="button"
-                  onClick={() => setSelectedTier("skip")}
+                  disabled={tiersLoading}
+                  onClick={() => {
+                    if (!tiersLoading) setSelectedTier("skip");
+                  }}
                   aria-pressed={selectedTier === "skip"}
                   data-testid="tier-skip"
                   style={{
@@ -805,7 +811,8 @@ export function Onboarding({
                         ? "var(--indigo-300)"
                         : "var(--text-muted)",
                     fontSize: "var(--text-sm)",
-                    cursor: "pointer",
+                    cursor: tiersLoading ? "not-allowed" : "pointer",
+                    opacity: tiersLoading ? 0.6 : 1,
                     padding: "var(--space-2) 0",
                     textDecoration:
                       selectedTier === "skip" ? "underline" : "none",
@@ -820,8 +827,10 @@ export function Onboarding({
                   </button>
                   <button
                     className="btn btn-primary"
-                    onClick={next}
-                    disabled={!selectedTier}
+                    onClick={() => {
+                      if (!tiersLoading) next();
+                    }}
+                    disabled={tiersLoading || !selectedTier}
                     data-testid="btn-continue-model"
                   >
                     Continue <ArrowRight size={16} />

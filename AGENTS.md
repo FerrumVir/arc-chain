@@ -436,10 +436,11 @@ unresolved shutdown recovery retain observer mode. An absent pin preserves the
 whole-worker path for rollback tests.
 Settings reads preserve saved compute choices and model selection. Memory limits
 apply to the launch configuration without inventing a saved compute opt-out.
-Below-memory-floor onboarding disables the compute controls with observer copy,
-avoids model downloads, and saves unresolved `computeConsent: null` (preserving
-any existing explicit opt-out) so a later upgrade to eligible memory can
-activate compute.
+Below-memory-floor onboarding waits for hardware recommendations before
+enabling observer skip or continue, disables the compute controls with observer
+copy, avoids model downloads, and saves unresolved `computeConsent: null`
+(preserving any existing explicit opt-out) so a later upgrade to eligible memory
+can activate compute.
 Desktop lifecycle and private-directory namespace ownership explicitly unlock
 when released, so an inherited duplicate descriptor cannot retain an aborted
 update's ownership. A duplicate closing later cannot release the next owner's
@@ -459,7 +460,8 @@ without requiring download conditions. Manual start and restart wake the
 existing background reconciliation loop through a coordinator-owned
 launch-reconcile watch when matching pending model verification remains armed,
 handing off cleanly across a dying preparation flight while letting manual stop,
-update fencing, shutdown, or superseded launches suppress promotion. Invalid
+update fencing, shutdown, or superseded launches suppress promotion without
+recording `ModelDownloadWait::Failed`. Invalid
 saved-model verification falls back to observer mode without overwriting
 `compute_default_notice_pending`, preserving explicit-consent repair gating and
 background-default notice provenance.
@@ -566,8 +568,11 @@ computing leases clear their displayed range; partial steps do not count as
 whole answers or rewards. Legacy whole-worker payloads omit these fields.
 The desktop rejects unknown or contradictory worker payloads, displays partial
 steps separately, and clears expired assignments. The Linux candidate workflow's
-`desktop-ui` mode builds the frontend, checks state transitions and captures the
-ready, computing, failed and stopped views in a single browser worker.
+`desktop-ui` mode builds the frontend, checks state transitions, captures the
+partial-worker ready, computing, failed and stopped views alongside
+`below-memory-floor-compute.png` in a single browser worker, and verifies all
+five required PNG files and the HTML report are non-empty before artifact
+upload.
 
 `scripts/qualification/run-recovery-peer-tests.py` runs the exact mandatory
 recovery and sharding tests on a single build worker and rejects missing cases
