@@ -436,6 +436,10 @@ unresolved shutdown recovery retain observer mode. An absent pin preserves the
 whole-worker path for rollback tests.
 Settings reads preserve saved compute choices and model selection. Memory limits
 apply to the launch configuration without inventing a saved compute opt-out.
+Below-memory-floor onboarding disables the compute controls with observer copy,
+avoids model downloads, and saves unresolved `computeConsent: null` (preserving
+any existing explicit opt-out) so a later upgrade to eligible memory can
+activate compute.
 Desktop lifecycle and private-directory namespace ownership explicitly unlock
 when released, so an inherited duplicate descriptor cannot retain an aborted
 update's ownership. A duplicate closing later cannot release the next owner's
@@ -451,7 +455,14 @@ starting compute; a later enrollment or resource change can resume preparation.
 Home-relative legacy model paths expand only in the launch configuration and
 preflight, preserving saved model selections. These
 checks preserve a manually stopped node and use an already verified cached model
-without requiring download conditions.
+without requiring download conditions. Manual start and restart wake the
+existing background reconciliation loop through a coordinator-owned
+launch-reconcile watch when matching pending model verification remains armed,
+handing off cleanly across a dying preparation flight while letting manual stop,
+update fencing, shutdown, or superseded launches suppress promotion. Invalid
+saved-model verification falls back to observer mode without overwriting
+`compute_default_notice_pending`, preserving explicit-consent repair gating and
+background-default notice provenance.
 Native ExitRequested, tray Quit and window close without a tray use the per-app
 shutdown boundary. Repeated requests share one drain; stop failures retain the
 owned child and recovery fences for retry. An idle unproven receipt remains

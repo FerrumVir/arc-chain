@@ -169,14 +169,11 @@ test.describe("Compute copy states this release's facts", () => {
     expect(body).toBe(
       "ARC Node can run AI jobs for the ARC network on this computer. It uses up to a quarter of your processor, at low priority so your own apps come first, and about 8 GB of memory while it is ready for jobs. It keeps running on battery. First it downloads the ARC model, about 4 GB, in the background. You can turn this off here or at any time in Settings.",
     );
-    for (const fact of [
-      "a quarter of your processor",
-      "at low priority so your own apps come first",
-      "about 8 GB of memory",
-      "It keeps running on battery.",
-    ]) {
-      expect(belowMemoryFloor).toContain(fact);
-    }
+    expect(belowMemoryFloor).toBe(
+      "This computer has less than 16 GB of memory, so it cannot run the ARC model. Your node starts as an observer without downloading the model, and still relays and verifies.",
+    );
+    expect(belowMemoryFloor).not.toContain("downloads the model (about 4 GB)");
+    expect(belowMemoryFloor).not.toContain("If you turn it on");
     const share = PLAIN_COPY.settings.computeShare;
     for (const note of [share(6, 24), share(7, 24), share(24, 24), share(null, 24)]) {
       expect(note).toContain("at low priority");

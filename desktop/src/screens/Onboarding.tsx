@@ -153,6 +153,8 @@ export function Onboarding({
     };
   }, []);
 
+  const belowMemoryFloor = tiersLoaded && recommendedTier === "none";
+
   const downloadModelInBackground = () => {
     void api.promoteConsentedInstall().then(
       (saved) => setStoreConfig(saved),
@@ -166,15 +168,16 @@ export function Onboarding({
     setLaunchError(null);
     setStoreIdentity(identity);
 
-    const tier = selectedTier ?? "skip";
-    const wantsModel = tier !== "skip";
+    const tier = belowMemoryFloor ? "skip" : (selectedTier ?? "skip");
+    const wantsModel = !belowMemoryFloor && tier !== "skip";
+    const computeConsent: boolean | null = belowMemoryFloor ? null : wantsModel;
     const inBackground = wantsModel && tier === recommendedTier;
     setPendingInBackground(inBackground);
     setPendingConfig({
       ...DEFAULT_NODE_CONFIG,
       role: "observer",
       modelPath: null,
-      computeConsent: wantsModel,
+      computeConsent,
     });
 
     try {
@@ -193,7 +196,7 @@ export function Onboarding({
         ...DEFAULT_NODE_CONFIG,
         role: modelPath ? "worker" : "observer",
         modelPath,
-        computeConsent: wantsModel,
+        computeConsent,
       };
       setStoreConfig(config);
       setPendingConfig(config);
@@ -264,10 +267,10 @@ export function Onboarding({
   const launchTier = tiers.find((tier) => tier.id === selectedTier);
   const launchModelSize = launchTier ? formatBytes(launchTier.sizeBytes) : null;
 
-  const switchTier =
-    tiers.find((tier) => tier.id === recommendedTier)?.id ?? tiers[0]?.id ?? null;
-  const contributing = selectedTier !== null && selectedTier !== "skip";
-  const belowMemoryFloor = tiersLoaded && recommendedTier === "none";
+  const switchTier = belowMemoryFloor
+    ? null
+    : (tiers.find((tier) => tier.id === recommendedTier)?.id ?? tiers[0]?.id ?? null);
+  const contributing = !belowMemoryFloor && selectedTier !== null && selectedTier !== "skip";
 
   return (
     <div className="onboarding" data-testid="onboarding">
@@ -626,7 +629,8 @@ export function Onboarding({
                     borderRadius: "var(--radius-md)",
                     color: "var(--text)",
                     fontWeight: 500,
-                    cursor: switchTier ? "pointer" : "default",
+                    cursor: switchTier ? "pointer" : "not-allowed",
+                    opacity: switchTier ? 1 : 0.65,
                   }}
                 >
                   <input
@@ -634,9 +638,10 @@ export function Onboarding({
                     role="switch"
                     checked={contributing}
                     disabled={!switchTier}
-                    onChange={(e) =>
-                      setSelectedTier(e.target.checked && switchTier ? switchTier : "skip")
-                    }
+                    onChange={(e) => {
+                      if (!switchTier) return;
+                      setSelectedTier(e.target.checked ? switchTier : "skip");
+                    }}
                     aria-describedby="compute-choice-default"
                     data-testid="compute-switch"
                   />
@@ -680,13 +685,16 @@ export function Onboarding({
                       <div className="shimmer" style={{ height: 220 }} aria-busy="true" />
                     ))}
                   {tiers.map((tier) => {
-                    const isSelected = selectedTier === tier.id;
-                    const isRecommended = recommendedTier === tier.id;
+                    const isSelected = !belowMemoryFloor && selectedTier === tier.id;
+                    const isRecommended = !belowMemoryFloor && recommendedTier === tier.id;
                     return (
                       <button
                         key={tier.id}
                         type="button"
-                        onClick={() => setSelectedTier(tier.id)}
+                        disabled={belowMemoryFloor}
+                        onClick={() => {
+                          if (!belowMemoryFloor) setSelectedTier(tier.id);
+                        }}
                         aria-pressed={isSelected}
                         data-testid={`tier-${tier.id}`}
                         style={{
@@ -697,7 +705,8 @@ export function Onboarding({
                             : "var(--surface)",
                           border: `1px solid ${isSelected ? "var(--indigo-400)" : "var(--border)"}`,
                           borderRadius: "var(--radius-md)",
-                          cursor: "pointer",
+                          cursor: belowMemoryFloor ? "not-allowed" : "pointer",
+                          opacity: belowMemoryFloor ? 0.6 : 1,
                           color: "var(--text)",
                           display: "flex",
                           gap: "var(--space-3)",
@@ -865,7 +874,7 @@ export function Onboarding({
                 <p className="onboarding-subtitle" data-testid="launch-summary">
                   {!launching && (
                     <>
-                      {selectedTier === "skip"
+                      {belowMemoryFloor || selectedTier === "skip"
                         ? PLAIN_COPY.setup.readyWithoutModel
                         : selectedTier === recommendedTier
                           ? PLAIN_COPY.setup.readyWithModelInBackground(launchModelSize)

@@ -54,13 +54,16 @@ jobs:
       - name: Check worker and recovery state transitions
         working-directory: desktop
         run: |
-          test "$(CI='' npx playwright test --list | sed -n 's/^Total: //p' | tail -n 1)" = '484 tests in 35 files'
+          test "$(CI='' npx playwright test --list | sed -n 's/^Total: //p' | tail -n 1)" = '485 tests in 35 files'
           npm run test:unit
       - name: Render partial worker states
         working-directory: desktop
         run: |
           npx playwright install --with-deps chromium
           npx playwright test --config playwright.shard.config.ts --workers=1 --retries=0
+      - name: Verify automatic activation onboarding and compute choices
+        working-directory: desktop
+        run: npx playwright test tests/onboarding.spec.ts tests/compute-contribution.spec.ts --workers=1 --retries=0
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:

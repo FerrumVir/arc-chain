@@ -127,6 +127,19 @@ impl<T: Clone + Send + Sync> SingleFlight<T> {
             _ => None,
         }
     }
+
+    pub(crate) async fn wait_until_idle(&self) {
+        let running = {
+            let slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.running.as_ref().map(|(_, rx)| rx.clone())
+        };
+        if let Some(mut rx) = running {
+            let _ = rx.wait_for(|value| value.is_some()).await;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,6 +566,8 @@ pub(crate) async fn run_retry_loop(app: tauri::AppHandle) {
     }
     let mut wakes = crate::wake::subscribe();
     let mut wakes_open = true;
+    let mut launch_reconciles = crate::commands::subscribe_launch_reconcile();
+    let mut launch_reconciles_open = true;
     let mut schedule = RetrySchedule::new(Instant::now());
     let mut power = SystemConditions.power_source();
     let mut power_samples = tokio::time::interval(Duration::from_secs(30));
@@ -564,6 +579,21 @@ pub(crate) async fn run_retry_loop(app: tauri::AppHandle) {
             state: state.inner(),
         };
         let _ = record_initial_diagnostic_wait(&env, &SystemConditions).await;
+    }
+    let initial_request = launch_reconciles.borrow_and_update().clone();
+    if let Some(request) = initial_request {
+        if crate::app_shutdown::is_shutdown_active(&app) {
+            return;
+        }
+        let Some(state) = app.try_state::<crate::AppState>() else {
+            return;
+        };
+        crate::commands::reconcile_pending_verification_after_manual_launch(
+            &app,
+            state.inner(),
+            request,
+        )
+        .await;
     }
     loop {
         tokio::select! {
@@ -578,6 +608,30 @@ pub(crate) async fn run_retry_loop(app: tauri::AppHandle) {
                 match changed {
                     Ok(()) => schedule.on_wake(Instant::now()),
                     Err(_) => wakes_open = false,
+                }
+                continue;
+            }
+            changed = launch_reconciles.changed(), if launch_reconciles_open => {
+                match changed {
+                    Ok(()) => {
+                        let next_request = launch_reconciles.borrow_and_update().clone();
+                        let Some(request) = next_request else {
+                            continue;
+                        };
+                        if crate::app_shutdown::is_shutdown_active(&app) {
+                            return;
+                        }
+                        let Some(state) = app.try_state::<crate::AppState>() else {
+                            return;
+                        };
+                        crate::commands::reconcile_pending_verification_after_manual_launch(
+                            &app,
+                            state.inner(),
+                            request,
+                        )
+                        .await;
+                    }
+                    Err(_) => launch_reconciles_open = false,
                 }
                 continue;
             }
@@ -1323,5 +1377,70 @@ mod tests {
         assert_eq!(cached_env.diagnostic_calls.load(Ordering::SeqCst), 1);
         assert_eq!(cached_env.facts_calls.load(Ordering::SeqCst), 0);
         assert_eq!(cached_env.promotions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn single_flight_wait_until_idle_waits_for_completion_or_leader_abort() {
+        let flight: Arc<SingleFlight<usize>> = Arc::new(SingleFlight::new());
+        tokio::time::timeout(Duration::from_millis(50), flight.wait_until_idle())
+            .await
+            .expect("idle flight must resolve immediately");
+
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let leader = {
+            let flight = flight.clone();
+            tokio::spawn(async move {
+                flight
+                    .run_unless_busy(|| async move {
+                        let _ = released.await;
+                        42usize
+                    })
+                    .await
+            })
+        };
+        while !flight.in_flight() {
+            tokio::task::yield_now().await;
+        }
+        let wait = flight.wait_until_idle();
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut wait)
+            .await
+            .is_err());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), &mut wait)
+            .await
+            .expect("wait_until_idle must resolve when leader finishes");
+        assert!(!flight.in_flight());
+        assert_eq!(leader.await.unwrap(), Some(42));
+
+        let (_never_release, never_released) = tokio::sync::oneshot::channel::<()>();
+        let aborted_leader = {
+            let flight = flight.clone();
+            tokio::spawn(async move {
+                flight
+                    .run_unless_busy(|| async move {
+                        let _ = never_released.await;
+                        99usize
+                    })
+                    .await
+            })
+        };
+        while !flight.in_flight() {
+            tokio::task::yield_now().await;
+        }
+        let wait_abort = flight.wait_until_idle();
+        tokio::pin!(wait_abort);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut wait_abort)
+                .await
+                .is_err()
+        );
+        aborted_leader.abort();
+        let _ = aborted_leader.await;
+        tokio::time::timeout(Duration::from_secs(2), &mut wait_abort)
+            .await
+            .expect("wait_until_idle must resolve when leader is aborted");
+        assert!(!flight.in_flight());
+        assert_eq!(flight.run_unless_busy(|| async { 7usize }).await, Some(7));
     }
 }
