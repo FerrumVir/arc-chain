@@ -32,21 +32,33 @@ back to whole-model execution. See the [headless guide](docs/HEADLESS_INSTALL.md
 for mode choices, `--observer-only` / `--enable-compute` controls, and upgrade steps.
 
 **Release and deployment status (2026-12-01):** All six live production
-validators upgraded and independently finalized on exact v0.8.30
-(`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, binary SHA-256
-`3b9836d50c1b52f001cf2c049e047bc3e99cb6a5c52cd5bf4c8a148e702c2829`; six-host
-quorum and handoff run `46676619180/1` passed), so live validators no longer
-run v0.8.26. However, v0.8.30 release run `46677060581` failed the quality gate
-because freshly indexed `GHSA-ghv9-86vm-4v8m` flagged `sdks/typescript`
-devDependency `cross-spawn` `7.0.6` before any release was published; no
-v0.8.30 release was published, and the immutable v0.8.30 tag remains fixed and
-not published. Candidate v0.8.31 is checked in on this branch and is not
-published or deployed. Keep install commands pinned to v0.8.29 until a new
-release is actually published.
+validators upgraded and independently finalized on exact v0.8.31
+(`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
+`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
+run `46690258921/1` passed all 22 jobs, independent six-host quorum and handoff
+run `46745228108/1` passed with artifact `15537759924`, and all six post-soak
+live cryptographic qualification proofs verified), so live validators no longer
+run v0.8.26 or v0.8.30. However, modern v0.8.31 was not published: explicit
+release run `46745638867/1` (`release-quality` job `142994948004`) failed the
+`sdks/typescript` dev audit on `minimatch` `11.0.1` (`GHSA-cf2h-pxjq-68xw` high
+and `GHSA-c859-jr93-m5j4` moderate) before any release was published (separate
+from default tag-push run `46745623678`, which failed closed as expected
+without workflow_dispatch inputs); no v0.8.31 release was published, and the
+immutable v0.8.31 tag remains fixed and not published. Earlier immutable tag
+v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit release run
+`46677060581` failed on `sdks/typescript` devDependency `cross-spawn` `7.0.6` /
+`GHSA-ghv9-86vm-4v8m`) also remains fixed and not published. Legacy bridge
+v0.7.16 has not been repinned, qualified, or published. Candidate v0.8.32 is
+checked in on this branch (pinning `minimatch` `11.0.8` with no runtime source
+changes beyond version) and is not published, signed, or deployed. Keep install
+commands pinned to v0.8.29 until a new release is actually published.
 
-As observed on 2026-12-01, live community capacity is two ready partial workers,
-five eligible whole workers, and one relay (historical 12-temporary-worker
-benchmarks are not operators). Partial-worker readiness and submitted shard steps are not whole jobs
+As observed on 2026-12-01 (timestamp `1796158474.6879742` UTC), live community
+inventory is 8 registered identities (5 eligible whole workers, 1 ready partial
+worker covering only range `[0,6)` with 5 ranges missing, and 2 relays); the
+independent physical operator count is unknown, and validators, fixtures,
+simulations, temporary VMs/downloads, and historical 12-temporary-worker
+benchmarks are not operators. Partial-worker readiness and submitted shard steps are not whole jobs
 or rewards. Multi-worker partial-shard rewards remain disabled. Release
 qualification and publication are not live fleet-adoption proof and do not
 establish six-range community coverage, unbounded scaling, or 100 active operators.
@@ -76,12 +88,14 @@ legacy updater is not a supported migration mechanism. The published v0.8.29 rel
 `desktop-update-existing-validators-v1` (which attested a v0.8.26 validator
 baseline at publication) and refuses legacy migration; an exact tag does not
 change that release profile. As of 2026-12-01, all six live validators run
-deployed-but-unpublished v0.8.30 (publication blocked before release), the
-v0.7.15 global `Latest` legacy bridge still pins v0.8.29, and candidate v0.8.31
-is not published or deployed.
+deployed-but-unpublished v0.8.31 (publication blocked before release), the
+v0.7.15 global `Latest` legacy bridge still pins v0.8.29 (legacy bridge v0.7.16
+has not been repinned, qualified, or published), and candidate v0.8.32
+is not published, signed, or deployed.
 
-The protected v0.8.0 tag has no published assets, and the immutable v0.8.30 tag
-has no published release. The latest published modern release is v0.8.29. The
+The protected v0.8.0 tag has no published assets, and both immutable v0.8.30
+and v0.8.31 tags have no published release. The latest published modern release
+is v0.8.29. The
 [exact v0.8.29 release](https://github.com/FerrumVir/arc-chain/releases/tag/v0.8.29)
 carries the signed release assets, `SHA256SUMS`, and `SHA256SUMS.sig`, so an
 SSH/EC2/VPS operator can run this quickstart (eligible hosts enroll in bounded

@@ -38,19 +38,29 @@ DESKTOP_DISTRIBUTION="$REPO_ROOT/desktop/DISTRIBUTION.md"
 DESKTOP_GAPS="$REPO_ROOT/desktop/PRODUCTION_GAPS.md"
 CLAUDE_GUIDE="$REPO_ROOT/CLAUDE.md"
 RELEASE_WORKFLOW="$REPO_ROOT/.github/workflows/release.yml"
-CANDIDATE_VERSION=0.8.31
+CANDIDATE_VERSION=0.8.32
 CANDIDATE_SNAPSHOT_DATE=2026-12-01
 PUBLISHED_VERSION=0.8.29
 PUBLISHED_LEGACY_BRIDGE_VERSION=0.7.15
+UNPUBLISHED_LEGACY_BRIDGE_VERSION=0.7.16
 PUBLISHED_INSTALLER_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 PUBLISHED_RELEASE_PROFILE=desktop-update-existing-validators-v1
 PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION=0.8.26
-DEPLOYED_VALIDATOR_VERSION=0.8.30
-DEPLOYED_VALIDATOR_COMMIT=d7752d719dc4c4678ffc6b39f3c46adb23c352be
-DEPLOYED_VALIDATOR_BINARY_SHA256=3b9836d50c1b52f001cf2c049e047bc3e99cb6a5c52cd5bf4c8a148e702c2829
-DEPLOYED_VALIDATOR_QUORUM_RUN=46676619180/1
-BLOCKED_PUBLICATION_RUN=46677060581
-BLOCKED_PUBLICATION_ADVISORY=GHSA-ghv9-86vm-4v8m
+PRIOR_UNPUBLISHED_TAG_VERSION=0.8.30
+PRIOR_UNPUBLISHED_TAG_COMMIT=d7752d719dc4c4678ffc6b39f3c46adb23c352be
+PRIOR_BLOCKED_PUBLICATION_RUN=46677060581
+PRIOR_BLOCKED_PUBLICATION_ADVISORY=GHSA-ghv9-86vm-4v8m
+DEPLOYED_VALIDATOR_VERSION=0.8.31
+DEPLOYED_VALIDATOR_COMMIT=08b2a272e130c4c96ee00332c6e797e74dca21c0
+DEPLOYED_VALIDATOR_BINARY_SHA256=62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9
+DEPLOYED_VALIDATOR_PREFLIGHT_RUN=46690258921/1
+DEPLOYED_VALIDATOR_QUORUM_RUN=46745228108/1
+DEPLOYED_VALIDATOR_HANDOFF_ARTIFACT=15537759924
+BLOCKED_PUBLICATION_RUN=46745638867/1
+BLOCKED_PUBLICATION_JOB=142994948004
+BLOCKED_PUBLICATION_HIGH_ADVISORY=GHSA-cf2h-pxjq-68xw
+BLOCKED_PUBLICATION_MODERATE_ADVISORY=GHSA-c859-jr93-m5j4
+EXPECTED_TAG_PUSH_FAIL_RUN=46745623678
 
 require_literal() {
     local file="$1" literal="$2" message="$3"
@@ -128,29 +138,36 @@ contains_stale_live_validator_baseline_claim() {
 import re, sys
 
 baseline = re.escape(sys.argv[1])
-published = re.escape(sys.argv[2])
+prior_deployed = re.escape(sys.argv[2])
+published = re.escape(sys.argv[3])
+deployed = re.escape(sys.argv[4])
+stale_live = f"(?:{baseline}|{prior_deployed})"
+stale_candidate = f"(?:{published}|{prior_deployed}|{deployed})"
 lines = [re.sub(r"^(?:\s*>\s?)+", "", line) for line in sys.stdin.read().splitlines()]
 text = re.sub(r"\s+", " ", " ".join(lines)).strip()
 patterns = [
-    rf"(?<!\bno )\bvalidators remain on v?{baseline}\b",
-    rf"(?<!\bno )\bvalidator fleet remains on v?{baseline}\b",
-    rf"(?<!\bno )\blive validators (?:are |still )?(?:on|run|running) v?{baseline}\b",
-    rf"\bcurrent (?:live )?(?:validator )?fleet (?:is |runs |remains )?v?{baseline}\b",
-    rf"\bkeeps the actual validator baseline at v?{baseline}\b",
-    rf"\bchecked-in candidate is {published}\b",
+    rf"(?<!\bno )\bvalidators remain on v?{stale_live}\b",
+    rf"(?<!\bno )\bvalidator fleet remains on v?{stale_live}\b",
+    rf"(?<!\bno )\blive validators (?:are |still )?(?:on|run|running) (?:deployed-but-unpublished )?v?{stale_live}\b",
+    rf"\bcurrent (?:live )?(?:validator )?fleet (?:is |runs |remains )?v?{stale_live}\b",
+    rf"\bkeeps the actual validator baseline at v?{stale_live}\b",
+    rf"\bdated live validator deployment at v?{prior_deployed}\b",
+    rf"\bchecked-in candidate is v?{stale_candidate}\b",
 ]
 sys.exit(0 if any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns) else 1)
-' "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" "$PUBLISHED_VERSION"
+' "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" "$PRIOR_UNPUBLISHED_TAG_VERSION" "$PUBLISHED_VERSION" "$DEPLOYED_VALIDATOR_VERSION"
 }
 
 contains_unpublished_release_conflation() {
     python3 -c '
 import re, sys
 
-deployed = re.escape(sys.argv[1])
-candidate = re.escape(sys.argv[2])
-bridge = re.escape(sys.argv[3])
-unpub = f"(?:{deployed}|{candidate})"
+prior_unpublished = re.escape(sys.argv[1])
+deployed = re.escape(sys.argv[2])
+candidate = re.escape(sys.argv[3])
+bridge = re.escape(sys.argv[4])
+unpublished_bridge = re.escape(sys.argv[5])
+unpub = f"(?:{prior_unpublished}|{deployed}|{candidate})"
 lines = [re.sub(r"^(?:\s*>\s?)+", "", line) for line in sys.stdin.read().splitlines()]
 text = re.sub(r"\s+", " ", " ".join(lines)).strip()
 patterns = [
@@ -164,11 +181,14 @@ patterns = [
     rf"(?<!\bno )\bv?{unpub}\s+has\s+been\s+(?:published|released)\b",
     rf"\bv?{unpub}\s+ships\s+under\b",
     rf"\blegacy\s+bridge\s+v?{bridge}\s+(?:now\s+|still\s+)?pins\s+v?{unpub}\b",
+    rf"(?<!\bnot )(?<!\bnever )\b(?:published|released)\s+(?:legacy\s+bridge\s+)?v?{unpublished_bridge}\b",
+    rf"(?<!\bno )(?<!\bnot )(?<!\bnever )\bv?{unpublished_bridge}\s+(?:legacy\s+bridge\s+|bridge\s+)?(?:is|was|has\s+been)\s+(?:the\s+)?(?:(?:current|latest)\s+)?(?:published|released|promoted)\b",
+    rf"\blegacy\s+bridge\s+v?{unpublished_bridge}\s+(?:now\s+|still\s+)?pins\b",
     rf"(?<!\bno )\bv?{candidate}\s+(?:is|was)\s+deployed\b",
     rf"(?<!\bnot )(?<!\bnever )\bdeployed\s+v?{candidate}\b",
 ]
 sys.exit(0 if any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns) else 1)
-' "$DEPLOYED_VALIDATOR_VERSION" "$CANDIDATE_VERSION" "$PUBLISHED_LEGACY_BRIDGE_VERSION"
+' "$PRIOR_UNPUBLISHED_TAG_VERSION" "$DEPLOYED_VALIDATOR_VERSION" "$CANDIDATE_VERSION" "$PUBLISHED_LEGACY_BRIDGE_VERSION" "$UNPUBLISHED_LEGACY_BRIDGE_VERSION"
 }
 
 release_status_guards_reject_stale_and_conflated_claims() {
@@ -177,7 +197,13 @@ release_status_guards_reject_stale_and_conflated_claims() {
         "v$PUBLISHED_VERSION ships while validators remain on\n  v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION." \
         "> Live validators still\n> run v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION." \
         "The current live validator fleet is v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION." \
-        "The checked-in candidate is $PUBLISHED_VERSION; the published release is $PUBLISHED_VERSION."
+        "All six live validators remain on\n  v$PRIOR_UNPUBLISHED_TAG_VERSION." \
+        "> As of $CANDIDATE_SNAPSHOT_DATE, all six live validators run\n> deployed-but-unpublished v$PRIOR_UNPUBLISHED_TAG_VERSION." \
+        "The current live validator fleet is v$PRIOR_UNPUBLISHED_TAG_VERSION." \
+        "The dated live validator deployment at v$PRIOR_UNPUBLISHED_TAG_VERSION remains current." \
+        "The checked-in candidate is $PUBLISHED_VERSION; the published release is $PUBLISHED_VERSION." \
+        "The checked-in candidate is $PRIOR_UNPUBLISHED_TAG_VERSION." \
+        "The checked-in candidate is $DEPLOYED_VALIDATOR_VERSION (unpublished and undeployed)."
     do
         printf '%b\n' "$text" | contains_stale_live_validator_baseline_claim || {
             printf 'Stale live-validator baseline guard failed to catch: %s\n' "$text"
@@ -186,8 +212,10 @@ release_status_guards_reject_stale_and_conflated_claims() {
     done
     for text in \
         "v$PUBLISHED_VERSION shipped under $PUBLISHED_RELEASE_PROFILE against an attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication." \
-        "All six live validators upgraded to v$DEPLOYED_VALIDATOR_VERSION, so live validators no longer run v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION." \
-        "The checked-in candidate is $CANDIDATE_VERSION (unpublished and undeployed)."
+        "All six live validators upgraded to v$DEPLOYED_VALIDATOR_VERSION, so live validators no longer run v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION or v$PRIOR_UNPUBLISHED_TAG_VERSION." \
+        "All six live validators run deployed-but-unpublished v$DEPLOYED_VALIDATOR_VERSION." \
+        "The checked-in candidate is $CANDIDATE_VERSION (unpublished and undeployed)." \
+        "## v$DEPLOYED_VALIDATOR_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)\n> **Candidate note:** This entry records the v$DEPLOYED_VALIDATOR_VERSION release-preparation snapshot. It does not claim publication, deployment, six-range community coverage, or 100 active operators.\nAs observed on 1 December 2026, all six validators completed the qualified v$PRIOR_UNPUBLISHED_TAG_VERSION rollout and independent finality checks."
     do
         if printf '%b\n' "$text" | contains_stale_live_validator_baseline_claim; then
             printf 'Stale live-validator baseline guard falsely rejected honest prose: %s\n' "$text"
@@ -196,16 +224,29 @@ release_status_guards_reject_stale_and_conflated_claims() {
     done
 
     for text in \
+        "v$PRIOR_UNPUBLISHED_TAG_VERSION was\n  published after validator rollout." \
+        "https://raw.githubusercontent.com/FerrumVir/arc-chain/v$PRIOR_UNPUBLISHED_TAG_VERSION/install.sh" \
+        "https://github.com/FerrumVir/arc-chain/releases/tag/v$PRIOR_UNPUBLISHED_TAG_VERSION" \
+        "bash install.sh --version $PRIOR_UNPUBLISHED_TAG_VERSION" \
+        "The legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION pins v$PRIOR_UNPUBLISHED_TAG_VERSION." \
         "v$DEPLOYED_VALIDATOR_VERSION was\n  published after validator rollout." \
         "> Published release:\n> v$DEPLOYED_VALIDATOR_VERSION is now live." \
         "**Published update:** v$DEPLOYED_VALIDATOR_VERSION ships under $PUBLISHED_RELEASE_PROFILE." \
         "https://raw.githubusercontent.com/FerrumVir/arc-chain/v$DEPLOYED_VALIDATOR_VERSION/install.sh" \
         "https://github.com/FerrumVir/arc-chain/releases/tag/v$DEPLOYED_VALIDATOR_VERSION" \
         "bash install.sh --version $DEPLOYED_VALIDATOR_VERSION" \
-        "bash install.sh --version $CANDIDATE_VERSION" \
         "The legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION pins v$DEPLOYED_VALIDATOR_VERSION." \
+        "## v$DEPLOYED_VALIDATOR_VERSION release status and quickstart" \
+        "v$CANDIDATE_VERSION was published as the latest release." \
+        "https://raw.githubusercontent.com/FerrumVir/arc-chain/v$CANDIDATE_VERSION/install.sh" \
+        "https://github.com/FerrumVir/arc-chain/releases/tag/v$CANDIDATE_VERSION" \
+        "bash install.sh --version $CANDIDATE_VERSION" \
+        "The legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION pins v$CANDIDATE_VERSION." \
         "Candidate v$CANDIDATE_VERSION is deployed on the validators." \
-        "## v$DEPLOYED_VALIDATOR_VERSION release status and quickstart"
+        "Deployed v$CANDIDATE_VERSION on all six validators." \
+        "## v$CANDIDATE_VERSION release status and quickstart" \
+        "Published legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION pins v$DEPLOYED_VALIDATOR_VERSION." \
+        "The legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION now pins v$DEPLOYED_VALIDATOR_VERSION."
     do
         printf '%b\n' "$text" | contains_unpublished_release_conflation || {
             printf 'Unpublished-release conflation guard failed to catch: %s\n' "$text"
@@ -214,9 +255,11 @@ release_status_guards_reject_stale_and_conflated_claims() {
     done
     for text in \
         "All six live production validators upgraded to exact v$DEPLOYED_VALIDATOR_VERSION, while no v$DEPLOYED_VALIDATOR_VERSION release was published and the immutable v$DEPLOYED_VALIDATOR_VERSION tag remains fixed and not published." \
-        "All six live validators run deployed-but-unpublished v$DEPLOYED_VALIDATOR_VERSION, and candidate v$CANDIDATE_VERSION is not published or deployed." \
-        "The global Latest legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION still pins v$PUBLISHED_VERSION." \
-        "## v$CANDIDATE_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)"
+        "All six live validators run deployed-but-unpublished v$DEPLOYED_VALIDATOR_VERSION, v$DEPLOYED_VALIDATOR_VERSION is deployed on the six validators, and candidate v$CANDIDATE_VERSION is not published, signed, or deployed." \
+        "Both immutable tags v$PRIOR_UNPUBLISHED_TAG_VERSION and v$DEPLOYED_VALIDATOR_VERSION remain fixed and not published while v$DEPLOYED_VALIDATOR_VERSION is deployed on the live validators." \
+        "The global Latest legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION still pins v$PUBLISHED_VERSION (legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published)." \
+        "## v$CANDIDATE_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)" \
+        "## v$DEPLOYED_VALIDATOR_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)\n> **Candidate note:** This entry records the v$DEPLOYED_VALIDATOR_VERSION release-preparation snapshot. It does not claim publication, deployment, six-range community coverage, or 100 active operators."
     do
         if printf '%b\n' "$text" | contains_unpublished_release_conflation; then
             printf 'Unpublished-release conflation guard falsely rejected honest prose: %s\n' "$text"
@@ -240,19 +283,33 @@ release_status_and_deployment_boundaries_are_truthful() {
             "$PUBLISHED_RELEASE_PROFILE" \
             "attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
             "legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION still pins v$PUBLISHED_VERSION" \
+            "legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published" \
             "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
             "$DEPLOYED_VALIDATOR_COMMIT" \
             "$DEPLOYED_VALIDATOR_BINARY_SHA256" \
+            "$DEPLOYED_VALIDATOR_PREFLIGHT_RUN" \
             "$DEPLOYED_VALIDATOR_QUORUM_RUN" \
+            "$DEPLOYED_VALIDATOR_HANDOFF_ARTIFACT" \
             "$BLOCKED_PUBLICATION_RUN" \
-            "$BLOCKED_PUBLICATION_ADVISORY" \
-            'cross-spawn' \
-            '7.0.6' \
+            "$BLOCKED_PUBLICATION_JOB" \
+            "$BLOCKED_PUBLICATION_HIGH_ADVISORY" \
+            "$BLOCKED_PUBLICATION_MODERATE_ADVISORY" \
+            "$EXPECTED_TAG_PUSH_FAIL_RUN" \
+            'minimatch' \
+            '11.0.1' \
             'sdks/typescript' \
             "immutable v$DEPLOYED_VALIDATOR_VERSION tag remains fixed and not published" \
+            "immutable tag v$PRIOR_UNPUBLISHED_TAG_VERSION" \
+            "$PRIOR_UNPUBLISHED_TAG_COMMIT" \
+            "$PRIOR_BLOCKED_PUBLICATION_RUN" \
+            "$PRIOR_BLOCKED_PUBLICATION_ADVISORY" \
+            'cross-spawn' \
+            '7.0.6' \
             "Candidate v$CANDIDATE_VERSION" \
-            'two ready partial workers, five eligible whole workers, and one relay' \
-            'historical 12-temporary-worker benchmarks are not operators'
+            '1796158474.6879742' \
+            '8 registered identities (5 eligible whole workers, 1 ready partial worker covering only range `[0,6)` with 5 ranges missing, and 2 relays)' \
+            'independent physical operator count is unknown' \
+            'validators, fixtures, simulations, temporary VMs/downloads, and historical 12-temporary-worker benchmarks are not operators'
         do
             require_normalized_literal "$file" "$literal" \
                 "Active documentation must preserve exact dated release, deployment, blocked-publication, and worker truth ($file)" \
@@ -260,12 +317,12 @@ release_status_and_deployment_boundaries_are_truthful() {
         done
     done
     for file in "$README" "$HEADLESS" "$WALKTHROUGH" "$SCRIPTS_README" "$GETTING_STARTED"; do
-        require_normalized_literal "$file" 'not published or deployed' \
-            "Operator guide must mark candidate v$CANDIDATE_VERSION as unpublished and undeployed ($file)" \
+        require_normalized_literal "$file" 'not published, signed, or deployed' \
+            "Operator guide must mark candidate v$CANDIDATE_VERSION as unpublished, unsigned, and undeployed ($file)" \
             || return 1
     done
-    require_normalized_literal "$REPO_ROOT/AGENTS.md" 'remains unpublished and undeployed' \
-        "Agent guide must mark candidate v$CANDIDATE_VERSION as unpublished and undeployed" \
+    require_normalized_literal "$REPO_ROOT/AGENTS.md" 'remains unpublished, unsigned, and undeployed' \
+        "Agent guide must mark candidate v$CANDIDATE_VERSION as unpublished, unsigned, and undeployed" \
         || return 1
 
     for file in \
@@ -278,13 +335,17 @@ release_status_and_deployment_boundaries_are_truthful() {
         "$CHANGELOG"
     do
         if contains_stale_live_validator_baseline_claim < "$file"; then
-            printf 'Active documentation retains stale claim that live validators remain on v%s: %s\n' \
-                "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" "$file"
+            printf 'Active documentation retains stale claim that live validators remain on v%s or v%s, or stale candidate version: %s\n' \
+                "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" "$PRIOR_UNPUBLISHED_TAG_VERSION" "$file"
             return 1
         fi
         if contains_unpublished_release_conflation < "$file"; then
-            printf 'Active documentation conflates unpublished v%s or v%s with a published release or deployed candidate: %s\n' \
-                "$DEPLOYED_VALIDATOR_VERSION" "$CANDIDATE_VERSION" "$file"
+            printf 'Active documentation conflates unpublished v%s, v%s, v%s, or v%s with a published release or deployed candidate: %s\n' \
+                "$PRIOR_UNPUBLISHED_TAG_VERSION" "$DEPLOYED_VALIDATOR_VERSION" "$CANDIDATE_VERSION" "$UNPUBLISHED_LEGACY_BRIDGE_VERSION" "$file"
+            return 1
+        fi
+        if normalize_markdown_prose < "$file" | grep -Eiq 'two ready partial workers|five eligible whole workers, and one relay'; then
+            printf 'Active documentation retains stale live community-capacity inventory: %s\n' "$file"
             return 1
         fi
     done
@@ -293,6 +354,7 @@ release_status_and_deployment_boundaries_are_truthful() {
 candidate_version_is_consistent() {
     local workspace_version desktop_cargo_version desktop_tauri_version
     local desktop_npm_version desktop_npm_lock_version desktop_npm_lock_root_version
+    local legacy_bridge_cargo_version
     workspace_version="$(awk '
         /^\[workspace\.package\]$/ { in_package=1; next }
         /^\[/ { in_package=0 }
@@ -313,6 +375,16 @@ candidate_version_is_consistent() {
             exit
         }
     ' "$REPO_ROOT/desktop/src-tauri/Cargo.toml")"
+    legacy_bridge_cargo_version="$(awk '
+        /^\[package\]$/ { in_package=1; next }
+        /^\[/ { in_package=0 }
+        in_package && /^version[[:space:]]*=/ {
+            gsub(/[[:space:]\"]/, "", $0)
+            sub(/^version=/, "", $0)
+            print
+            exit
+        }
+    ' "$REPO_ROOT/crates/arc-legacy-bridge/Cargo.toml")"
     desktop_tauri_version="$(python3 -c \
         'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' \
         "$REPO_ROOT/desktop/src-tauri/tauri.conf.json")"
@@ -330,6 +402,8 @@ candidate_version_is_consistent() {
         'workspace version does not match the documented recovery candidate' || return 1
     assert_equals "$CANDIDATE_VERSION" "$desktop_cargo_version" \
         'desktop Cargo version does not match the recovery candidate' || return 1
+    assert_equals "$PUBLISHED_LEGACY_BRIDGE_VERSION" "$legacy_bridge_cargo_version" \
+        'legacy bridge crate version must stay pinned to the published bridge until repinned and qualified' || return 1
     assert_equals "$CANDIDATE_VERSION" "$desktop_tauri_version" \
         'Tauri version does not match the recovery candidate' || return 1
     assert_equals "$CANDIDATE_VERSION" "$desktop_npm_version" \
@@ -342,20 +416,52 @@ candidate_version_is_consistent() {
         'release tag gate does not validate the npm lock package root' || return 1
     require_literal "$CHANGELOG" "## v$CANDIDATE_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)" \
         'changelog is missing the current release-preparation entry' || return 1
+    require_literal "$CHANGELOG" "## v$DEPLOYED_VALIDATOR_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)" \
+        'changelog must preserve the historical v0.8.31 release-preparation snapshot' || return 1
+    require_literal "$CHANGELOG" "## v$PRIOR_UNPUBLISHED_TAG_VERSION - Release-preparation snapshot (2026-11-30)" \
+        'changelog must preserve the historical v0.8.30 release-preparation snapshot' || return 1
     require_normalized_literal "$CHANGELOG" \
         "This entry records the v$CANDIDATE_VERSION release-preparation snapshot. It does not claim publication, deployment, six-range community coverage, or 100 active operators." \
         'changelog candidate note must keep publication, deployment, coverage, and operator boundaries' || return 1
     require_normalized_literal "$CHANGELOG" \
-        "The v$DEPLOYED_VALIDATOR_VERSION tag remains fixed; v$PUBLISHED_VERSION remains the published modern release, and the v$PUBLISHED_LEGACY_BRIDGE_VERSION legacy bridge still pins v$PUBLISHED_VERSION." \
-        'changelog must preserve fixed unpublished v0.8.30 tag and unchanged v0.8.29 / v0.7.15 publication pins' || return 1
-    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_ADVISORY" \
-        'changelog must name the advisory that blocked v0.8.30 publication' || return 1
+        "Both immutable tags v$PRIOR_UNPUBLISHED_TAG_VERSION (\`$PRIOR_UNPUBLISHED_TAG_COMMIT\`, explicit release run \`$PRIOR_BLOCKED_PUBLICATION_RUN\` failed on \`cross-spawn\` \`7.0.6\` / \`$PRIOR_BLOCKED_PUBLICATION_ADVISORY\`) and v$DEPLOYED_VALIDATOR_VERSION remain fixed and not published while v$DEPLOYED_VALIDATOR_VERSION is deployed on the live validators; v$PUBLISHED_VERSION (\`$PUBLISHED_RELEASE_PROFILE\`, historical attested validator baseline v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION) remains the latest published modern release, the global \`Latest\` v$PUBLISHED_LEGACY_BRIDGE_VERSION legacy bridge still pins v$PUBLISHED_VERSION (legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published), and candidate v$CANDIDATE_VERSION is not published, signed, or deployed." \
+        'changelog must preserve both fixed unpublished tags v0.8.30 and v0.8.31, deployed v0.8.31, and unchanged v0.8.29 / v0.7.15 publication pins' || return 1
+    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_HIGH_ADVISORY" \
+        'changelog must name the high advisory that blocked v0.8.31 publication' || return 1
+    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_MODERATE_ADVISORY" \
+        'changelog must name the moderate advisory that blocked v0.8.31 publication' || return 1
+    require_literal "$CHANGELOG" "$PRIOR_BLOCKED_PUBLICATION_ADVISORY" \
+        'changelog must retain the advisory that blocked v0.8.30 publication' || return 1
+    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_RUN" \
+        'changelog must name the blocked v0.8.31 release run' || return 1
+    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_JOB" \
+        'changelog must name the failed v0.8.31 quality job' || return 1
+    require_literal "$CHANGELOG" "$EXPECTED_TAG_PUSH_FAIL_RUN" \
+        'changelog must distinguish the expected fail-closed v0.8.31 tag-push run' || return 1
+    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_COMMIT" \
+        'changelog must pin the deployed v0.8.31 commit' || return 1
+    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_BINARY_SHA256" \
+        'changelog must pin the deployed v0.8.31 binary digest' || return 1
+    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_PREFLIGHT_RUN" \
+        'changelog must cite the v0.8.31 preflight run' || return 1
+    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_QUORUM_RUN" \
+        'changelog must cite the v0.8.31 six-host quorum and handoff run' || return 1
+    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_HANDOFF_ARTIFACT" \
+        'changelog must cite the v0.8.31 handoff artifact ID' || return 1
     require_literal "$CHANGELOG" '## v0.8.0 - Release-preparation snapshot (2026-08-31)' \
         'changelog no longer preserves the historical v0.8.0 source-freeze heading' || return 1
     require_literal "$CHANGELOG" 'Tag-stable lifecycle note' \
         'changelog lifecycle statement can become false after publication' || return 1
     [ "$PUBLISHED_VERSION" != "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" ] || {
         printf 'published modern release version must remain distinct from its historical attested validator baseline\n'
+        return 1
+    }
+    [ "$PRIOR_UNPUBLISHED_TAG_VERSION" != "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" ] || {
+        printf 'earlier unpublished tag version must remain distinct from the v0.8.29 historical attested baseline\n'
+        return 1
+    }
+    [ "$PRIOR_UNPUBLISHED_TAG_VERSION" != "$PUBLISHED_VERSION" ] || {
+        printf 'earlier unpublished tag version must remain distinct from the published modern release\n'
         return 1
     }
     [ "$DEPLOYED_VALIDATOR_VERSION" != "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" ] || {
@@ -366,8 +472,16 @@ candidate_version_is_consistent() {
         printf 'deployed-but-unpublished validator version must remain distinct from the published modern release\n'
         return 1
     }
+    [ "$DEPLOYED_VALIDATOR_VERSION" != "$PRIOR_UNPUBLISHED_TAG_VERSION" ] || {
+        printf 'live deployed validator version must remain distinct from the earlier unpublished tag\n'
+        return 1
+    }
     [ "$CANDIDATE_VERSION" != "$DEPLOYED_VALIDATOR_VERSION" ] || {
         printf 'unpublished candidate version must remain distinct from the deployed validator version\n'
+        return 1
+    }
+    [ "$CANDIDATE_VERSION" != "$PRIOR_UNPUBLISHED_TAG_VERSION" ] || {
+        printf 'unpublished candidate version must remain distinct from the earlier unpublished tag\n'
         return 1
     }
     [ "$CANDIDATE_VERSION" != "$PUBLISHED_VERSION" ] || {
@@ -385,7 +499,7 @@ candidate_version_is_consistent() {
         'README current-status summary must identify published v0.8.29, its profile, and its historical v0.8.26 attested baseline' || return 1
     require_normalized_literal "$README" \
         "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
-        'README must distinguish current live validator deployment v0.8.30 from v0.8.29 historical baseline v0.8.26' || return 1
+        'README must distinguish current live validator deployment v0.8.31 from v0.8.29 historical baseline v0.8.26 and earlier unpublished v0.8.30' || return 1
     require_literal "$README" 'Partial-worker readiness and submitted shard steps are not whole jobs' \
         'README must distinguish partial-worker readiness and steps from whole jobs' || return 1
     require_literal "$README" 'Multi-worker partial-shard rewards remain disabled' \
@@ -396,13 +510,13 @@ candidate_version_is_consistent() {
         'agent guide must acknowledge the integrated desktop partial-worker path' || return 1
     require_normalized_literal "$REPO_ROOT/AGENTS.md" \
         "The checked-in candidate is $CANDIDATE_VERSION (unpublished and undeployed); the latest published modern release remains $PUBLISHED_VERSION" \
-        'agent guide must distinguish checked-in unpublished candidate v0.8.31 from published v0.8.29' || return 1
+        'agent guide must distinguish checked-in unpublished candidate v0.8.32 from published v0.8.29' || return 1
     require_normalized_literal "$REPO_ROOT/AGENTS.md" \
         "v$PUBLISHED_VERSION shipped under \`$PUBLISHED_RELEASE_PROFILE\` with an attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication." \
         'agent guide must record the published profile and historical attested validator baseline' || return 1
     require_normalized_literal "$REPO_ROOT/AGENTS.md" \
-        "the published v$PUBLISHED_VERSION release's historical attested validator baseline at v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION under \`$PUBLISHED_RELEASE_PROFILE\`, and the dated live validator deployment at v$DEPLOYED_VALIDATOR_VERSION" \
-        'agent guide doc-contract summary must distinguish the historical attested baseline from the live validator deployment' || return 1
+        "the published v$PUBLISHED_VERSION release's historical attested validator baseline at v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION under \`$PUBLISHED_RELEASE_PROFILE\`, the earlier fixed unpublished tag v$PRIOR_UNPUBLISHED_TAG_VERSION, and the dated live validator deployment at v$DEPLOYED_VALIDATOR_VERSION" \
+        'agent guide doc-contract summary must distinguish the historical attested baseline, earlier unpublished tag, and live validator deployment' || return 1
     require_literal "$README" 'Source-freeze snapshot (2026-08-31; tag-stable)' \
         'README release status is not preserved as a dated source-freeze fact' || return 1
     require_literal "$README" 'pre-tag statement, not a live status probe' \
@@ -437,7 +551,7 @@ candidate_install_commands_are_exact_and_honest() {
             'install guide omits that v0.8.26 was the attested validator baseline at v0.8.29 publication' || return 1
         require_normalized_literal "$file" \
             "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
-            'install guide omits the dated live v0.8.30 validator deployment' || return 1
+            'install guide omits the dated live v0.8.31 validator deployment' || return 1
         require_literal "$file" 'not published' \
             'candidate install guide could be mistaken for an already-published release' || return 1
         download_line="$(grep -nF -- "$exact_url" "$file" | head -n 1 | cut -d: -f1)"
@@ -2743,10 +2857,10 @@ PY
 }
 
 run_test 'published legacy bridge status agrees across operator and agent guides' published_legacy_bridge_status_is_consistent
-run_test 'workspace, desktop, and changelog agree on unpublished candidate v0.8.31; docs distinguish published v0.8.29, attested baseline v0.8.26, and live validator deployment v0.8.30' candidate_version_is_consistent
+run_test 'workspace, desktop, and changelog agree on unpublished candidate v0.8.32; docs distinguish published v0.8.29, attested baseline v0.8.26, unpublished tag v0.8.30, and live validator deployment v0.8.31' candidate_version_is_consistent
 run_test 'install commands pin exact published v0.8.29 and preserve historical snapshots and legacy refusal' candidate_install_commands_are_exact_and_honest
 run_test 'active docs preserve dated release, deployment, blocked-publication, and worker boundaries without conflation' release_status_and_deployment_boundaries_are_truthful
-run_test 'release-status guards reject stale live-v0.8.26 claims and unpublished-release conflation' release_status_guards_reject_stale_and_conflated_claims
+run_test 'release-status guards reject stale live-v0.8.26/v0.8.30 claims and unpublished-release conflation for v0.8.30/v0.8.31/v0.8.32' release_status_guards_reject_stale_and_conflated_claims
 run_test 'headless worker-mode policy, same-version reconciliation, walkthrough full mode, and desktop update profile stay truthful' headless_worker_mode_and_desktop_profile_are_truthful
 run_test 'README and headless guide share the same unpinned update-only commands' manual_updater_commands_are_identical
 run_test 'headless platform claims match the canonical release asset contract' headless_platform_claims_match_release_assets

@@ -801,26 +801,42 @@ Rollback and original-binary preservation classify exact version output and
 reject every bridge executable, including an older bridge version. An existing
 preserved original is never replaced by a later updater's previous binary.
 
-The checked-in candidate is 0.8.31 (unpublished and undeployed); the latest
-published modern release remains 0.8.29 (non-global `Latest`), and the global
-`Latest` legacy bridge v0.7.15 still pins v0.8.29 with an unchanged `install.sh`
-SHA-256. v0.8.29 shipped under `desktop-update-existing-validators-v1` with an
-attested validator baseline of v0.8.26 at publication. As of 2026-12-01, all
-six live production validators upgraded and independently finalized on exact
-v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, binary SHA-256
-`3b9836d50c1b52f001cf2c049e047bc3e99cb6a5c52cd5bf4c8a148e702c2829`; six-host
-quorum and handoff run `46676619180/1` passed), so live validators no longer
-run v0.8.26. However, v0.8.30 release run `46677060581` failed the quality gate
-because freshly indexed `GHSA-ghv9-86vm-4v8m` flagged `sdks/typescript`
-devDependency `cross-spawn` `7.0.6` before any release was published; no
-v0.8.30 release was published, and the immutable v0.8.30 tag remains fixed and
-not published. Candidate v0.8.31 pins `cross-spawn` `7.1.2` in
-`sdks/typescript` to address `GHSA-ghv9-86vm-4v8m` without an audit exception
-and remains unpublished and undeployed (do not repin active install links until
-a new release is actually published). As observed on 2026-12-01, live community
-capacity is two ready partial workers, five eligible whole workers, and one
-relay—not a complete six-range community pipeline and not 100 active operators
-(historical 12-temporary-worker benchmarks are not operators). The headless installer defaults `--worker-mode`
+The checked-in candidate is 0.8.32 (unpublished and undeployed); the latest
+published modern release remains 0.8.29 (non-global `Latest`, source
+`380d83ca34a433da9775ff427afc8311229a21d4`, 30 assets), and the global `Latest`
+legacy bridge v0.7.15 still pins v0.8.29 (source
+`0f99b4651cb0a1d02245ee53eb83b59db9afc997`, unchanged `install.sh` SHA-256;
+legacy bridge v0.7.16 has not been repinned, qualified, or published). v0.8.29
+shipped under `desktop-update-existing-validators-v1` with an attested validator
+baseline of v0.8.26 at publication. As of 2026-12-01, all six live production validators
+upgraded and independently finalized on exact v0.8.31
+(`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
+`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
+run `46690258921/1` passed all 22 jobs, independent six-host quorum and handoff
+run `46745228108/1` passed with artifact `15537759924`, and all six post-soak
+live cryptographic qualification proofs verified), so live validators no longer
+run v0.8.26 or v0.8.30. However, modern v0.8.31 was not published: explicit
+release run `46745638867/1` (`release-quality` job `142994948004`) failed the
+`sdks/typescript` dev audit on `minimatch` `11.0.1` (`GHSA-cf2h-pxjq-68xw` high
+and `GHSA-c859-jr93-m5j4` moderate) before any release was published (separate
+from expected fail-closed default tag-push run `46745623678`); no v0.8.31
+release was published, and the immutable v0.8.31 tag remains fixed and not
+published. Earlier immutable tag v0.8.30
+(`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit release run `46677060581`
+failed on `sdks/typescript` devDependency `cross-spawn` `7.0.6` /
+`GHSA-ghv9-86vm-4v8m`) also remains fixed and not published. Candidate v0.8.32
+pins `minimatch` `11.0.8` in `sdks/typescript` to address `GHSA-cf2h-pxjq-68xw`
+and `GHSA-c859-jr93-m5j4` without an audit exception (with no runtime source
+changes beyond version manifests; `crates/arc-legacy-bridge` stays `0.7.15`)
+and remains unpublished, unsigned, and undeployed (do not repin active install
+links until a new release is actually published). As observed on 2026-12-01
+(timestamp `1796158474.6879742` UTC), live community inventory is 8 registered
+identities (5 eligible whole workers, 1 ready partial worker covering only
+range `[0,6)` with 5 ranges missing, and 2 relays); the independent physical
+operator count is unknown—not a complete six-range community pipeline and not
+100 active operators (validators, fixtures, simulations, temporary
+VMs/downloads, and historical 12-temporary-worker benchmarks are not
+operators). The headless installer defaults `--worker-mode`
 to `auto`. With a model it qualifies the pinned community partial-shard mode
 through the node's offline `community-shard-worker --check-only` command. The
 qualification requires the desktop's nominal 16 GB floor, available-memory
@@ -962,24 +978,29 @@ Other packaging commands remain single-attempt.
   (0.8.20 at 8949910b).
 - List tags by date with `git for-each-ref --sort=-creatordate refs/tags`. An
   older pre-release tag sorts above v0.8.x under version sort.
-- `CHANGELOG.md` is newest first. Its v0.8.31 entry is a release-preparation
-  snapshot dated 2026-12-01 for the unpublished, undeployed candidate,
-  recording the deployed-but-unpublished v0.8.30 validator rollout and failed
-  publication audit without claiming v0.8.31 publication or deployment.
+- `CHANGELOG.md` is newest first. Its v0.8.32 entry is a release-preparation
+  snapshot dated 2026-12-01 for the unpublished, unsigned, undeployed
+  candidate, preserving historical v0.8.31 and v0.8.30 entries while recording
+  the deployed-but-unpublished v0.8.31 validator rollout, failed v0.8.31
+  publication audit, and earlier unpublished v0.8.30 tag without claiming
+  v0.8.32 publication or deployment.
 - `.github/workflows/release.yml` runs on a `v*.*.*` tag push or a manual
   dispatch (lines 8-12). The current procedures are
   `scripts/release/EXISTING-CHAIN-UPDATE.md` and `scripts/recovery/README.md`.
-- The doc contract test pins the unpublished candidate at 0.8.31 (snapshot date
+- The doc contract test pins the unpublished candidate at 0.8.32 (snapshot date
   2026-12-01), the latest published modern release at 0.8.29 (with the global
   `Latest` legacy bridge v0.7.15 still pinning v0.8.29 and the exact published
-  installer digest unchanged), the published v0.8.29 release's historical
-  attested validator baseline at v0.8.26 under
-  `desktop-update-existing-validators-v1`, and the dated live validator
-  deployment at v0.8.30 (tagged and deployed, publication blocked before
-  release). It fails if active docs describe v0.8.26 as the live validator
-  fleet, conflate the v0.8.30 tag or validator deployment with a published
-  release, or repin active install links to unpublished v0.8.30 or v0.8.31; historical
-  version observations remain dated. The contract checks the current-status
+  installer digest unchanged, and `crates/arc-legacy-bridge` kept at 0.7.15),
+  the published v0.8.29 release's historical attested validator baseline at
+  v0.8.26 under `desktop-update-existing-validators-v1`, the earlier fixed
+  unpublished tag v0.8.30, and the dated live validator deployment at v0.8.31
+  (tagged and deployed, publication blocked before release). It fails if active
+  docs describe v0.8.26 or v0.8.30 as the live validator fleet, retain stale
+  two-partial-worker live-capacity counts, conflate the v0.8.30 or v0.8.31 tags
+  or validator deployment with a published release, conflate unpublished legacy
+  bridge v0.7.16 with a published release, or repin active install links to
+  unpublished v0.8.30, v0.8.31, or v0.8.32; historical version observations and
+  the dated v0.8.31 preparation snapshot remain preserved. The contract checks the current-status
   heading link, enforces headless `--worker-mode` (`auto`, `full`, `shard`),
   same-version `worker-policy.conf` reconciliation, and explicit
   `--worker-mode full` in the whole-job reward walkthrough, fails if current
@@ -992,6 +1013,13 @@ Other packaging commands remain single-attempt.
   dated `npm-audit-exceptions.json` policy; see the dependency audit policy in
   `scripts/release/EXISTING-CHAIN-UPDATE.md`. Every root advisory must match
   an unexpired exception or block at the caller's existing severity threshold.
+  `scripts/release/audit-npm-lockfiles.sh` shares the identical five-lockfile
+  release audit policy (`--level low --lock-only` for `dashboard`, `desktop`,
+  `sdk`, and `sdk/typescript`; `--level low --omit-dev --lock-only` plus
+  `--level high --lock-only` for `sdks/typescript`, with unchanged thresholds)
+  across publication (`.github/workflows/release.yml` `release-quality`) and
+  both early (`validate`) and final (`seal`) stages of
+  `.github/workflows/release-signing-preflight.yml`.
 - A PR can stay open after its change ships through an integration commit.
   Check the code at the tag, not the PR state.
 - What changed since a tag: `git log --oneline v0.8.20..origin/main` and

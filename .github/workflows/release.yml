@@ -349,16 +349,7 @@ jobs:
 
       - name: Audit every JavaScript lockfile used by release builds
         shell: bash
-        run: |
-          set -Eeuo pipefail
-          for package in dashboard desktop sdk sdk/typescript sdks/typescript; do
-            if [ "$package" = sdks/typescript ]; then
-              python3 -I -B scripts/release/npm-audit-gate.py --package "$package" --level low --omit-dev --lock-only
-              python3 -I -B scripts/release/npm-audit-gate.py --package "$package" --level high --lock-only
-            else
-              python3 -I -B scripts/release/npm-audit-gate.py --package "$package" --level low --lock-only
-            fi
-          done
+        run: bash scripts/release/audit-npm-lockfiles.sh
 
       - name: Install pinned Actionlint
         env:

@@ -18,6 +18,44 @@ All notable changes to ARC Chain are tracked here. This project follows
 >   which was merged to main only on 2026-06-16 (f6bee03).
 > - **Nothing on the live network runs v0.7.11.**
 
+## v0.8.32 - Release-preparation snapshot (2026-12-01)
+
+> **Candidate note:** This entry records the v0.8.32 release-preparation
+> snapshot. It does not claim publication, deployment, six-range community
+> coverage, or 100 active operators.
+
+- Pin the TypeScript SDK's (`sdks/typescript`) development dependency override
+  to `minimatch` `11.0.8` to resolve `GHSA-cf2h-pxjq-68xw` (high) and
+  `GHSA-c859-jr93-m5j4` (moderate) without a security-gate exception.
+- Share the identical five-lockfile release npm audit policy
+  (`scripts/release/audit-npm-lockfiles.sh`, unchanged thresholds) across
+  release publication and both early (`validate`) and final (`seal`) stages of
+  signing preflight.
+- Bump workspace and desktop release manifests to `0.8.32` with no runtime
+  source changes beyond the candidate version; `crates/arc-legacy-bridge`
+  remains at `0.7.15`.
+
+As observed on 2026-12-01, all six live production validators upgraded and
+independently finalized on exact v0.8.31
+(`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
+`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
+run `46690258921/1` passed all 22 jobs, independent six-host quorum and handoff
+run `46745228108/1` passed with artifact `15537759924`, and all six post-soak
+live cryptographic qualification proofs verified). Modern v0.8.31 was not
+published: explicit release run `46745638867/1` (`release-quality` job
+`142994948004`) failed the `sdks/typescript` dev audit on `minimatch` `11.0.1`
+(`GHSA-cf2h-pxjq-68xw` high and `GHSA-c859-jr93-m5j4` moderate) before any
+release was published (separate from default tag-push run `46745623678`, which
+failed closed as expected without workflow_dispatch inputs). Both immutable
+tags v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit release run
+`46677060581` failed on `cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) and
+v0.8.31 remain fixed and not published while v0.8.31 is deployed on the live
+validators; v0.8.29 (`desktop-update-existing-validators-v1`, historical
+attested validator baseline v0.8.26) remains the latest published modern
+release, the global `Latest` v0.7.15 legacy bridge still pins v0.8.29 (legacy
+bridge v0.7.16 has not been repinned, qualified, or published), and candidate
+v0.8.32 is not published, signed, or deployed.
+
 ## v0.8.31 - Release-preparation snapshot (2026-12-01)
 
 > **Candidate note:** This entry records the v0.8.31 release-preparation

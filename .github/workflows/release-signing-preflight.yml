@@ -61,6 +61,14 @@ jobs:
           echo "sha=$checked_out_sha" >> "$GITHUB_OUTPUT"
           echo "Exact protected-main candidate: \`$checked_out_sha\`" >> "$GITHUB_STEP_SUMMARY"
 
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+
+      - name: Audit every JavaScript lockfile used by release builds
+        shell: bash
+        run: bash scripts/release/audit-npm-lockfiles.sh
+
   backup-readiness:
     name: protected signing-key backup is ready
     runs-on: ubuntu-24.04
@@ -1893,6 +1901,14 @@ jobs:
             echo "::error::Protected main moved while the matrix ran; no tag may consume this preflight. Dispatch again."
             exit 1
           }
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+
+      - name: Audit every JavaScript lockfile used by release builds
+        shell: bash
+        run: bash scripts/release/audit-npm-lockfiles.sh
 
       - name: Seal all nine immutable artifact IDs and digests
         shell: bash
