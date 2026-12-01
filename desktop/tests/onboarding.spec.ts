@@ -378,7 +378,8 @@ test.describe("Onboarding wizard", () => {
     await expect(page.getByTestId("tier-standard")).not.toContainText("Recommended");
     await expect(page.getByTestId("tier-skip")).toHaveAttribute("aria-pressed", "true");
 
-    await wheelIntoView(page, computeSwitch);
+    await computeSwitch.scrollIntoViewIfNeeded();
+    await expect(computeSwitch).toBeInViewport({ ratio: 1 });
     await testInfo.attach("below-memory-floor-compute", {
       body: await page.screenshot(),
       contentType: "image/png",
