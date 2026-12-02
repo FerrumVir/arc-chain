@@ -25,7 +25,7 @@ recovery candidate does not mean that candidate has been released.
 
 | Script | When to use |
 |--------|-------------|
-| [`install-community-node.sh`](install-community-node.sh) | **Joining the network headlessly.** Compatibility entry point for the root [`install.sh`](../install.sh). It installs checksummed `arc-node` + `arc-cli` assets and exact-tag seeds/genesis, a stake-0 service, and an optional verified updater. Repository tag protection remains an owner-controlled release prerequisite. Without `--model`, eligible v0.8.29 hosts enroll by default in bounded canonical model preparation and partial-shard admission (staying in guarded `--no-model-autodiscovery` observer mode without whole-model fallback if ineligible or preparation fails; `--observer-only` persists compute off and `--enable-compute` reenables automatic preparation). With an explicit `--model /absolute/path.gguf`, `--worker-mode` defaults to `auto` (qualifying partial shards on eligible hosts or falling back to whole-model mode, while explicit `full` persists and explicit `shard` fails before stopping an existing service; partial-shard rewards remain disabled). |
+| [`install-community-node.sh`](install-community-node.sh) | **Joining the network headlessly.** Compatibility entry point for the root [`install.sh`](../install.sh). It installs checksummed `arc-node` + `arc-cli` assets and exact-tag seeds/genesis, a stake-0 service, and an optional verified updater. Repository tag protection remains an owner-controlled release prerequisite. Without `--model`, eligible v0.8.32 hosts enroll by default in bounded canonical model preparation and partial-shard admission (staying in guarded `--no-model-autodiscovery` observer mode without whole-model fallback if ineligible or preparation fails; `--observer-only` persists compute off and `--enable-compute` reenables automatic preparation). With an explicit `--model /absolute/path.gguf`, `--worker-mode` defaults to `auto` (qualifying partial shards on eligible hosts or falling back to whole-model mode, while explicit `full` persists and explicit `shard` fails before stopping an existing service; partial-shard rewards remain disabled). |
 | [`arc-demo.sh`](arc-demo.sh) | **Inspecting a controlled coordinator.** Requires explicit `ARC_COORDINATOR`; prints its response/trace and distinguishes cache matches from recomputation without claiming public-fleet health. |
 | [`arc-verify.sh`](arc-verify.sh) | **Comparing a past inference claim.** Requires explicit `ARC_COORDINATOR`; compares reported commitments and labels cache vs recomputation. This is not exact-artifact or payment proof by itself. |
 | [`arc-bench.sh`](arc-bench.sh) | **Testing one controlled endpoint.** Requires explicit `ARC_COORDINATOR`; runs 5 (or 10) prompts and emits a dated endpoint-specific report, not a public-fleet determinism claim. |
@@ -77,51 +77,73 @@ asset, and verifies all downloads with that release's `SHA256SUMS`. It does not
 walk backward through old tags: an incomplete release fails closed.
 
 Public v0.7.10 and v0.7.11 were desktop-only releases. The protected v0.8.0
-tag has no published assets, and both immutable v0.8.30 and v0.8.31 tags have
-no published release. v0.8.29 remains the latest published modern release
-(non-global `Latest`); it shipped under `desktop-update-existing-validators-v1`
-against an attested validator baseline of v0.8.26 at publication, and the
-global `Latest` legacy bridge v0.7.15 still pins v0.8.29 with an unchanged
-installer SHA-256 (legacy bridge v0.7.16 has not been repinned, qualified, or
-published). As of 2026-12-01, all six live production validators upgraded and
-independently finalized on exact v0.8.31
+tag has no published assets, and both immutable v0.8.30 and v0.8.31 tags remain
+fixed and not published. v0.8.32 is the latest published modern release
+(published `2026-12-02T06:02:29Z`, GitHub release ID `465880401`, author
+`github-actions[bot]`, 30 immutable non-global `Latest` assets, explicit
+release run `46809556914/1` with 27 required jobs succeeded and 1 expected
+skipped draft-cleanup job, separate default tag-push run `46809525551` failed
+closed as expected); it shipped under `existing-recovered-chain-update-v1`
+(`SHA256SUMS` SHA-256
+`86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53`,
+`SHA256SUMS.sig` SHA-256
+`ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff`, update
+attestation SHA-256
+`093daf086cd600ed5afedd909a9c4164980341718256cdd2862be10210e54d0b`, and
+unchanged installer SHA-256
+`dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`). As of
+2026-12-02, all six live production validators upgraded and independently
+finalized on exact v0.8.32 (`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux
+x86_64 binary SHA-256
+`0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`; preflight
+run `46758791889/1` passed all 22 jobs and protected handoff run
+`46809049738/1` passed with artifact `15570247819` / digest
+`sha256:5f767ba0027af1d5ddd845f05ca5b708aa9c276fcbc27901b0da24fd49ec4d34`), so
+live validators no longer run v0.8.26, v0.8.30, or v0.8.31. Historical
+immutable tags v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit
+release run `46677060581` failed on `sdks/typescript` devDependency
+`cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) and v0.8.31
 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
-`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
-run `46690258921/1` passed all 22 jobs and independent six-host quorum and
-handoff run `46745228108/1` passed with artifact `15537759924`), while explicit
-v0.8.31 release run `46745638867/1` (`release-quality` job `142994948004`)
-failed the `sdks/typescript` dev audit on `minimatch` `11.0.1`
-(`GHSA-cf2h-pxjq-68xw` high and `GHSA-c859-jr93-m5j4` moderate) before any
-release was published (separate from expected fail-closed default tag-push run
-`46745623678`); no v0.8.31 release was published, and the immutable v0.8.31 tag
-remains fixed and not published. Earlier immutable tag v0.8.30
-(`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit release run `46677060581`
-failed on `cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) also remains fixed and
-not published. Candidate v0.8.32 is not published, signed, or deployed. As
-observed on 2026-12-01 (timestamp `1796158474.6879742` UTC), live community
-inventory is 8 registered identities (5 eligible whole workers, 1 ready partial
-worker covering only range `[0,6)` with 5 ranges missing, and 2 relays); the
-independent physical operator count is unknown, with no complete six-range
-community pipeline, no 100-operator claim, and validators, fixtures,
-simulations, temporary VMs/downloads, and historical 12-temporary-worker
-benchmarks are not operators. Do not repin install commands until a new release
-is actually published; the commands below stay pinned to v0.8.29 and are not a
-claim that GitHub's global `latest` release can install every platform directly.
+`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`, explicit
+release run `46745638867/1` / `release-quality` job `142994948004` failed on
+`sdks/typescript` dev `minimatch` `11.0.1` / `GHSA-cf2h-pxjq-68xw` high and
+`GHSA-c859-jr93-m5j4` moderate; separate default tag-push run `46745623678`
+failed closed as expected) remain fixed and not published. GitHub's global
+`Latest` remains legacy bridge v0.7.15 (release ID `463811451`, 7 assets),
+which still pins published v0.8.29 (`380d83ca34a433da9775ff427afc8311229a21d4`,
+historical `desktop-update-existing-validators-v1` profile against an attested
+validator baseline of v0.8.26 at publication). Next legacy bridge candidate
+v0.7.16 pins published v0.8.32 in source and is not yet qualified, published,
+or global `Latest`; both historical (v0.7.14) and direct (v0.7.15) native
+qualification, signed handoff (`desktop_tag=v0.8.32`), non-`Latest`
+publication, and both non-`Latest` published-asset canaries
+(`published-canary-linux` and `published-canary-v0715-linux`) are required
+before promoting v0.7.16 to `Latest`. As observed on 2026-12-02 (05:48–05:49
+UTC across all six validator registries), live community inventory is 6
+registered worker identities (4 eligible whole workers and 2 ready partial
+workers covering `[0,6)` and `[6,12)`, with 4 ranges missing: `[12,17)`,
+`[17,22)`, `[22,27)`, `[27,32)`); the independent physical operator count is
+unknown, publication does not prove live fleet uptake, there is no complete
+six-range community pipeline and no 100-operator claim, and validators,
+fixtures, simulations, CI runners, temporary VMs/downloads, native cohort
+records, and historical 12-temporary-worker benchmarks are not operators. The
+commands below pin published v0.8.32 and are not a claim that GitHub's global
+`latest` release can install every platform directly.
 
-The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
+The v0.8.32 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.29/install.sh
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.32/install.sh
 ARC_INSTALL_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.29
+bash install.sh --version 0.8.32
 ```
 
-Without `--model`, eligible v0.8.29 hosts enroll in compute by default: the
+Without `--model`, eligible v0.8.32 hosts enroll in compute by default: the
 installer prepares the pinned canonical model and runs six-layer partial-shard
 admission before replacing the service, staying in guarded observer mode
 (`--stake 0 --min-stake 0 --community-mode --no-model-autodiscovery`) without
@@ -226,14 +248,14 @@ ARC_COORDINATOR=http://127.0.0.1:9944 bash scripts/arc-verify.sh --latest
 
 **I want to join the network as a community node:**
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.29/install.sh
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.32/install.sh
 ARC_INSTALL_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.29
+bash install.sh --version 0.8.32
 ```
 
 **I want to reproduce the factual benchmark:**

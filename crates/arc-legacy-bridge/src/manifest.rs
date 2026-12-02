@@ -109,14 +109,14 @@ impl ReleaseManifest {
 mod tests {
     use super::*;
 
-    const MANIFEST: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS");
+    const MANIFEST: &[u8] = include_bytes!("../fixtures/v0.8.32/SHA256SUMS");
 
     #[test]
-    fn real_v0829_manifest_parses_and_matches_pins() {
+    fn real_v0832_manifest_parses_and_matches_pins() {
         let manifest = parse(MANIFEST).unwrap();
         assert_eq!(manifest.repository, "FerrumVir/arc-chain");
-        assert_eq!(manifest.tag, "v0.8.29");
-        assert_eq!(manifest.commit, "380d83ca34a433da9775ff427afc8311229a21d4");
+        assert_eq!(manifest.tag, "v0.8.32");
+        assert_eq!(manifest.commit, "72d09e128bda379d91c75d6d70980eba13d34bab");
         assert_eq!(manifest.digests.len(), 28);
         manifest.check_pins(&Pins::embedded().unwrap()).unwrap();
     }
@@ -144,7 +144,7 @@ mod tests {
         let pins = Pins::embedded().unwrap();
         let text = std::str::from_utf8(MANIFEST)
             .unwrap()
-            .replace("# tag=v0.8.29", "# tag=v0.8.12");
+            .replace("# tag=v0.8.32", "# tag=v0.8.12");
         assert!(parse(text.as_bytes()).unwrap().check_pins(&pins).is_err());
         let mut manifest = parse(MANIFEST).unwrap();
         manifest

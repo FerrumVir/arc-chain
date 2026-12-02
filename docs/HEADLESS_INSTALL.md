@@ -36,44 +36,66 @@ macOS or Windows-version floor.
 
 ## Linux and macOS
 
-For the published v0.8.29 release, download the installer from the
+For the published v0.8.32 release, download the installer from the
 owner-created protected source tag and pin the same version when running it.
 Keeping download and execution separate makes network errors visible and
 lets you inspect the script first.
 
 The v0.8.x release is intentionally not GitHub's global `latest` while legacy
 v0.7 updaters remain deployed. Those unsigned updaters are not a migration
-path. Published v0.8.29 uses `desktop-update-existing-validators-v1` (with an
-attested validator baseline of v0.8.26 at publication), and the global `Latest`
-legacy bridge v0.7.15 still pins v0.8.29 with an unchanged installer SHA-256
-(legacy bridge v0.7.16 has not been repinned, qualified, or published).
-The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
+path. Published v0.8.32 (published `2026-12-02T06:02:29Z`, GitHub release ID
+`465880401`, author `github-actions[bot]`, 30 immutable non-global `Latest`
+assets, explicit release run `46809556914/1` with 27 required jobs succeeded
+and 1 expected skipped draft-cleanup job, separate default tag-push run
+`46809525551` failed closed as expected) uses
+`existing-recovered-chain-update-v1` (`SHA256SUMS` SHA-256
+`86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53`,
+`SHA256SUMS.sig` SHA-256
+`ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff`, update
+attestation SHA-256
+`093daf086cd600ed5afedd909a9c4164980341718256cdd2862be10210e54d0b`, and
+unchanged installer SHA-256
+`dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`). GitHub's
+global `Latest` remains legacy bridge v0.7.15 (release ID `463811451`, 7
+assets), which still pins published v0.8.29
+(`380d83ca34a433da9775ff427afc8311229a21d4`, historical
+`desktop-update-existing-validators-v1` profile against an attested validator
+baseline of v0.8.26 at publication). Next legacy bridge candidate v0.7.16 pins
+published v0.8.32 in source and is not yet qualified, published, or global
+`Latest`; both historical (v0.7.14) and direct (v0.7.15) native qualification,
+signed handoff (`desktop_tag=v0.8.32`), non-`Latest` publication, and both
+non-`Latest` published-asset canaries (`published-canary-linux` and
+`published-canary-v0715-linux`) are required before promoting v0.7.16 to
+`Latest`.
+The v0.8.32 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 An exact protected tag and verified installer do not reconstruct those inputs.
 
-**Release and deployment status (2026-12-01):** All six live production
-validators upgraded and independently finalized on exact v0.8.31
+**Release and deployment status (2026-12-02):** All six live production
+validators upgraded and independently finalized on exact v0.8.32
+(`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux x86_64 binary SHA-256
+`0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`; preflight
+run `46758791889/1` passed all 22 jobs and protected handoff run
+`46809049738/1` passed with artifact `15570247819` / digest
+`sha256:5f767ba0027af1d5ddd845f05ca5b708aa9c276fcbc27901b0da24fd49ec4d34`), so
+live validators no longer run v0.8.26, v0.8.30, or v0.8.31. Historical
+immutable tags v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit
+release run `46677060581` failed on `sdks/typescript` devDependency
+`cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) and v0.8.31
 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
-`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
-run `46690258921/1` passed all 22 jobs and independent six-host quorum and
-handoff run `46745228108/1` passed with artifact `15537759924`), so live
-validators no longer run v0.8.26 or v0.8.30. However, explicit v0.8.31 release
-run `46745638867/1` (`release-quality` job `142994948004`) failed the
-`sdks/typescript` dev audit on `minimatch` `11.0.1` (`GHSA-cf2h-pxjq-68xw` high
-and `GHSA-c859-jr93-m5j4` moderate) before any release was published (separate
-from expected fail-closed default tag-push run `46745623678`); no v0.8.31
-release was published, and the immutable v0.8.31 tag remains fixed and not
-published. Earlier immutable tag v0.8.30
-(`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit release run `46677060581`
-failed on `cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) also remains fixed and
-not published. Candidate v0.8.32 is not published, signed, or deployed. Keep
-install commands pinned to published v0.8.29 until a new release is actually
-published. As observed on 2026-12-01 (timestamp `1796158474.6879742` UTC), live
-community inventory is 8 registered identities (5 eligible whole workers, 1
-ready partial worker covering only range `[0,6)` with 5 ranges missing, and 2
-relays); the independent physical operator count is unknown, with no complete
-six-range community pipeline and no 100-operator claim, and validators,
-fixtures, simulations, temporary VMs/downloads, and historical
-12-temporary-worker benchmarks are not operators.
+`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`, explicit
+release run `46745638867/1` / `release-quality` job `142994948004` failed on
+`sdks/typescript` dev `minimatch` `11.0.1` / `GHSA-cf2h-pxjq-68xw` high and
+`GHSA-c859-jr93-m5j4` moderate; separate default tag-push run `46745623678`
+failed closed as expected) remain fixed and not published. As observed on
+2026-12-02 (05:48–05:49 UTC across all six validator registries), live
+community inventory is 6 registered worker identities (4 eligible whole workers
+and 2 ready partial workers covering `[0,6)` and `[6,12)`, with 4 ranges
+missing: `[12,17)`, `[17,22)`, `[22,27)`, `[27,32)`); the independent physical
+operator count is unknown, publication does not prove live fleet uptake, there
+is no complete six-range community pipeline and no 100-operator claim, and
+validators, fixtures, simulations, CI runners, temporary VMs/downloads, native
+cohort records, and historical 12-temporary-worker benchmarks are not
+operators.
 
 Installs whose released v0.7 updater still runs unattended can instead use a
 separately qualified, owner-published legacy bridge release. The bridge uses
@@ -83,14 +105,14 @@ at stake 0 in a fresh data directory and leaves v0.7 data preserved. See
 [LEGACY-BRIDGE.md](LEGACY-BRIDGE.md).
 
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.29/install.sh
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.32/install.sh
 ARC_INSTALL_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.29
+bash install.sh --version 0.8.32
 ```
 
 The branch above uses `sha256sum` on Linux and the standard `shasum` fallback
@@ -124,21 +146,21 @@ Choose one setup after verifying the installer. These are alternatives.
 Install a Linux user service under `~/.arc`:
 
 ```bash
-bash install.sh --version 0.8.29
+bash install.sh --version 0.8.32
 ```
 
 Install a Linux system service under `/var/lib/arc-chain`. The invoking `sudo`
 user owns the node identity and data; a direct root login uses root:
 
 ```bash
-sudo bash install.sh --version 0.8.29 --system-service
+sudo bash install.sh --version 0.8.32 --system-service
 ```
 
 Choose a custom installation directory, data directory, and ports:
 
 ```bash
 bash install.sh \
-  --version 0.8.29 \
+  --version 0.8.32 \
   --install-dir "$HOME/.arc-custom" \
   --data-dir "$HOME/arc-chain-data" \
   --port 19090 \
@@ -148,34 +170,34 @@ bash install.sh \
 Install files without starting a service or scheduling updates:
 
 ```bash
-bash install.sh --version 0.8.29 --no-service --no-auto-update
+bash install.sh --version 0.8.32 --no-service --no-auto-update
 ```
 
 Keep the node explicitly in guarded observer-only mode (persists compute off and passes `--no-model-autodiscovery`):
 
 ```bash
-bash install.sh --version 0.8.29 --observer-only
+bash install.sh --version 0.8.32 --observer-only
 ```
 
 Provide a verified model and let automatic mode choose the worker role:
 
 ```bash
-bash install.sh --version 0.8.29 --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.32 --model /absolute/path/to/model.gguf
 ```
 
 Keep whole-model execution explicitly:
 
 ```bash
-bash install.sh --version 0.8.29 --worker-mode full --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.32 --worker-mode full --model /absolute/path/to/model.gguf
 ```
 
 Require partial-shard qualification before changing an existing service:
 
 ```bash
-bash install.sh --version 0.8.29 --worker-mode shard --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.32 --worker-mode shard --model /absolute/path/to/model.gguf
 ```
 
-In published v0.8.29, omitting `--model` enrolls eligible installations in
+In published v0.8.32, omitting `--model` enrolls eligible installations in
 compute by default: the installer verifies a reusable canonical artifact or
 prepares the pinned canonical model before replacing the running service, then
 runs memory and six-layer partial-shard admission. `--observer-only`
@@ -278,7 +300,7 @@ missing validator approval quorum. Absence means consensus rejects reward tx
 
 #### Download and verify the exact worker model
 
-Both the desktop app and default-enrolled v0.8.29 headless installs prepare and
+Both the desktop app and default-enrolled v0.8.32 headless installs prepare and
 verify this artifact automatically when eligible. A headless operator choosing
 an explicit `--model` path (for example `--worker-mode full`,
 `--worker-mode shard`, or an offline/pre-staged host) stages and verifies the
@@ -299,7 +321,7 @@ printf '%s  %s\n' \
   08a5566d61d7cb6b420c3e4387a39e0078e1f2fe5f055f3a03887385304d4bfa \
   "$HOME/.arc-models/llama2-7b.gguf" | sha256sum -c -
 
-bash install.sh --version 0.8.29 \
+bash install.sh --version 0.8.32 \
   --model "$HOME/.arc-models/llama2-7b.gguf"
 ```
 
@@ -438,7 +460,7 @@ fresh data directory it writes `genesis.network-hash`. Startup fails closed if
 an existing WAL has no marker or if the stored hash differs from the selected
 genesis. A reachable HTTP process is not permission to bypass that check.
 
-Do not point v0.8.29 at a v0.7.11-or-earlier data directory. For a stake-zero
+Do not point v0.8.32 at a v0.7.11-or-earlier data directory. For a stake-zero
 observer, stop the old service, back up its identity and data for forensics, and
 install with a fresh data directory (for example a new `--data-dir` path). Do
 not copy the old WAL into it. A validator may move state only through the
@@ -555,14 +577,14 @@ needed to diagnose a failed recovery.
 
 | Symptom | Safe check and action |
 |---|---|
-| `sudo authorization failed` | Install as the login user with `bash install.sh --version 0.8.29 --user-service`, or deliberately use `sudo bash install.sh --version 0.8.29 --system-service`. Do not mix the two scopes. |
+| `sudo authorization failed` | Install as the login user with `bash install.sh --version 0.8.32 --user-service`, or deliberately use `sudo bash install.sh --version 0.8.32 --system-service`. Do not mix the two scopes. |
 | `No systemd user manager is reachable` over SSH | Use the explicit system service command above, or install with `--no-service` and run the printed command under your own supervisor. `sudo loginctl enable-linger "$USER"` is an optional administrator decision for a user service that must start before login. |
 | Model file is unreadable | As the account that will run the node, use `test -r /absolute/path/to/model.gguf`. Move the model to a directory that account can traverse or correct only the specific file/directory ownership; do not make the model or identity world-writable. |
 | Port is already in use | On Linux inspect `ss -ltnp` for RPC and `ss -lunp` for P2P, then choose unused explicit values with `--port` and `--p2p-port`. Do not kill an unidentified process. |
 | Service starts but health is `degraded` | Read the matching user/system journal above, confirm peers and the selected genesis/checkpoint, and run `bash scripts/arc-diagnose.sh` from a reviewed checkout. `degraded` is not fixed by exposing RPC publicly or reusing an old WAL. |
 | Update says no existing installation | Run the updater from the same install scope and exact install directory recorded in `install.conf`. Installs created with `--no-service` or `--no-auto-update` intentionally have no retained `arc-installer`; download, verify, and rerun `install.sh` manually. |
 | Legacy adoption rejects a service or PID | Do not rename or weaken files to bypass the check. Confirm that the service is the unmodified v0.7 default, that both `arc-updater` units are present or absent together, that `node.pid` still names the live ARC process, and that `~/.arc` plus its ancestors are not symlinks or group/world writable. Stop and preserve an unrecognized custom layout for manual review. |
-| Installer reports an incomplete release or checksum/signature failure | Stop. Confirm the exact v0.8.29 release contains every required platform asset and signed manifest. Never fall back to a desktop package, a moving URL, or an unsigned older binary. |
+| Installer reports an incomplete release or checksum/signature failure | Stop. Confirm the exact v0.8.32 release contains every required platform asset and signed manifest. Never fall back to a desktop package, a moving URL, or an unsigned older binary. |
 
 For a support report, share the operating system/architecture, release version,
 service scope, redacted journal error, local `/health` response, and the output
@@ -604,7 +626,7 @@ Linux system service:
 sudo /var/lib/arc-chain/bin/arc-installer --update-only --install-dir /var/lib/arc-chain --system-service
 ```
 
-Those commands intentionally do not pin v0.8.29: update mode resolves the
+Those commands intentionally do not pin v0.8.32: update mode resolves the
 newest complete release and refuses any downgrade. When the resolved release
 matches the installed version, `--update-only` checks `worker-policy.conf`: if
 the policy revision, running installer SHA-256, configured mode, model path, and
@@ -628,10 +650,10 @@ a freshly downloaded and SHA-256-verified `install.sh`.
 Pinning is deterministic and never means “nearest available version”:
 
 ```bash
-bash install.sh --version 0.8.29
+bash install.sh --version 0.8.32
 ```
 
-If `v0.8.29` lacks any required asset or checksum, installation fails with the
+If `v0.8.32` lacks any required asset or checksum, installation fails with the
 missing filename. If a newer version is already installed, the command refuses
 to downgrade it.
 
@@ -644,7 +666,7 @@ the same release and the allowed-signers file from the protected source tag:
 - `arc-cli-windows-x86_64.exe`
 - `SHA256SUMS`
 - `SHA256SUMS.sig`
-- `release/arc-release-allowed-signers` from tag `v0.8.29`
+- `release/arc-release-allowed-signers` from tag `v0.8.32`
 
 Windows OpenSSH 8.1 or newer is required; `ssh -V` prints the installed
 version. First use that client to authenticate the exact manifest, then compare

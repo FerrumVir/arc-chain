@@ -1,14 +1,87 @@
 # Legacy v0.7 bridge
 
+## Candidate v0.7.16 (unpublished; pins v0.8.32)
+
+The next legacy bridge candidate in source is v0.7.16
+(`crates/arc-legacy-bridge/Cargo.toml` = `0.7.16`,
+`crates/arc-legacy-bridge/pins/active.json` pinning published v0.8.32).
+Candidate v0.7.16 is **not yet qualified, published, or GitHub's global
+`Latest`**. GitHub's global `Latest` remains published v0.7.15 (release ID
+`463811451`, 7 assets, published 30 Nov 2026), which still pins published
+v0.8.29 (`380d83ca34a433da9775ff427afc8311229a21d4`).
+
+Candidate v0.7.16 pins the published, immutable, owner-signed v0.8.32 modern
+node release (`72d09e128bda379d91c75d6d70980eba13d34bab`, GitHub release ID
+`465880401`, published `2026-12-02T06:02:29Z`, 30 immutable non-global `Latest`
+assets, `existing-recovered-chain-update-v1`, `SHA256SUMS` SHA-256
+`86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53`,
+`SHA256SUMS.sig` SHA-256
+`ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff`, Linux
+x86_64 `arc-node` SHA-256
+`0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`), its
+checked-in signed manifest fixtures under
+`crates/arc-legacy-bridge/fixtures/v0.8.32/SHA256SUMS{,.sig}`, and the
+Singapore `shard_worker` pins.
+
+In addition to preserving historical v0.7.14/v0.8.13 acceptance
+(`tests/legacy-bridge/previous-release.json`, headless scenario
+`previous-bridge`, and published canary `published-canary-linux`) and
+historical signed v0.8.29 unit-test fixtures
+(`crates/arc-legacy-bridge/fixtures/v0.8.29/SHA256SUMS{,.sig}` and
+`HISTORICAL_V0829_*` tests in `crates/arc-legacy-bridge/src/pins.rs`),
+candidate v0.7.16 adds direct v0.7.15 upgrade coverage:
+
+- Checked-in authentic fixture `tests/legacy-bridge/previous-release-v0715.json`
+  (`schema`: `arc.legacy-bridge.previous-release.v2`, `bridge_tag`: `v0.7.15`,
+  `node_tag`: `v0.8.29`, `node_commit`:
+  `380d83ca34a433da9775ff427afc8311229a21d4`) and scenario script
+  `tests/legacy-bridge/headless-v0715-upgrade-scenario.sh`.
+- Headless matrix scenario `previous-bridge-v0715` in
+  `tests/legacy-bridge/headless-v07-acceptance.sh` and
+  `.github/workflows/legacy-bridge.yml`
+  (`scenario: [fresh, previous-bridge, previous-bridge-v0715]`), proving direct
+  upgrade, rollback, and recovery from published v0.7.15 (v0.8.29) to the
+  candidate (v0.8.32) through the unmodified v0.7 daily updater.
+- A second read-only non-`Latest` published-asset canary job
+  `published-canary-v0715-linux` in `.github/workflows/legacy-bridge.yml`
+  alongside historical `published-canary-linux` (`previous-bridge`).
+
+None of v0.7.16's release gates have passed yet. Before promoting v0.7.16 to
+global `Latest`, all of the following must pass on the candidate commit and its
+exact non-`Latest` published release:
+
+1. Full native qualification in `.github/workflows/legacy-bridge.yml` (unit
+   tests, harness/scripts checks, Linux/Windows/opt-in macOS desktop
+   acceptance, and all three headless scenarios: `fresh`, historical
+   `previous-bridge` from v0.7.14, and direct `previous-bridge-v0715` from
+   v0.7.15).
+2. Signed-asset handoff (`legacy-bridge-release-assets.yml`) with
+   `desktop_tag=v0.8.32` and `"eligible_for_latest": true`.
+3. Initial non-`Latest` publication of `v0.7.16`.
+4. Passing **both** non-`Latest` published-asset canaries
+   (`published-canary-linux` from v0.7.14 and `published-canary-v0715-linux`
+   from v0.7.15) against the exact published Linux launcher without rebuilding
+   it.
+
+Modern v0.8.32 remains non-`Latest` (`existing-recovered-chain-update-v1`
+refuses legacy v0.7 migration in `install.sh`). Qualification runners are not
+independent operators, and bridge publication never establishes installed-node
+uptake, complete six-range community coverage, or 100 active operators.
+
 ## Published v0.7.15
 
-The published v0.7.15 bridge pins the immutable, owner-signed
+Published v0.7.15 (GitHub release ID `463811451`, 7 assets) remains GitHub's
+global `Latest` until candidate v0.7.16 completes native qualification,
+non-`Latest` publication, and both published-asset canaries. The published
+v0.7.15 bridge pins the immutable, owner-signed
 v0.8.29 node release at `380d83ca34a433da9775ff427afc8311229a21d4` and its
-matching desktop manifest. `crates/arc-legacy-bridge/pins/active.json` was
-regenerated from the published assets with
-`pin-release.py --tag v0.8.29 --write`. The authentic published `SHA256SUMS`
-and `SHA256SUMS.sig` unit-test fixtures and their Rust
-`include_bytes!`/assertion references bind that same release.
+matching desktop manifest. For v0.7.15, `crates/arc-legacy-bridge/pins/active.json`
+was regenerated from the published v0.8.29 assets with
+`pin-release.py --tag v0.8.29 --write`; the authentic published v0.8.29
+`SHA256SUMS` and `SHA256SUMS.sig` unit-test fixtures remain preserved under
+`crates/arc-legacy-bridge/fixtures/v0.8.29/` (`HISTORICAL_V0829_*` tests),
+while checked-in `pins/active.json` now targets unpublished candidate v0.7.16
+(v0.8.32) above.
 [v0.7.15](https://github.com/FerrumVir/arc-chain/releases/tag/v0.7.15)
 was published from merge `0f99b4651cb0a1d02245ee53eb83b59db9afc997` and promoted
 to global Latest on 30 Nov 2026. Its source tree matches the qualified
@@ -16,7 +89,8 @@ to global Latest on 30 Nov 2026. Its source tree matches the qualified
 [Native acceptance](https://github.com/FerrumVir/arc-chain/actions/runs/46483144826),
 the [signed handoff](https://github.com/FerrumVir/arc-chain/actions/runs/46483148204),
 and the [published-asset canary](https://github.com/FerrumVir/arc-chain/actions/runs/46490743797)
-passed before promotion. The canary consumed the published Linux launcher
+passed before promotion (those qualification links apply to published v0.7.15
+only and do not qualify candidate v0.7.16). The canary consumed the published Linux launcher
 without rebuilding it, and its saved compute opt-in reached production-model
 readiness in 27.027 seconds against the existing 30-second updater deadline.
 The Linux launcher SHA-256 is
@@ -131,16 +205,20 @@ The published-asset canary is a separate dispatch mode of
 and `expected_linux_sha256` to the qualified handoff digest, using that
 exact tag as the workflow ref. It verifies immutable release metadata, the
 checked-out tag and pins, every bridge checksum, the owner-signed node
-manifest and the launcher's exact bridge and embedded node versions. It
-then runs the existing `previous-bridge` headless acceptance against the
-downloaded Linux x86_64 launcher, with all six production IPs blocked and
-no source rebuild. The read-only job keeps its evidence separately and
-cannot promote Latest. This canary qualifies the published Linux launcher;
+manifest and the launcher's exact bridge and embedded node versions. For
+v0.7.15 it ran the `previous-bridge` headless acceptance (`published-canary-linux`);
+for candidate v0.7.16 onward the same dispatch runs **both**
+`published-canary-linux` (`previous-bridge` from v0.7.14) and
+`published-canary-v0715-linux` (`previous-bridge-v0715` from v0.7.15) against
+the downloaded Linux x86_64 launcher, with all six production IPs blocked and
+no source rebuild. The read-only jobs keep their evidence separately and
+cannot promote Latest. These canaries qualify the published Linux launcher;
 source-build desktop acceptance remains required for the other platforms.
 
 The remaining sections document the published v0.7.14 rollout and its older
 pins. Their release commands are historical, not instructions to republish
-an immutable release. The qualification links above apply to v0.7.15.
+an immutable release. The qualification links above apply to published v0.7.15
+only and do not qualify candidate v0.7.16.
 
 ## Published v0.7.14 design and historical rollout
 

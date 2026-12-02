@@ -22,7 +22,7 @@ privacy_safe="$(jq -er '.node_release.worker_names_privacy_safe | if type == "bo
 has_shard_pin="$(jq -er 'if .shard_worker == null then "false" elif (.shard_worker | type) == "object" then "true" else error("shard_worker pin must be object or null") end' "$pins")"
 scenario="${ARC_BRIDGE_ACCEPTANCE_SCENARIO:-fresh}"
 case "$scenario" in
-    fresh|previous-bridge) ;;
+    fresh|previous-bridge|previous-bridge-v0715) ;;
     *) printf 'Unknown bridge acceptance scenario: %s\n' "$scenario" >&2; exit 1 ;;
 esac
 updater_from_version=0.7.7
@@ -381,6 +381,13 @@ v07_pid="$(main_pid)"
 cp /etc/systemd/system/arc-node.service "$evidence/arc-node.service"
 seed="$(cat "$arc_dir/identity.seed")"
 [ -n "$seed" ] || fail "the v0.7 installer created no identity seed"
+
+if [ "$scenario" = previous-bridge-v0715 ]; then
+    # shellcheck source=/dev/null
+    source "$here/headless-v0715-upgrade-scenario.sh"
+    run_previous_bridge_v0715_scenario
+    exit 0
+fi
 
 if [ "$scenario" = previous-bridge ]; then
     log "Run the immutable previous bridge before qualifying an existing-install update"

@@ -414,13 +414,13 @@ mod tests {
     use super::*;
     use crate::manifest;
 
-    const FIXTURE_MANIFEST: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS");
-    const FIXTURE_SIGNATURE: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS.sig");
+    const FIXTURE_MANIFEST: &[u8] = include_bytes!("../fixtures/v0.8.32/SHA256SUMS");
+    const FIXTURE_SIGNATURE: &[u8] = include_bytes!("../fixtures/v0.8.32/SHA256SUMS.sig");
 
     #[test]
     fn embedded_pins_parse_and_validate() {
         let pins = Pins::embedded().unwrap();
-        assert_eq!(pins.node_release.tag, "v0.8.29");
+        assert_eq!(pins.node_release.tag, "v0.8.32");
         assert!(pins.node_release.worker_names_privacy_safe);
         assert_eq!(pins.community_rpc_origins.len(), 6);
     }
@@ -466,12 +466,12 @@ mod tests {
 
     #[test]
     fn pins_reject_tampering() {
-        let text = EMBEDDED_PINS.replace("\"v0.8.29\"", "\"v0.8.9\"");
+        let text = EMBEDDED_PINS.replace("\"v0.8.32\"", "\"v0.8.9\"");
         assert!(
             Pins::parse(&text).is_err(),
             "tag/version mismatch must fail"
         );
-        let text = EMBEDDED_PINS.replace("\"0.7.15\"", "\"0.7.x\"");
+        let text = EMBEDDED_PINS.replace("\"0.7.16\"", "\"0.7.x\"");
         assert!(
             Pins::parse(&text).is_err(),
             "non-strict bridge version must fail"
@@ -615,5 +615,98 @@ mod tests {
             .unwrap()
             .insert("unexpected".to_string(), serde_json::json!(true));
         assert!(Pins::parse(&pins_json_with_shard(extra)).is_err());
+    }
+
+    const HISTORICAL_V0829_MANIFEST: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS");
+    const HISTORICAL_V0829_SIGNATURE: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS.sig");
+    const HISTORICAL_V0715_FIXTURE: &str =
+        include_str!("../../../tests/legacy-bridge/previous-release-v0715.json");
+    const HISTORICAL_V0829_TAG: &str = "v0.8.29";
+    const HISTORICAL_V0829_COMMIT: &str = "380d83ca34a433da9775ff427afc8311229a21d4";
+    const HISTORICAL_RELEASE_SIGNER_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPs2NAiDRXit9EM96A2GdXZgRqvXtl0lvryEAEAEjQfY";
+
+    #[test]
+    fn historical_v0829_manifest_signature_and_v0715_fixture_remain_verified() {
+        let key = sshsig::parse_ed25519_public_key(HISTORICAL_RELEASE_SIGNER_KEY).unwrap();
+        let sig = std::str::from_utf8(HISTORICAL_V0829_SIGNATURE).unwrap();
+        sshsig::verify(sig, HISTORICAL_V0829_MANIFEST, SIGNER_NAMESPACE, &key).unwrap();
+
+        let parsed = manifest::parse(HISTORICAL_V0829_MANIFEST).unwrap();
+        assert_eq!(parsed.repository, REPOSITORY);
+        assert_eq!(parsed.tag, HISTORICAL_V0829_TAG);
+        assert_eq!(parsed.commit, HISTORICAL_V0829_COMMIT);
+
+        let manifest_text = std::str::from_utf8(HISTORICAL_V0829_MANIFEST).unwrap();
+        let header_lines: Vec<&str> = manifest_text.lines().take(4).collect();
+        assert_eq!(
+            header_lines,
+            [
+                manifest::SCHEMA_LINE,
+                "# repository=FerrumVir/arc-chain",
+                "# tag=v0.8.29",
+                "# commit=380d83ca34a433da9775ff427afc8311229a21d4",
+            ]
+        );
+
+        let fixture: serde_json::Value = serde_json::from_str(HISTORICAL_V0715_FIXTURE).unwrap();
+        assert_eq!(
+            fixture["schema"].as_str(),
+            Some("arc.legacy-bridge.previous-release.v2")
+        );
+        assert_eq!(fixture["bridge_tag"].as_str(), Some("v0.7.15"));
+        assert_eq!(fixture["node_tag"].as_str(), Some(HISTORICAL_V0829_TAG));
+        assert_eq!(
+            fixture["node_commit"].as_str(),
+            Some(HISTORICAL_V0829_COMMIT)
+        );
+        let bridge_assets = fixture["assets"].as_object().unwrap();
+        assert_eq!(bridge_assets.len(), Platform::ALL.len());
+        let node_assets = fixture["node_assets"].as_object().unwrap();
+        assert_eq!(node_assets.len(), Platform::ALL.len());
+        for platform in Platform::ALL {
+            let launcher = platform.legacy_launcher_asset();
+            assert!(bridge_assets.contains_key(launcher), "{launcher}");
+            let asset_name = platform.node_asset();
+            let expected = parsed.digests.get(asset_name).unwrap();
+            let actual = node_assets
+                .get(asset_name)
+                .and_then(|entry| entry.get("sha256"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap();
+            assert_eq!(actual, expected, "{asset_name}");
+        }
+    }
+
+    #[test]
+    fn historical_v0829_manifest_rejects_tampering_and_duplicates() {
+        let key = sshsig::parse_ed25519_public_key(HISTORICAL_RELEASE_SIGNER_KEY).unwrap();
+        let sig = std::str::from_utf8(HISTORICAL_V0829_SIGNATURE).unwrap();
+        let manifest = HISTORICAL_V0829_MANIFEST;
+
+        let mut tampered_manifest = manifest.to_vec();
+        let last_index = tampered_manifest.len() - 2;
+        tampered_manifest[last_index] ^= 0x01;
+        assert!(sshsig::verify(sig, &tampered_manifest, SIGNER_NAMESPACE, &key).is_err());
+
+        let tampered_sig = sig.replacen("rsfWQ8", "rsfWQ9", 1);
+        assert_ne!(tampered_sig, sig);
+        assert!(sshsig::verify(&tampered_sig, manifest, SIGNER_NAMESPACE, &key).is_err());
+        assert!(sshsig::verify("", manifest, SIGNER_NAMESPACE, &key).is_err());
+        assert!(sshsig::verify(sig, manifest, "file", &key).is_err());
+
+        let mut wrong_key = key;
+        wrong_key[0] ^= 0x01;
+        assert!(sshsig::verify(sig, manifest, SIGNER_NAMESPACE, &wrong_key).is_err());
+
+        let text = std::str::from_utf8(manifest).unwrap();
+        let duplicated = format!(
+            "{text}b71ffb1c81d000a9ff0b78adb315dea290f447a9110f2fc68b5d243b829abf2f  arc-node-linux-x86_64\n"
+        );
+        assert!(manifest::parse(duplicated.as_bytes()).is_err());
+        let malformed = format!(
+            "{text}b71ffb1c81d000a9ff0b78adb315dea290f447a9110f2fc68b5d243b829abf2f arc-node-linux-x86_64\n"
+        );
+        assert!(manifest::parse(malformed.as_bytes()).is_err());
     }
 }

@@ -38,29 +38,48 @@ DESKTOP_DISTRIBUTION="$REPO_ROOT/desktop/DISTRIBUTION.md"
 DESKTOP_GAPS="$REPO_ROOT/desktop/PRODUCTION_GAPS.md"
 CLAUDE_GUIDE="$REPO_ROOT/CLAUDE.md"
 RELEASE_WORKFLOW="$REPO_ROOT/.github/workflows/release.yml"
-CANDIDATE_VERSION=0.8.32
-CANDIDATE_SNAPSHOT_DATE=2026-12-01
-PUBLISHED_VERSION=0.8.29
-PUBLISHED_LEGACY_BRIDGE_VERSION=0.7.15
-UNPUBLISHED_LEGACY_BRIDGE_VERSION=0.7.16
+LEGACY_BRIDGE_GUIDE="$REPO_ROOT/docs/LEGACY-BRIDGE.md"
+LEGACY_BRIDGE_WORKFLOW="$REPO_ROOT/.github/workflows/legacy-bridge.yml"
+LEGACY_BRIDGE_PINS="$REPO_ROOT/crates/arc-legacy-bridge/pins/active.json"
+LEGACY_BRIDGE_V0715_FIXTURE="$REPO_ROOT/tests/legacy-bridge/previous-release-v0715.json"
+LEGACY_BRIDGE_V0715_SCENARIO="$REPO_ROOT/tests/legacy-bridge/headless-v0715-upgrade-scenario.sh"
+PUBLISHED_VERSION=0.8.32
+PUBLISHED_DATE=2026-12-02
+PUBLISHED_TIMESTAMP=2026-12-02T06:02:29Z
+PUBLISHED_COMMIT=72d09e128bda379d91c75d6d70980eba13d34bab
+PUBLISHED_BINARY_SHA256=0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3
+PUBLISHED_PREFLIGHT_RUN=46758791889/1
+PUBLISHED_HANDOFF_RUN=46809049738/1
+PUBLISHED_HANDOFF_ARTIFACT=15570247819
+PUBLISHED_HANDOFF_DIGEST=sha256:5f767ba0027af1d5ddd845f05ca5b708aa9c276fcbc27901b0da24fd49ec4d34
+PUBLISHED_RELEASE_RUN=46809556914/1
+PUBLISHED_EXPECTED_TAG_PUSH_FAIL_RUN=46809525551
+PUBLISHED_RELEASE_ID=465880401
+PUBLISHED_MANIFEST_SHA256=86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53
+PUBLISHED_MANIFEST_SIG_SHA256=ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff
+PUBLISHED_ATTESTATION_SHA256=093daf086cd600ed5afedd909a9c4164980341718256cdd2862be10210e54d0b
 PUBLISHED_INSTALLER_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
-PUBLISHED_RELEASE_PROFILE=desktop-update-existing-validators-v1
-PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION=0.8.26
+PUBLISHED_RELEASE_PROFILE=existing-recovered-chain-update-v1
+PRIOR_PUBLISHED_VERSION=0.8.29
+PRIOR_PUBLISHED_COMMIT=380d83ca34a433da9775ff427afc8311229a21d4
+PRIOR_PUBLISHED_RELEASE_PROFILE=desktop-update-existing-validators-v1
+HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION=0.8.26
+HISTORICAL_PREPARATION_SNAPSHOT_DATE=2026-12-01
+PUBLISHED_LEGACY_BRIDGE_VERSION=0.7.15
+PUBLISHED_LEGACY_BRIDGE_RELEASE_ID=463811451
+CANDIDATE_LEGACY_BRIDGE_VERSION=0.7.16
 PRIOR_UNPUBLISHED_TAG_VERSION=0.8.30
 PRIOR_UNPUBLISHED_TAG_COMMIT=d7752d719dc4c4678ffc6b39f3c46adb23c352be
 PRIOR_BLOCKED_PUBLICATION_RUN=46677060581
 PRIOR_BLOCKED_PUBLICATION_ADVISORY=GHSA-ghv9-86vm-4v8m
-DEPLOYED_VALIDATOR_VERSION=0.8.31
-DEPLOYED_VALIDATOR_COMMIT=08b2a272e130c4c96ee00332c6e797e74dca21c0
-DEPLOYED_VALIDATOR_BINARY_SHA256=62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9
-DEPLOYED_VALIDATOR_PREFLIGHT_RUN=46690258921/1
-DEPLOYED_VALIDATOR_QUORUM_RUN=46745228108/1
-DEPLOYED_VALIDATOR_HANDOFF_ARTIFACT=15537759924
-BLOCKED_PUBLICATION_RUN=46745638867/1
-BLOCKED_PUBLICATION_JOB=142994948004
-BLOCKED_PUBLICATION_HIGH_ADVISORY=GHSA-cf2h-pxjq-68xw
-BLOCKED_PUBLICATION_MODERATE_ADVISORY=GHSA-c859-jr93-m5j4
-EXPECTED_TAG_PUSH_FAIL_RUN=46745623678
+HISTORICAL_UNPUBLISHED_V0831_VERSION=0.8.31
+HISTORICAL_UNPUBLISHED_V0831_COMMIT=08b2a272e130c4c96ee00332c6e797e74dca21c0
+HISTORICAL_UNPUBLISHED_V0831_BINARY_SHA256=62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9
+HISTORICAL_BLOCKED_PUBLICATION_RUN=46745638867/1
+HISTORICAL_BLOCKED_PUBLICATION_JOB=142994948004
+HISTORICAL_BLOCKED_PUBLICATION_HIGH_ADVISORY=GHSA-cf2h-pxjq-68xw
+HISTORICAL_BLOCKED_PUBLICATION_MODERATE_ADVISORY=GHSA-c859-jr93-m5j4
+HISTORICAL_EXPECTED_TAG_PUSH_FAIL_RUN=46745623678
 
 require_literal() {
     local file="$1" literal="$2" message="$3"
@@ -82,21 +101,166 @@ require_normalized_literal() {
     }
 }
 
+require_normalized_text_literal() {
+    local text="$1" literal="$2" message="$3"
+    printf '%s\n' "$text" | normalize_markdown_prose | grep -Fq -- "$literal" || {
+        printf '%s: %s\n' "$message" "$literal"
+        return 1
+    }
+}
+
 first_literal_line() {
     local file="$1" literal="$2"
     grep -nF -- "$literal" "$file" | head -n 1 | cut -d: -f1
 }
 
+extract_changelog_current_section() {
+    local file="$1"
+    awk -v stop="## v$PUBLISHED_VERSION - Release-preparation snapshot ($HISTORICAL_PREPARATION_SNAPSHOT_DATE)" '
+        $0 == stop { exit }
+        { print }
+    ' "$file"
+}
+
 published_legacy_bridge_status_is_consistent() {
-    require_literal "$REPO_ROOT/docs/LEGACY-BRIDGE.md" "## Published v$PUBLISHED_LEGACY_BRIDGE_VERSION" \
-        'legacy bridge guide must identify the qualified published bridge' || return 1
-    require_literal "$REPO_ROOT/AGENTS.md" "The separate legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION was published" \
-        'agent guide must identify the qualified published bridge' || return 1
-    if tr -s '[:space:]' ' ' < "$REPO_ROOT/AGENTS.md" \
-        | grep -E 'unpublished automatic-activation candidate|bridge candidate is unpublished' >/dev/null; then
-        printf 'Update the agent guide after bridge publication; remove stale unpublished activation claims.\n'
+    local candidate_line published_line literal fixture_file
+    require_literal "$LEGACY_BRIDGE_GUIDE" "## Candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION (unpublished; pins v$PUBLISHED_VERSION)" \
+        'legacy bridge guide must place the unpublished v0.7.16 candidate heading above published v0.7.15' || return 1
+    require_literal "$LEGACY_BRIDGE_GUIDE" "## Published v$PUBLISHED_LEGACY_BRIDGE_VERSION" \
+        'legacy bridge guide must preserve the qualified published global Latest v0.7.15 bridge' || return 1
+    candidate_line="$(first_literal_line "$LEGACY_BRIDGE_GUIDE" "## Candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION (unpublished; pins v$PUBLISHED_VERSION)")"
+    published_line="$(first_literal_line "$LEGACY_BRIDGE_GUIDE" "## Published v$PUBLISHED_LEGACY_BRIDGE_VERSION")"
+    if [ -z "$candidate_line" ] || [ -z "$published_line" ] || [ "$candidate_line" -ge "$published_line" ]; then
+        printf 'legacy bridge guide must place candidate v%s ahead of published v%s\n' \
+            "$CANDIDATE_LEGACY_BRIDGE_VERSION" "$PUBLISHED_LEGACY_BRIDGE_VERSION"
         return 1
     fi
+    for literal in \
+        "Candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION is **not yet qualified, published, or GitHub's global \`Latest\`**." \
+        "GitHub's global \`Latest\` remains published v$PUBLISHED_LEGACY_BRIDGE_VERSION (release ID \`$PUBLISHED_LEGACY_BRIDGE_RELEASE_ID\`, 7 assets" \
+        "still pins published v$PRIOR_PUBLISHED_VERSION" \
+        "$PUBLISHED_COMMIT" \
+        "$PUBLISHED_RELEASE_ID" \
+        "$PUBLISHED_MANIFEST_SHA256" \
+        "$PUBLISHED_MANIFEST_SIG_SHA256" \
+        "$PUBLISHED_BINARY_SHA256" \
+        'tests/legacy-bridge/previous-release-v0715.json' \
+        'arc.legacy-bridge.previous-release.v2' \
+        'tests/legacy-bridge/headless-v0715-upgrade-scenario.sh' \
+        'previous-bridge-v0715' \
+        'published-canary-v0715-linux' \
+        'published-canary-linux' \
+        'crates/arc-legacy-bridge/fixtures/v0.8.29/' \
+        'HISTORICAL_V0829_*' \
+        "None of v$CANDIDATE_LEGACY_BRIDGE_VERSION's release gates have passed yet." \
+        "apply to published v$PUBLISHED_LEGACY_BRIDGE_VERSION only and do not qualify candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION"
+    do
+        require_normalized_literal "$LEGACY_BRIDGE_GUIDE" "$literal" \
+            'legacy bridge guide omits a required candidate v0.7.16 or published v0.7.15 boundary' || return 1
+    done
+
+    require_literal "$REPO_ROOT/AGENTS.md" "The separate legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION was published" \
+        'agent guide must identify the qualified published bridge' || return 1
+    for literal in \
+        "remains GitHub's global Latest and still pins the immutable, owner-signed v$PRIOR_PUBLISHED_VERSION node release" \
+        "The next legacy bridge candidate checked in on this branch is v$CANDIDATE_LEGACY_BRIDGE_VERSION" \
+        "Candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION is not yet qualified, published, or global Latest" \
+        'previous-bridge-v0715' \
+        'published-canary-v0715-linux' \
+        'published-canary-linux' \
+        'HISTORICAL_V0829_*' \
+        "apply only to published v$PUBLISHED_LEGACY_BRIDGE_VERSION and do not qualify candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION"
+    do
+        require_normalized_literal "$REPO_ROOT/AGENTS.md" "$literal" \
+            'agent guide omits a required legacy bridge candidate or published boundary' || return 1
+    done
+    if tr -s '[:space:]' ' ' < "$REPO_ROOT/AGENTS.md" \
+        | grep -E "unpublished automatic-activation candidate|v$PUBLISHED_LEGACY_BRIDGE_VERSION (legacy bridge |bridge )?(is|remains) (still )?(not published|unpublished)|unpublished (legacy bridge |bridge )?v$PUBLISHED_LEGACY_BRIDGE_VERSION" >/dev/null; then
+        printf 'Update the agent guide after bridge publication; remove stale unpublished v%s claims.\n' \
+            "$PUBLISHED_LEGACY_BRIDGE_VERSION"
+        return 1
+    fi
+
+    test -f "$LEGACY_BRIDGE_PINS" || {
+        printf 'legacy bridge active pins file is missing: %s\n' "$LEGACY_BRIDGE_PINS"
+        return 1
+    }
+    test -f "$LEGACY_BRIDGE_V0715_FIXTURE" || {
+        printf 'legacy bridge direct v0.7.15 fixture is missing: %s\n' "$LEGACY_BRIDGE_V0715_FIXTURE"
+        return 1
+    }
+    test -f "$LEGACY_BRIDGE_V0715_SCENARIO" || {
+        printf 'legacy bridge direct v0.7.15 upgrade scenario is missing: %s\n' "$LEGACY_BRIDGE_V0715_SCENARIO"
+        return 1
+    }
+    for fixture_file in \
+        "$REPO_ROOT/crates/arc-legacy-bridge/fixtures/v$PUBLISHED_VERSION/SHA256SUMS" \
+        "$REPO_ROOT/crates/arc-legacy-bridge/fixtures/v$PUBLISHED_VERSION/SHA256SUMS.sig" \
+        "$REPO_ROOT/crates/arc-legacy-bridge/fixtures/v$PRIOR_PUBLISHED_VERSION/SHA256SUMS" \
+        "$REPO_ROOT/crates/arc-legacy-bridge/fixtures/v$PRIOR_PUBLISHED_VERSION/SHA256SUMS.sig"
+    do
+        test -f "$fixture_file" || {
+            printf 'required legacy bridge signed manifest fixture is missing: %s\n' "$fixture_file"
+            return 1
+        }
+    done
+    python3 - \
+        "$LEGACY_BRIDGE_PINS" \
+        "$LEGACY_BRIDGE_V0715_FIXTURE" \
+        "$CANDIDATE_LEGACY_BRIDGE_VERSION" \
+        "$PUBLISHED_VERSION" \
+        "$PUBLISHED_COMMIT" \
+        "$PUBLISHED_MANIFEST_SHA256" \
+        "$PUBLISHED_MANIFEST_SIG_SHA256" \
+        "$PUBLISHED_BINARY_SHA256" \
+        "$PUBLISHED_LEGACY_BRIDGE_VERSION" \
+        "$PRIOR_PUBLISHED_VERSION" \
+        "$PRIOR_PUBLISHED_COMMIT" <<'PY' || return 1
+import json
+import pathlib
+import sys
+
+(
+    pins_path,
+    fixture_path,
+    cand_bridge,
+    pub_modern,
+    pub_commit,
+    pub_manifest_sha,
+    pub_sig_sha,
+    pub_linux_sha,
+    pub_bridge,
+    prior_modern,
+    prior_commit,
+) = sys.argv[1:]
+
+pins = json.loads(pathlib.Path(pins_path).read_text(encoding="utf-8"))
+assert pins["schema"] == "arc.legacy-bridge.pins.v1", pins["schema"]
+assert pins["bridge_version"] == cand_bridge, pins["bridge_version"]
+rel = pins["node_release"]
+assert rel["version"] == pub_modern, rel["version"]
+assert rel["tag"] == f"v{pub_modern}", rel["tag"]
+assert rel["commit"] == pub_commit, rel["commit"]
+assert rel["manifest"]["sha256"] == pub_manifest_sha, rel["manifest"]
+assert rel["manifest_signature"]["sha256"] == pub_sig_sha, rel["manifest_signature"]
+assert rel["assets"]["arc-node-linux-x86_64"]["sha256"] == pub_linux_sha, rel["assets"]["arc-node-linux-x86_64"]
+
+fixture = json.loads(pathlib.Path(fixture_path).read_text(encoding="utf-8"))
+assert fixture["schema"] == "arc.legacy-bridge.previous-release.v2", fixture["schema"]
+assert fixture["bridge_tag"] == f"v{pub_bridge}", fixture["bridge_tag"]
+assert fixture["node_tag"] == f"v{prior_modern}", fixture["node_tag"]
+assert fixture["node_commit"] == prior_commit, fixture["node_commit"]
+PY
+    for literal in \
+        'scenario: [fresh, previous-bridge, previous-bridge-v0715]' \
+        'published-canary-linux:' \
+        'published-canary-v0715-linux:' \
+        'ARC_BRIDGE_ACCEPTANCE_SCENARIO: previous-bridge' \
+        'ARC_BRIDGE_ACCEPTANCE_SCENARIO: previous-bridge-v0715'
+    do
+        require_literal "$LEGACY_BRIDGE_WORKFLOW" "$literal" \
+            'legacy bridge workflow omits required dual historical/direct v0.7.15 acceptance or canary job' || return 1
+    done
 }
 
 contains_hardware_evidence_boundary() {
@@ -133,16 +297,18 @@ hardware_evidence_boundary_rejects_unsupported_claims() {
     done
 }
 
-contains_stale_live_validator_baseline_claim() {
+contains_stale_current_status_claim() {
     python3 -c '
 import re, sys
 
 baseline = re.escape(sys.argv[1])
-prior_deployed = re.escape(sys.argv[2])
-published = re.escape(sys.argv[3])
-deployed = re.escape(sys.argv[4])
-stale_live = f"(?:{baseline}|{prior_deployed})"
-stale_candidate = f"(?:{published}|{prior_deployed}|{deployed})"
+prior_pub = re.escape(sys.argv[2])
+unpub30 = re.escape(sys.argv[3])
+unpub31 = re.escape(sys.argv[4])
+pub = re.escape(sys.argv[5])
+cand_bridge = re.escape(sys.argv[6])
+stale_live = f"(?:{baseline}|{prior_pub}|{unpub30}|{unpub31})"
+stale_cand = f"(?:{prior_pub}|{unpub30}|{unpub31}|{pub})"
 lines = [re.sub(r"^(?:\s*>\s?)+", "", line) for line in sys.stdin.read().splitlines()]
 text = re.sub(r"\s+", " ", " ".join(lines)).strip()
 patterns = [
@@ -151,74 +317,122 @@ patterns = [
     rf"(?<!\bno )\blive validators (?:are |still )?(?:on|run|running) (?:deployed-but-unpublished )?v?{stale_live}\b",
     rf"\bcurrent (?:live )?(?:validator )?fleet (?:is |runs |remains )?v?{stale_live}\b",
     rf"\bkeeps the actual validator baseline at v?{stale_live}\b",
-    rf"\bdated live validator deployment at v?{prior_deployed}\b",
-    rf"\bchecked-in candidate is v?{stale_candidate}\b",
+    rf"\b(?:dated|current) live validator deployment at v?{stale_live}\b",
+    rf"(?<!\bno )\bv?{stale_live}\s+is\s+(?:still\s+)?deployed\s+on\s+the\s+(?:six\s+)?(?:live\s+)?validators\b",
+    rf"\bchecked-in candidate is v?{stale_cand}\b",
+    rf"\bv?{prior_pub}\s+(?:remains|is)\s+the\s+(?:current|latest)\s+published\s+(?:modern\s+)?release\b",
+    rf"\blatest\s+published\s+modern\s+release\s+(?:is|remains)\s+v?{prior_pub}\b",
+    rf"\bpublished\s+(?:modern\s+)?(?:release|update)(?::\*{{0,2}}\s*|\*{{0,2}}:\s*|\s+(?:is|remains)\s+)v?{prior_pub}\b",
+    rf"\bkeep\s+(?:install\s+commands|desktop\s+downloads)\s+pinned\s+to\s+(?:published\s+)?v?{prior_pub}\b",
+    rf"\b(?:candidate\s+)?v?{pub}\s+(?:is|remains)\s+(?:still\s+)?(?:not\s+published|unpublished|unsigned|undeployed)\b",
+    rf"\bno\s+v?{pub}\s+release\s+(?:was|has\s+been)\s+published\b",
+    rf"\blegacy\s+bridge\s+v?{cand_bridge}\s+has\s+not\s+been\s+repinned\b",
+    rf"raw\.githubusercontent\.com/FerrumVir/arc-chain/v{prior_pub}/install\.sh",
+    rf"releases/(?:tag|download)/v{prior_pub}\b",
+    rf"(?<!\S)--version\s+{prior_pub}\b",
+    rf"##\s+v{prior_pub}\s+release status",
+    r"two ready partial workers|five eligible whole workers, and one relay|1796158474\.6879742|8 registered identities \(5 eligible whole workers|1 ready partial worker covering only range",
 ]
 sys.exit(0 if any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns) else 1)
-' "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" "$PRIOR_UNPUBLISHED_TAG_VERSION" "$PUBLISHED_VERSION" "$DEPLOYED_VALIDATOR_VERSION"
+' \
+        "$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION" \
+        "$PRIOR_PUBLISHED_VERSION" \
+        "$PRIOR_UNPUBLISHED_TAG_VERSION" \
+        "$HISTORICAL_UNPUBLISHED_V0831_VERSION" \
+        "$PUBLISHED_VERSION" \
+        "$CANDIDATE_LEGACY_BRIDGE_VERSION"
 }
 
 contains_unpublished_release_conflation() {
     python3 -c '
 import re, sys
 
-prior_unpublished = re.escape(sys.argv[1])
-deployed = re.escape(sys.argv[2])
-candidate = re.escape(sys.argv[3])
-bridge = re.escape(sys.argv[4])
-unpublished_bridge = re.escape(sys.argv[5])
-unpub = f"(?:{prior_unpublished}|{deployed}|{candidate})"
+unpub30 = re.escape(sys.argv[1])
+unpub31 = re.escape(sys.argv[2])
+pub = re.escape(sys.argv[3])
+pub_bridge = re.escape(sys.argv[4])
+cand_bridge = re.escape(sys.argv[5])
+pub_profile = re.escape(sys.argv[6])
+unpub_modern = f"(?:{unpub30}|{unpub31})"
+not_pinned_by_pub_bridge = f"(?:{unpub30}|{unpub31}|{pub})"
 lines = [re.sub(r"^(?:\s*>\s?)+", "", line) for line in sys.stdin.read().splitlines()]
 text = re.sub(r"\s+", " ", " ".join(lines)).strip()
 patterns = [
-    rf"raw\.githubusercontent\.com/FerrumVir/arc-chain/v{unpub}/install\.sh",
-    rf"releases/(?:tag|download)/v{unpub}\b",
-    rf"(?<!\S)--version\s+{unpub}\b",
-    rf"##\s+v{unpub}\s+release status",
-    rf"(?<!\bnot )(?<!\bnever )\b(?:published|released)\s+v?{unpub}\b",
-    rf"(?<!\bnot )\bpublished\s+(?:modern\s+)?(?:release|update)[:*\s]+(?:is\s+|remains\s+)?v?{unpub}\b",
-    rf"(?<!\bno )(?<!\bnot )(?<!\bnever )\bv?{unpub}\s+(?:release\s+)?(?:is|was)\s+(?:the\s+)?(?:(?:current|latest)\s+)?(?:published|released)\b",
-    rf"(?<!\bno )\bv?{unpub}\s+has\s+been\s+(?:published|released)\b",
-    rf"\bv?{unpub}\s+ships\s+under\b",
-    rf"\blegacy\s+bridge\s+v?{bridge}\s+(?:now\s+|still\s+)?pins\s+v?{unpub}\b",
-    rf"(?<!\bnot )(?<!\bnever )\b(?:published|released)\s+(?:legacy\s+bridge\s+)?v?{unpublished_bridge}\b",
-    rf"(?<!\bno )(?<!\bnot )(?<!\bnever )\bv?{unpublished_bridge}\s+(?:legacy\s+bridge\s+|bridge\s+)?(?:is|was|has\s+been)\s+(?:the\s+)?(?:(?:current|latest)\s+)?(?:published|released|promoted)\b",
-    rf"\blegacy\s+bridge\s+v?{unpublished_bridge}\s+(?:now\s+|still\s+)?pins\b",
-    rf"(?<!\bno )\bv?{candidate}\s+(?:is|was)\s+deployed\b",
-    rf"(?<!\bnot )(?<!\bnever )\bdeployed\s+v?{candidate}\b",
+    rf"raw\.githubusercontent\.com/FerrumVir/arc-chain/v{unpub_modern}/install\.sh",
+    rf"releases/(?:tag|download)/v{unpub_modern}\b",
+    rf"(?<!\S)--version\s+{unpub_modern}\b",
+    rf"##\s+v{unpub_modern}\s+release status",
+    rf"(?<!\bnot )(?<!\bnever )\b(?:published|released)\s+v?{unpub_modern}\b",
+    rf"(?<!\bnot )\bpublished\s+(?:modern\s+)?(?:release|update)(?::\*{{0,2}}\s*|\*{{0,2}}:\s*|\s+(?:is|remains)\s+)v?{unpub_modern}\b",
+    rf"(?<!\bno )(?<!\bnot )(?<!\bnever )\bv?{unpub_modern}\s+(?:release\s+)?(?:is|was)\s+(?:the\s+)?(?:(?:current|latest)\s+)?(?:published|released)\b",
+    rf"(?<!\bno )\bv?{unpub_modern}\s+has\s+been\s+(?:published|released)\b",
+    rf"\bv?{unpub_modern}\s+ships\s+under\b",
+    rf"\b(?:legacy\s+bridge\s+)?v?{pub_bridge}\s+(?:now\s+|still\s+|already\s+)?pins\s+(?:published\s+)?v?{not_pinned_by_pub_bridge}\b",
+    rf"releases/(?:tag|download)/v{cand_bridge}\b",
+    rf"##\s+Published\s+v{cand_bridge}\b",
+    rf"(?<!\bnot )(?<!\bnever )\b(?:published|released|qualified|promoted)\s+(?:legacy\s+bridge\s+|bridge\s+)?v?{cand_bridge}\b",
+    rf"(?<!\bno )(?<!\bnot )(?<!\bnever )\b(?:legacy\s+bridge\s+|bridge\s+|candidate\s+)?v?{cand_bridge}\s+(?:legacy\s+bridge\s+|bridge\s+|candidate\s+)?(?:is|was|has\s+been)\s+(?:now\s+)?(?:the\s+)?(?:(?:current|global|new)\s+)?`?(?:published|released|qualified|promoted|latest)`?\b",
+    rf"\bglobal\s+`?latest`?\s+(?:is|became|moved\s+to)\s+(?:legacy\s+bridge\s+)?v?{cand_bridge}\b",
+    rf"\bv?{cand_bridge}\s+(?:passed|completed)\s+(?:native\s+qualification|published(?:-asset)?\s+canar(?:y|ies)|both\s+(?:published\s+)?canaries)\b",
+    rf"(?<!\bnot )(?<!\bnever )\bv?{pub}\s+(?:is|was)\s+(?:marked|promoted\s+to)\s+(?:github\x27s\s+)?(?:global\s+)?`?latest`?\b",
+    rf"\b(?:v?{pub}|{pub_profile})\s+(?:authorizes|enables|permits)\s+legacy\s+v?0\.7\s+migration\b",
+    r"(?<!\bno )(?<!\bnot )(?<!\bnever )(?<!\bwithout )\b(?:proves|establishes|demonstrates|confirms|reaches|reached)\s+(?:complete\s+six-range\s+community\s+coverage|100\s+(?:active|online|independent)\s+operators|live\s+fleet\s+(?:adoption|uptake))\b",
+    r"\b(?:complete|full)\s+six-range\s+community\s+(?:pipeline|coverage)\s+(?:is|was)\s+(?:live|active|ready|achieved)\b",
+    r"\b100\s+(?:active|online|independent)\s+operators\s+(?:are|were)\s+(?:online|active|connected|proven)\b",
 ]
 sys.exit(0 if any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns) else 1)
-' "$PRIOR_UNPUBLISHED_TAG_VERSION" "$DEPLOYED_VALIDATOR_VERSION" "$CANDIDATE_VERSION" "$PUBLISHED_LEGACY_BRIDGE_VERSION" "$UNPUBLISHED_LEGACY_BRIDGE_VERSION"
+' \
+        "$PRIOR_UNPUBLISHED_TAG_VERSION" \
+        "$HISTORICAL_UNPUBLISHED_V0831_VERSION" \
+        "$PUBLISHED_VERSION" \
+        "$PUBLISHED_LEGACY_BRIDGE_VERSION" \
+        "$CANDIDATE_LEGACY_BRIDGE_VERSION" \
+        "$PUBLISHED_RELEASE_PROFILE"
 }
 
 release_status_guards_reject_stale_and_conflated_claims() {
     local text
     for text in \
-        "v$PUBLISHED_VERSION ships while validators remain on\n  v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION." \
-        "> Live validators still\n> run v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION." \
-        "The current live validator fleet is v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION." \
+        "v$PRIOR_PUBLISHED_VERSION ships while validators remain on\n  v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION." \
+        "> Live validators still\n> run v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION." \
+        "The current live validator fleet is v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION." \
         "All six live validators remain on\n  v$PRIOR_UNPUBLISHED_TAG_VERSION." \
-        "> As of $CANDIDATE_SNAPSHOT_DATE, all six live validators run\n> deployed-but-unpublished v$PRIOR_UNPUBLISHED_TAG_VERSION." \
-        "The current live validator fleet is v$PRIOR_UNPUBLISHED_TAG_VERSION." \
-        "The dated live validator deployment at v$PRIOR_UNPUBLISHED_TAG_VERSION remains current." \
-        "The checked-in candidate is $PUBLISHED_VERSION; the published release is $PUBLISHED_VERSION." \
-        "The checked-in candidate is $PRIOR_UNPUBLISHED_TAG_VERSION." \
-        "The checked-in candidate is $DEPLOYED_VALIDATOR_VERSION (unpublished and undeployed)."
+        "> As of $PUBLISHED_DATE, all six live validators run\n> deployed-but-unpublished v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
+        "The current live validator fleet is v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
+        "v$HISTORICAL_UNPUBLISHED_V0831_VERSION is deployed on the live validators." \
+        "The dated live validator deployment at v$HISTORICAL_UNPUBLISHED_V0831_VERSION remains current." \
+        "The checked-in candidate is $PUBLISHED_VERSION (unpublished and undeployed)." \
+        "v$PRIOR_PUBLISHED_VERSION remains the latest published modern release." \
+        "The latest published modern release is v$PRIOR_PUBLISHED_VERSION." \
+        "**Published update:** v$PRIOR_PUBLISHED_VERSION ships under $PRIOR_PUBLISHED_RELEASE_PROFILE." \
+        "Published update: v$PRIOR_PUBLISHED_VERSION." \
+        "**Published update**: v$PRIOR_PUBLISHED_VERSION." \
+        "*Published release:* v$PRIOR_PUBLISHED_VERSION." \
+        "Keep install commands pinned to published v$PRIOR_PUBLISHED_VERSION." \
+        "Candidate v$PUBLISHED_VERSION is not published, signed, or deployed." \
+        "No v$PUBLISHED_VERSION release was published." \
+        "Legacy bridge v$CANDIDATE_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published." \
+        "https://raw.githubusercontent.com/FerrumVir/arc-chain/v$PRIOR_PUBLISHED_VERSION/install.sh" \
+        "https://github.com/FerrumVir/arc-chain/releases/tag/v$PRIOR_PUBLISHED_VERSION" \
+        "bash install.sh --version $PRIOR_PUBLISHED_VERSION" \
+        "## v$PRIOR_PUBLISHED_VERSION release status and quickstart" \
+        "As observed on 2026-12-01 (timestamp 1796158474.6879742 UTC), live community inventory is 8 registered identities (5 eligible whole workers, 1 ready partial worker covering only range [0,6))." \
+        "Live community inventory has two ready partial workers."
     do
-        printf '%b\n' "$text" | contains_stale_live_validator_baseline_claim || {
-            printf 'Stale live-validator baseline guard failed to catch: %s\n' "$text"
+        printf '%b\n' "$text" | contains_stale_current_status_claim || {
+            printf 'Stale current-status guard failed to catch: %s\n' "$text"
             return 1
         }
     done
     for text in \
-        "v$PUBLISHED_VERSION shipped under $PUBLISHED_RELEASE_PROFILE against an attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication." \
-        "All six live validators upgraded to v$DEPLOYED_VALIDATOR_VERSION, so live validators no longer run v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION or v$PRIOR_UNPUBLISHED_TAG_VERSION." \
-        "All six live validators run deployed-but-unpublished v$DEPLOYED_VALIDATOR_VERSION." \
-        "The checked-in candidate is $CANDIDATE_VERSION (unpublished and undeployed)." \
-        "## v$DEPLOYED_VALIDATOR_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)\n> **Candidate note:** This entry records the v$DEPLOYED_VALIDATOR_VERSION release-preparation snapshot. It does not claim publication, deployment, six-range community coverage, or 100 active operators.\nAs observed on 1 December 2026, all six validators completed the qualified v$PRIOR_UNPUBLISHED_TAG_VERSION rollout and independent finality checks."
+        "v$PUBLISHED_VERSION is the latest published modern release under $PUBLISHED_RELEASE_PROFILE, and all six live production validators upgraded and independently finalized on exact v$PUBLISHED_VERSION, so live validators no longer run v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION, v$PRIOR_UNPUBLISHED_TAG_VERSION, or v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
+        "GitHub's global Latest remains legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION, which still pins published v$PRIOR_PUBLISHED_VERSION (historical $PRIOR_PUBLISHED_RELEASE_PROFILE profile against an attested validator baseline of v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION at publication)." \
+        "Next legacy bridge candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION pins published v$PUBLISHED_VERSION in source and is not yet qualified, published, or global Latest." \
+        "Observer installs enforce release >= $PRIOR_PUBLISHED_VERSION and pin-release.py --tag v$PRIOR_PUBLISHED_VERSION --write was used for v$PUBLISHED_LEGACY_BRIDGE_VERSION." \
+        "As observed on $PUBLISHED_DATE (05:48-05:49 UTC), live community inventory is 6 registered worker identities (4 eligible whole workers and 2 ready partial workers covering [0,6) and [6,12), with 4 ranges missing)."
     do
-        if printf '%b\n' "$text" | contains_stale_live_validator_baseline_claim; then
-            printf 'Stale live-validator baseline guard falsely rejected honest prose: %s\n' "$text"
+        if printf '%b\n' "$text" | contains_stale_current_status_claim; then
+            printf 'Stale current-status guard falsely rejected honest prose: %s\n' "$text"
             return 1
         fi
     done
@@ -229,24 +443,32 @@ release_status_guards_reject_stale_and_conflated_claims() {
         "https://github.com/FerrumVir/arc-chain/releases/tag/v$PRIOR_UNPUBLISHED_TAG_VERSION" \
         "bash install.sh --version $PRIOR_UNPUBLISHED_TAG_VERSION" \
         "The legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION pins v$PRIOR_UNPUBLISHED_TAG_VERSION." \
-        "v$DEPLOYED_VALIDATOR_VERSION was\n  published after validator rollout." \
-        "> Published release:\n> v$DEPLOYED_VALIDATOR_VERSION is now live." \
-        "**Published update:** v$DEPLOYED_VALIDATOR_VERSION ships under $PUBLISHED_RELEASE_PROFILE." \
-        "https://raw.githubusercontent.com/FerrumVir/arc-chain/v$DEPLOYED_VALIDATOR_VERSION/install.sh" \
-        "https://github.com/FerrumVir/arc-chain/releases/tag/v$DEPLOYED_VALIDATOR_VERSION" \
-        "bash install.sh --version $DEPLOYED_VALIDATOR_VERSION" \
-        "The legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION pins v$DEPLOYED_VALIDATOR_VERSION." \
-        "## v$DEPLOYED_VALIDATOR_VERSION release status and quickstart" \
-        "v$CANDIDATE_VERSION was published as the latest release." \
-        "https://raw.githubusercontent.com/FerrumVir/arc-chain/v$CANDIDATE_VERSION/install.sh" \
-        "https://github.com/FerrumVir/arc-chain/releases/tag/v$CANDIDATE_VERSION" \
-        "bash install.sh --version $CANDIDATE_VERSION" \
-        "The legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION pins v$CANDIDATE_VERSION." \
-        "Candidate v$CANDIDATE_VERSION is deployed on the validators." \
-        "Deployed v$CANDIDATE_VERSION on all six validators." \
-        "## v$CANDIDATE_VERSION release status and quickstart" \
-        "Published legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION pins v$DEPLOYED_VALIDATOR_VERSION." \
-        "The legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION now pins v$DEPLOYED_VALIDATOR_VERSION."
+        "v$HISTORICAL_UNPUBLISHED_V0831_VERSION was\n  published after validator rollout." \
+        "> Published release:\n> v$HISTORICAL_UNPUBLISHED_V0831_VERSION is now live." \
+        "**Published update:** v$HISTORICAL_UNPUBLISHED_V0831_VERSION ships under $PUBLISHED_RELEASE_PROFILE." \
+        "Published update: v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
+        "**Published update**: v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
+        "*Published release:* v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
+        "https://raw.githubusercontent.com/FerrumVir/arc-chain/v$HISTORICAL_UNPUBLISHED_V0831_VERSION/install.sh" \
+        "https://github.com/FerrumVir/arc-chain/releases/tag/v$HISTORICAL_UNPUBLISHED_V0831_VERSION" \
+        "bash install.sh --version $HISTORICAL_UNPUBLISHED_V0831_VERSION" \
+        "## v$HISTORICAL_UNPUBLISHED_V0831_VERSION release status and quickstart" \
+        "The legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION pins v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
+        "The legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION now pins v$PUBLISHED_VERSION." \
+        "v$PUBLISHED_LEGACY_BRIDGE_VERSION pins published v$PUBLISHED_VERSION." \
+        "https://github.com/FerrumVir/arc-chain/releases/tag/v$CANDIDATE_LEGACY_BRIDGE_VERSION" \
+        "## Published v$CANDIDATE_LEGACY_BRIDGE_VERSION" \
+        "Published legacy bridge v$CANDIDATE_LEGACY_BRIDGE_VERSION pins v$PUBLISHED_VERSION." \
+        "Qualified bridge v$CANDIDATE_LEGACY_BRIDGE_VERSION is ready." \
+        "Legacy bridge v$CANDIDATE_LEGACY_BRIDGE_VERSION is now global Latest." \
+        "Global Latest moved to v$CANDIDATE_LEGACY_BRIDGE_VERSION." \
+        "v$CANDIDATE_LEGACY_BRIDGE_VERSION passed both published canaries." \
+        "v$PUBLISHED_VERSION was promoted to global Latest." \
+        "$PUBLISHED_RELEASE_PROFILE authorizes legacy v0.7 migration." \
+        "Publication proves live fleet adoption." \
+        "Publication establishes 100 active operators." \
+        "Complete six-range community coverage is live." \
+        "100 active operators are online."
     do
         printf '%b\n' "$text" | contains_unpublished_release_conflation || {
             printf 'Unpublished-release conflation guard failed to catch: %s\n' "$text"
@@ -254,22 +476,58 @@ release_status_guards_reject_stale_and_conflated_claims() {
         }
     done
     for text in \
-        "All six live production validators upgraded to exact v$DEPLOYED_VALIDATOR_VERSION, while no v$DEPLOYED_VALIDATOR_VERSION release was published and the immutable v$DEPLOYED_VALIDATOR_VERSION tag remains fixed and not published." \
-        "All six live validators run deployed-but-unpublished v$DEPLOYED_VALIDATOR_VERSION, v$DEPLOYED_VALIDATOR_VERSION is deployed on the six validators, and candidate v$CANDIDATE_VERSION is not published, signed, or deployed." \
-        "Both immutable tags v$PRIOR_UNPUBLISHED_TAG_VERSION and v$DEPLOYED_VALIDATOR_VERSION remain fixed and not published while v$DEPLOYED_VALIDATOR_VERSION is deployed on the live validators." \
-        "The global Latest legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION still pins v$PUBLISHED_VERSION (legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published)." \
-        "## v$CANDIDATE_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)" \
-        "## v$DEPLOYED_VALIDATOR_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)\n> **Candidate note:** This entry records the v$DEPLOYED_VALIDATOR_VERSION release-preparation snapshot. It does not claim publication, deployment, six-range community coverage, or 100 active operators."
+        "v$PUBLISHED_VERSION is published (non-global Latest) under $PUBLISHED_RELEASE_PROFILE and refuses legacy v0.7 migration." \
+        "Historical immutable tags v$PRIOR_UNPUBLISHED_TAG_VERSION and v$HISTORICAL_UNPUBLISHED_V0831_VERSION remain fixed and not published." \
+        "GitHub's global Latest remains legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION (still pinning published v$PRIOR_PUBLISHED_VERSION), while next legacy bridge candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION pins published v$PUBLISHED_VERSION in source and is not yet qualified, published, or global Latest." \
+        "Both historical (v0.7.14) and direct (v$PUBLISHED_LEGACY_BRIDGE_VERSION) native qualification and both non-Latest published-asset canaries are required before promoting v$CANDIDATE_LEGACY_BRIDGE_VERSION to Latest." \
+        "Publication does not establish installed-node uptake, complete six-range community coverage, or 100 active operators." \
+        "## v$PUBLISHED_VERSION - Release-preparation snapshot ($HISTORICAL_PREPARATION_SNAPSHOT_DATE)\n> **Candidate note:** This entry records the v$PUBLISHED_VERSION release-preparation snapshot. It does not claim publication, deployment, six-range community coverage, or 100 active operators.\nBoth immutable tags v$PRIOR_UNPUBLISHED_TAG_VERSION and v$HISTORICAL_UNPUBLISHED_V0831_VERSION remain fixed and not published while v$HISTORICAL_UNPUBLISHED_V0831_VERSION is deployed on the live validators; v$PRIOR_PUBLISHED_VERSION remains the latest published modern release, the global Latest v$PUBLISHED_LEGACY_BRIDGE_VERSION legacy bridge still pins v$PRIOR_PUBLISHED_VERSION (legacy bridge v$CANDIDATE_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published), and candidate v$PUBLISHED_VERSION is not published, signed, or deployed."
     do
         if printf '%b\n' "$text" | contains_unpublished_release_conflation; then
             printf 'Unpublished-release conflation guard falsely rejected honest prose: %s\n' "$text"
             return 1
         fi
     done
+
+    (
+        local tmp_changelog extracted
+        tmp_changelog="$(mktemp)" || exit 1
+        trap 'rm -f -- "$tmp_changelog"' EXIT
+        cat <<EOF > "$tmp_changelog"
+## v$PUBLISHED_VERSION - Published modern release and v$CANDIDATE_LEGACY_BRIDGE_VERSION legacy-bridge candidate ($PUBLISHED_DATE)
+
+Published v$PUBLISHED_VERSION is live on all six validators; global Latest remains v$PUBLISHED_LEGACY_BRIDGE_VERSION pinning v$PRIOR_PUBLISHED_VERSION, and candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION pins v$PUBLISHED_VERSION in source and is not yet qualified, published, or global Latest.
+
+## v$PUBLISHED_VERSION - Release-preparation snapshot ($HISTORICAL_PREPARATION_SNAPSHOT_DATE)
+
+Candidate v$PUBLISHED_VERSION is not published, signed, or deployed; v$PRIOR_PUBLISHED_VERSION remains the latest published modern release.
+EOF
+        extracted="$(extract_changelog_current_section "$tmp_changelog")"
+        if printf '%s\n' "$extracted" | contains_stale_current_status_claim; then
+            printf 'Changelog current-section extractor falsely scanned the preserved historical %s snapshot\n' \
+                "$HISTORICAL_PREPARATION_SNAPSHOT_DATE"
+            exit 1
+        fi
+        cat <<EOF > "$tmp_changelog"
+## v$PUBLISHED_VERSION - Published modern release and v$CANDIDATE_LEGACY_BRIDGE_VERSION legacy-bridge candidate ($PUBLISHED_DATE)
+
+Candidate v$PUBLISHED_VERSION is not published, signed, or deployed.
+
+## v$PUBLISHED_VERSION - Release-preparation snapshot ($HISTORICAL_PREPARATION_SNAPSHOT_DATE)
+
+Historical snapshot.
+EOF
+        extracted="$(extract_changelog_current_section "$tmp_changelog")"
+        if ! printf '%s\n' "$extracted" | contains_stale_current_status_claim; then
+            printf 'Changelog current-section extractor failed to catch stale prose in the current top entry\n'
+            exit 1
+        fi
+    ) || return 1
 }
 
 release_status_and_deployment_boundaries_are_truthful() {
-    local file literal
+    local file literal changelog_current
+    changelog_current="$(extract_changelog_current_section "$CHANGELOG")"
     for file in \
         "$README" \
         "$HEADLESS" \
@@ -279,51 +537,110 @@ release_status_and_deployment_boundaries_are_truthful() {
         "$REPO_ROOT/AGENTS.md"
     do
         for literal in \
-            "$CANDIDATE_SNAPSHOT_DATE" \
+            "$PUBLISHED_DATE" \
+            "$PUBLISHED_TIMESTAMP" \
+            "$PUBLISHED_RELEASE_ID" \
+            '30 immutable non-global `Latest` assets' \
             "$PUBLISHED_RELEASE_PROFILE" \
-            "attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
-            "legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION still pins v$PUBLISHED_VERSION" \
-            "legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published" \
-            "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
-            "$DEPLOYED_VALIDATOR_COMMIT" \
-            "$DEPLOYED_VALIDATOR_BINARY_SHA256" \
-            "$DEPLOYED_VALIDATOR_PREFLIGHT_RUN" \
-            "$DEPLOYED_VALIDATOR_QUORUM_RUN" \
-            "$DEPLOYED_VALIDATOR_HANDOFF_ARTIFACT" \
-            "$BLOCKED_PUBLICATION_RUN" \
-            "$BLOCKED_PUBLICATION_JOB" \
-            "$BLOCKED_PUBLICATION_HIGH_ADVISORY" \
-            "$BLOCKED_PUBLICATION_MODERATE_ADVISORY" \
-            "$EXPECTED_TAG_PUSH_FAIL_RUN" \
-            'minimatch' \
-            '11.0.1' \
-            'sdks/typescript' \
-            "immutable v$DEPLOYED_VALIDATOR_VERSION tag remains fixed and not published" \
-            "immutable tag v$PRIOR_UNPUBLISHED_TAG_VERSION" \
+            "$PUBLISHED_COMMIT" \
+            "$PUBLISHED_BINARY_SHA256" \
+            "$PUBLISHED_PREFLIGHT_RUN" \
+            "$PUBLISHED_HANDOFF_RUN" \
+            "$PUBLISHED_HANDOFF_ARTIFACT" \
+            "$PUBLISHED_HANDOFF_DIGEST" \
+            "$PUBLISHED_RELEASE_RUN" \
+            "$PUBLISHED_EXPECTED_TAG_PUSH_FAIL_RUN" \
+            "$PUBLISHED_MANIFEST_SHA256" \
+            "$PUBLISHED_MANIFEST_SIG_SHA256" \
+            "$PUBLISHED_ATTESTATION_SHA256" \
+            "$PUBLISHED_INSTALLER_SHA256" \
+            'six live production validators' \
+            "upgraded and independently finalized on exact v$PUBLISHED_VERSION" \
+            "live validators no longer run v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION, v$PRIOR_UNPUBLISHED_TAG_VERSION, or v$HISTORICAL_UNPUBLISHED_V0831_VERSION" \
             "$PRIOR_UNPUBLISHED_TAG_COMMIT" \
             "$PRIOR_BLOCKED_PUBLICATION_RUN" \
             "$PRIOR_BLOCKED_PUBLICATION_ADVISORY" \
             'cross-spawn' \
             '7.0.6' \
-            "Candidate v$CANDIDATE_VERSION" \
-            '1796158474.6879742' \
-            '8 registered identities (5 eligible whole workers, 1 ready partial worker covering only range `[0,6)` with 5 ranges missing, and 2 relays)' \
+            "$HISTORICAL_UNPUBLISHED_V0831_COMMIT" \
+            "$HISTORICAL_UNPUBLISHED_V0831_BINARY_SHA256" \
+            "$HISTORICAL_BLOCKED_PUBLICATION_RUN" \
+            "$HISTORICAL_BLOCKED_PUBLICATION_JOB" \
+            "$HISTORICAL_BLOCKED_PUBLICATION_HIGH_ADVISORY" \
+            "$HISTORICAL_BLOCKED_PUBLICATION_MODERATE_ADVISORY" \
+            "$HISTORICAL_EXPECTED_TAG_PUSH_FAIL_RUN" \
+            'minimatch' \
+            '11.0.1' \
+            'sdks/typescript' \
+            'remain fixed and not published' \
+            "legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION (release ID \`$PUBLISHED_LEGACY_BRIDGE_RELEASE_ID\`, 7 assets" \
+            "$PRIOR_PUBLISHED_COMMIT" \
+            "$PRIOR_PUBLISHED_RELEASE_PROFILE" \
+            "attested validator baseline of v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
+            "v$CANDIDATE_LEGACY_BRIDGE_VERSION" \
+            'not yet qualified, published, or global' \
+            'published-canary-linux' \
+            'published-canary-v0715-linux' \
+            "before promoting v$CANDIDATE_LEGACY_BRIDGE_VERSION to" \
+            '05:48–05:49 UTC across all six validator registries' \
+            '6 registered worker identities (4 eligible whole workers and 2 ready partial workers covering `[0,6)` and `[6,12)`, with 4 ranges missing: `[12,17)`, `[17,22)`, `[22,27)`, `[27,32)`)' \
             'independent physical operator count is unknown' \
-            'validators, fixtures, simulations, temporary VMs/downloads, and historical 12-temporary-worker benchmarks are not operators'
+            'validators, fixtures, simulations, CI runners, temporary VMs/downloads, native cohort records, and historical 12-temporary-worker benchmarks are not operators'
         do
             require_normalized_literal "$file" "$literal" \
-                "Active documentation must preserve exact dated release, deployment, blocked-publication, and worker truth ($file)" \
+                "Active documentation must preserve exact v0.8.32 publication, deployment, legacy-bridge, historical, and worker truth ($file)" \
                 || return 1
         done
     done
-    for file in "$README" "$HEADLESS" "$WALKTHROUGH" "$SCRIPTS_README" "$GETTING_STARTED"; do
-        require_normalized_literal "$file" 'not published, signed, or deployed' \
-            "Operator guide must mark candidate v$CANDIDATE_VERSION as unpublished, unsigned, and undeployed ($file)" \
+    for literal in \
+        "$PUBLISHED_DATE" \
+        "$PUBLISHED_TIMESTAMP" \
+        "$PUBLISHED_RELEASE_ID" \
+        '30 immutable non-global `Latest` assets' \
+        "$PUBLISHED_RELEASE_PROFILE" \
+        "$PUBLISHED_COMMIT" \
+        "$PUBLISHED_BINARY_SHA256" \
+        "$PUBLISHED_PREFLIGHT_RUN" \
+        "$PUBLISHED_HANDOFF_RUN" \
+        "$PUBLISHED_HANDOFF_ARTIFACT" \
+        "$PUBLISHED_HANDOFF_DIGEST" \
+        "$PUBLISHED_RELEASE_RUN" \
+        "$PUBLISHED_EXPECTED_TAG_PUSH_FAIL_RUN" \
+        "$PUBLISHED_MANIFEST_SHA256" \
+        "$PUBLISHED_MANIFEST_SIG_SHA256" \
+        "$PUBLISHED_ATTESTATION_SHA256" \
+        "$PUBLISHED_INSTALLER_SHA256" \
+        'six live production validators' \
+        "upgraded and independently finalized on exact v$PUBLISHED_VERSION" \
+        "live validators no longer run v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION, v$PRIOR_UNPUBLISHED_TAG_VERSION, or v$HISTORICAL_UNPUBLISHED_V0831_VERSION" \
+        "$PRIOR_UNPUBLISHED_TAG_COMMIT" \
+        "$PRIOR_BLOCKED_PUBLICATION_RUN" \
+        "$PRIOR_BLOCKED_PUBLICATION_ADVISORY" \
+        "$HISTORICAL_UNPUBLISHED_V0831_COMMIT" \
+        "$HISTORICAL_UNPUBLISHED_V0831_BINARY_SHA256" \
+        "$HISTORICAL_BLOCKED_PUBLICATION_RUN" \
+        "$HISTORICAL_BLOCKED_PUBLICATION_JOB" \
+        "$HISTORICAL_BLOCKED_PUBLICATION_HIGH_ADVISORY" \
+        "$HISTORICAL_BLOCKED_PUBLICATION_MODERATE_ADVISORY" \
+        "$HISTORICAL_EXPECTED_TAG_PUSH_FAIL_RUN" \
+        'remain fixed and not published' \
+        "legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION (release ID \`$PUBLISHED_LEGACY_BRIDGE_RELEASE_ID\`, 7 assets" \
+        "$PRIOR_PUBLISHED_COMMIT" \
+        "$PRIOR_PUBLISHED_RELEASE_PROFILE" \
+        "attested validator baseline of v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
+        "Candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION is not yet qualified, published, or global" \
+        'previous-bridge-v0715' \
+        'published-canary-linux' \
+        'published-canary-v0715-linux' \
+        '05:48–05:49 UTC across all six validator registries' \
+        '6 registered worker identities (4 eligible whole workers and 2 ready partial workers covering `[0,6)` and `[6,12)`, with 4 ranges missing: `[12,17)`, `[17,22)`, `[22,27)`, `[27,32)`)' \
+        'independent physical operator count is unknown' \
+        'validators, fixtures, simulations, CI runners, temporary VMs/downloads, native cohort records, and historical 12-temporary-worker benchmarks are not operators'
+    do
+        require_normalized_text_literal "$changelog_current" "$literal" \
+            'Current top changelog entry must preserve exact v0.8.32 publication, deployment, legacy-bridge, historical, and worker truth' \
             || return 1
     done
-    require_normalized_literal "$REPO_ROOT/AGENTS.md" 'remains unpublished, unsigned, and undeployed' \
-        "Agent guide must mark candidate v$CANDIDATE_VERSION as unpublished, unsigned, and undeployed" \
-        || return 1
 
     for file in \
         "$README" \
@@ -332,29 +649,34 @@ release_status_and_deployment_boundaries_are_truthful() {
         "$SCRIPTS_README" \
         "$GETTING_STARTED" \
         "$REPO_ROOT/AGENTS.md" \
-        "$CHANGELOG"
+        "$LEGACY_BRIDGE_GUIDE"
     do
-        if contains_stale_live_validator_baseline_claim < "$file"; then
-            printf 'Active documentation retains stale claim that live validators remain on v%s or v%s, or stale candidate version: %s\n' \
-                "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" "$PRIOR_UNPUBLISHED_TAG_VERSION" "$file"
+        if contains_stale_current_status_claim < "$file"; then
+            printf 'Active documentation retains stale release, validator, bridge, or inventory status: %s\n' "$file"
             return 1
         fi
         if contains_unpublished_release_conflation < "$file"; then
-            printf 'Active documentation conflates unpublished v%s, v%s, v%s, or v%s with a published release or deployed candidate: %s\n' \
-                "$PRIOR_UNPUBLISHED_TAG_VERSION" "$DEPLOYED_VALIDATOR_VERSION" "$CANDIDATE_VERSION" "$UNPUBLISHED_LEGACY_BRIDGE_VERSION" "$file"
-            return 1
-        fi
-        if normalize_markdown_prose < "$file" | grep -Eiq 'two ready partial workers|five eligible whole workers, and one relay'; then
-            printf 'Active documentation retains stale live community-capacity inventory: %s\n' "$file"
+            printf 'Active documentation conflates unpublished v%s, v%s, or v%s, or misstates publication/coverage/operator boundaries: %s\n' \
+                "$PRIOR_UNPUBLISHED_TAG_VERSION" "$HISTORICAL_UNPUBLISHED_V0831_VERSION" "$CANDIDATE_LEGACY_BRIDGE_VERSION" "$file"
             return 1
         fi
     done
+    if printf '%s\n' "$changelog_current" | contains_stale_current_status_claim; then
+        printf 'Current top changelog entry retains stale release, validator, bridge, or inventory status\n'
+        return 1
+    fi
+    if contains_unpublished_release_conflation < "$CHANGELOG"; then
+        printf 'Changelog conflates unpublished v%s, v%s, or v%s, or misstates publication/coverage/operator boundaries\n' \
+            "$PRIOR_UNPUBLISHED_TAG_VERSION" "$HISTORICAL_UNPUBLISHED_V0831_VERSION" "$CANDIDATE_LEGACY_BRIDGE_VERSION"
+        return 1
+    fi
 }
 
 candidate_version_is_consistent() {
     local workspace_version desktop_cargo_version desktop_tauri_version
     local desktop_npm_version desktop_npm_lock_version desktop_npm_lock_root_version
     local legacy_bridge_cargo_version
+    local current_changelog_line historical_32_line historical_31_line historical_30_line historical_080_line
     workspace_version="$(awk '
         /^\[workspace\.package\]$/ { in_package=1; next }
         /^\[/ { in_package=0 }
@@ -398,108 +720,88 @@ candidate_version_is_consistent() {
         'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["packages"][""]["version"])' \
         "$REPO_ROOT/desktop/package-lock.json")"
 
-    assert_equals "$CANDIDATE_VERSION" "$workspace_version" \
-        'workspace version does not match the documented recovery candidate' || return 1
-    assert_equals "$CANDIDATE_VERSION" "$desktop_cargo_version" \
-        'desktop Cargo version does not match the recovery candidate' || return 1
-    assert_equals "$PUBLISHED_LEGACY_BRIDGE_VERSION" "$legacy_bridge_cargo_version" \
-        'legacy bridge crate version must stay pinned to the published bridge until repinned and qualified' || return 1
-    assert_equals "$CANDIDATE_VERSION" "$desktop_tauri_version" \
-        'Tauri version does not match the recovery candidate' || return 1
-    assert_equals "$CANDIDATE_VERSION" "$desktop_npm_version" \
-        'desktop npm package version does not match the recovery candidate' || return 1
-    assert_equals "$CANDIDATE_VERSION" "$desktop_npm_lock_version" \
-        'desktop npm lock document version does not match the recovery candidate' || return 1
-    assert_equals "$CANDIDATE_VERSION" "$desktop_npm_lock_root_version" \
-        'desktop npm lock package root does not match the recovery candidate' || return 1
+    assert_equals "$PUBLISHED_VERSION" "$workspace_version" \
+        'workspace version does not match the published modern release' || return 1
+    assert_equals "$PUBLISHED_VERSION" "$desktop_cargo_version" \
+        'desktop Cargo version does not match the published modern release' || return 1
+    assert_equals "$CANDIDATE_LEGACY_BRIDGE_VERSION" "$legacy_bridge_cargo_version" \
+        'legacy bridge crate version must match the unpublished v0.7.16 candidate' || return 1
+    assert_equals "$PUBLISHED_VERSION" "$desktop_tauri_version" \
+        'Tauri version does not match the published modern release' || return 1
+    assert_equals "$PUBLISHED_VERSION" "$desktop_npm_version" \
+        'desktop npm package version does not match the published modern release' || return 1
+    assert_equals "$PUBLISHED_VERSION" "$desktop_npm_lock_version" \
+        'desktop npm lock document version does not match the published modern release' || return 1
+    assert_equals "$PUBLISHED_VERSION" "$desktop_npm_lock_root_version" \
+        'desktop npm lock package root does not match the published modern release' || return 1
     require_literal "$RELEASE_WORKFLOW" '"desktop-npm-lock-root:$DESKTOP_NPM_LOCK_ROOT_VERSION"' \
         'release tag gate does not validate the npm lock package root' || return 1
-    require_literal "$CHANGELOG" "## v$CANDIDATE_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)" \
-        'changelog is missing the current release-preparation entry' || return 1
-    require_literal "$CHANGELOG" "## v$DEPLOYED_VALIDATOR_VERSION - Release-preparation snapshot ($CANDIDATE_SNAPSHOT_DATE)" \
+    require_literal "$CHANGELOG" "## v$PUBLISHED_VERSION - Published modern release and v$CANDIDATE_LEGACY_BRIDGE_VERSION legacy-bridge candidate ($PUBLISHED_DATE)" \
+        'changelog is missing the current post-publication and legacy-bridge candidate entry' || return 1
+    require_literal "$CHANGELOG" "## v$PUBLISHED_VERSION - Release-preparation snapshot ($HISTORICAL_PREPARATION_SNAPSHOT_DATE)" \
+        'changelog must preserve the dated 2026-12-01 v0.8.32 release-preparation snapshot unchanged' || return 1
+    require_literal "$CHANGELOG" "## v$HISTORICAL_UNPUBLISHED_V0831_VERSION - Release-preparation snapshot ($HISTORICAL_PREPARATION_SNAPSHOT_DATE)" \
         'changelog must preserve the historical v0.8.31 release-preparation snapshot' || return 1
     require_literal "$CHANGELOG" "## v$PRIOR_UNPUBLISHED_TAG_VERSION - Release-preparation snapshot (2026-11-30)" \
         'changelog must preserve the historical v0.8.30 release-preparation snapshot' || return 1
-    require_normalized_literal "$CHANGELOG" \
-        "This entry records the v$CANDIDATE_VERSION release-preparation snapshot. It does not claim publication, deployment, six-range community coverage, or 100 active operators." \
-        'changelog candidate note must keep publication, deployment, coverage, and operator boundaries' || return 1
-    require_normalized_literal "$CHANGELOG" \
-        "Both immutable tags v$PRIOR_UNPUBLISHED_TAG_VERSION (\`$PRIOR_UNPUBLISHED_TAG_COMMIT\`, explicit release run \`$PRIOR_BLOCKED_PUBLICATION_RUN\` failed on \`cross-spawn\` \`7.0.6\` / \`$PRIOR_BLOCKED_PUBLICATION_ADVISORY\`) and v$DEPLOYED_VALIDATOR_VERSION remain fixed and not published while v$DEPLOYED_VALIDATOR_VERSION is deployed on the live validators; v$PUBLISHED_VERSION (\`$PUBLISHED_RELEASE_PROFILE\`, historical attested validator baseline v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION) remains the latest published modern release, the global \`Latest\` v$PUBLISHED_LEGACY_BRIDGE_VERSION legacy bridge still pins v$PUBLISHED_VERSION (legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published), and candidate v$CANDIDATE_VERSION is not published, signed, or deployed." \
-        'changelog must preserve both fixed unpublished tags v0.8.30 and v0.8.31, deployed v0.8.31, and unchanged v0.8.29 / v0.7.15 publication pins' || return 1
-    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_HIGH_ADVISORY" \
-        'changelog must name the high advisory that blocked v0.8.31 publication' || return 1
-    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_MODERATE_ADVISORY" \
-        'changelog must name the moderate advisory that blocked v0.8.31 publication' || return 1
-    require_literal "$CHANGELOG" "$PRIOR_BLOCKED_PUBLICATION_ADVISORY" \
-        'changelog must retain the advisory that blocked v0.8.30 publication' || return 1
-    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_RUN" \
-        'changelog must name the blocked v0.8.31 release run' || return 1
-    require_literal "$CHANGELOG" "$BLOCKED_PUBLICATION_JOB" \
-        'changelog must name the failed v0.8.31 quality job' || return 1
-    require_literal "$CHANGELOG" "$EXPECTED_TAG_PUSH_FAIL_RUN" \
-        'changelog must distinguish the expected fail-closed v0.8.31 tag-push run' || return 1
-    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_COMMIT" \
-        'changelog must pin the deployed v0.8.31 commit' || return 1
-    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_BINARY_SHA256" \
-        'changelog must pin the deployed v0.8.31 binary digest' || return 1
-    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_PREFLIGHT_RUN" \
-        'changelog must cite the v0.8.31 preflight run' || return 1
-    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_QUORUM_RUN" \
-        'changelog must cite the v0.8.31 six-host quorum and handoff run' || return 1
-    require_literal "$CHANGELOG" "$DEPLOYED_VALIDATOR_HANDOFF_ARTIFACT" \
-        'changelog must cite the v0.8.31 handoff artifact ID' || return 1
     require_literal "$CHANGELOG" '## v0.8.0 - Release-preparation snapshot (2026-08-31)' \
         'changelog no longer preserves the historical v0.8.0 source-freeze heading' || return 1
     require_literal "$CHANGELOG" 'Tag-stable lifecycle note' \
         'changelog lifecycle statement can become false after publication' || return 1
-    [ "$PUBLISHED_VERSION" != "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" ] || {
-        printf 'published modern release version must remain distinct from its historical attested validator baseline\n'
+    current_changelog_line="$(first_literal_line "$CHANGELOG" "## v$PUBLISHED_VERSION - Published modern release and v$CANDIDATE_LEGACY_BRIDGE_VERSION legacy-bridge candidate ($PUBLISHED_DATE)")"
+    historical_32_line="$(first_literal_line "$CHANGELOG" "## v$PUBLISHED_VERSION - Release-preparation snapshot ($HISTORICAL_PREPARATION_SNAPSHOT_DATE)")"
+    historical_31_line="$(first_literal_line "$CHANGELOG" "## v$HISTORICAL_UNPUBLISHED_V0831_VERSION - Release-preparation snapshot ($HISTORICAL_PREPARATION_SNAPSHOT_DATE)")"
+    historical_30_line="$(first_literal_line "$CHANGELOG" "## v$PRIOR_UNPUBLISHED_TAG_VERSION - Release-preparation snapshot (2026-11-30)")"
+    historical_080_line="$(first_literal_line "$CHANGELOG" '## v0.8.0 - Release-preparation snapshot (2026-08-31)')"
+    if [ -z "$current_changelog_line" ] || [ -z "$historical_32_line" ] \
+        || [ -z "$historical_31_line" ] || [ -z "$historical_30_line" ] \
+        || [ -z "$historical_080_line" ] \
+        || [ "$current_changelog_line" -ge "$historical_32_line" ] \
+        || [ "$historical_32_line" -ge "$historical_31_line" ] \
+        || [ "$historical_31_line" -ge "$historical_30_line" ] \
+        || [ "$historical_30_line" -ge "$historical_080_line" ]; then
+        printf 'changelog entries must remain newest-first with preserved dated historical snapshots below the current entry\n'
+        return 1
+    fi
+    require_normalized_literal "$CHANGELOG" \
+        "Modern v$PUBLISHED_VERSION is published (non-global \`Latest\`) and live on all six production validators. GitHub's global \`Latest\` remains legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION (pinning v$PRIOR_PUBLISHED_VERSION). Legacy bridge candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION (pinning published v$PUBLISHED_VERSION) is checked in and is not yet qualified, published, or promoted to \`Latest\`. This entry does not claim installed-node uptake, complete six-range community coverage, or 100 active operators." \
+        'changelog current publication note must keep global Latest, candidate bridge, uptake, coverage, and operator boundaries' || return 1
+    require_normalized_literal "$CHANGELOG" \
+        "This entry records the v$PUBLISHED_VERSION release-preparation snapshot. It does not claim publication, deployment, six-range community coverage, or 100 active operators." \
+        'changelog must preserve the dated 2026-12-01 v0.8.32 release-preparation note intact' || return 1
+    [ "$PUBLISHED_VERSION" != "$PRIOR_PUBLISHED_VERSION" ] || {
+        printf 'published modern release version must advance beyond prior published v0.8.29\n'
         return 1
     }
-    [ "$PRIOR_UNPUBLISHED_TAG_VERSION" != "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" ] || {
-        printf 'earlier unpublished tag version must remain distinct from the v0.8.29 historical attested baseline\n'
+    [ "$PUBLISHED_VERSION" != "$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION" ] || {
+        printf 'published modern release version must remain distinct from historical v0.8.26 baseline\n'
         return 1
     }
-    [ "$PRIOR_UNPUBLISHED_TAG_VERSION" != "$PUBLISHED_VERSION" ] || {
-        printf 'earlier unpublished tag version must remain distinct from the published modern release\n'
+    [ "$PUBLISHED_VERSION" != "$PRIOR_UNPUBLISHED_TAG_VERSION" ] || {
+        printf 'published modern release version must remain distinct from fixed unpublished v0.8.30\n'
         return 1
     }
-    [ "$DEPLOYED_VALIDATOR_VERSION" != "$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION" ] || {
-        printf 'live deployed validator version must remain distinct from the v0.8.29 historical attested baseline\n'
+    [ "$PUBLISHED_VERSION" != "$HISTORICAL_UNPUBLISHED_V0831_VERSION" ] || {
+        printf 'published modern release version must remain distinct from fixed unpublished v0.8.31\n'
         return 1
     }
-    [ "$DEPLOYED_VALIDATOR_VERSION" != "$PUBLISHED_VERSION" ] || {
-        printf 'deployed-but-unpublished validator version must remain distinct from the published modern release\n'
+    [ "$CANDIDATE_LEGACY_BRIDGE_VERSION" != "$PUBLISHED_LEGACY_BRIDGE_VERSION" ] || {
+        printf 'candidate legacy bridge version must advance beyond published global Latest bridge\n'
         return 1
     }
-    [ "$DEPLOYED_VALIDATOR_VERSION" != "$PRIOR_UNPUBLISHED_TAG_VERSION" ] || {
-        printf 'live deployed validator version must remain distinct from the earlier unpublished tag\n'
+    assert_equals 'existing-recovered-chain-update-v1' "$PUBLISHED_RELEASE_PROFILE" \
+        'published v0.8.32 release profile must be existing-recovered-chain-update-v1' || return 1
+    [ "$PUBLISHED_RELEASE_PROFILE" != "$PRIOR_PUBLISHED_RELEASE_PROFILE" ] || {
+        printf 'v0.8.32 release profile must remain distinct from historical v0.8.29 desktop-update-existing-validators-v1 profile\n'
         return 1
     }
-    [ "$CANDIDATE_VERSION" != "$DEPLOYED_VALIDATOR_VERSION" ] || {
-        printf 'unpublished candidate version must remain distinct from the deployed validator version\n'
-        return 1
-    }
-    [ "$CANDIDATE_VERSION" != "$PRIOR_UNPUBLISHED_TAG_VERSION" ] || {
-        printf 'unpublished candidate version must remain distinct from the earlier unpublished tag\n'
-        return 1
-    }
-    [ "$CANDIDATE_VERSION" != "$PUBLISHED_VERSION" ] || {
-        printf 'unpublished candidate version must remain distinct from the published modern release\n'
-        return 1
-    }
-    assert_equals 'desktop-update-existing-validators-v1' "$PUBLISHED_RELEASE_PROFILE" \
-        'published release profile must be desktop-update-existing-validators-v1' || return 1
     require_literal "$README" "## v$PUBLISHED_VERSION release status and quickstart" \
         'README does not identify the current published release' || return 1
     require_literal "$README" "[v$PUBLISHED_VERSION release status and quickstart](#v${PUBLISHED_VERSION//./}-release-status-and-quickstart)" \
         'README current-status link must target the published release heading' || return 1
     require_normalized_literal "$README" \
-        "**Published update:** v$PUBLISHED_VERSION remains the latest published modern release (non-global \`Latest\`); it shipped under the \`$PUBLISHED_RELEASE_PROFILE\` release profile against an attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
-        'README current-status summary must identify published v0.8.29, its profile, and its historical v0.8.26 attested baseline' || return 1
-    require_normalized_literal "$README" \
-        "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
-        'README must distinguish current live validator deployment v0.8.31 from v0.8.29 historical baseline v0.8.26 and earlier unpublished v0.8.30' || return 1
+        "**Published update:** v$PUBLISHED_VERSION is the latest published modern release" \
+        'README current-status summary must identify published v0.8.32' || return 1
     require_literal "$README" 'Partial-worker readiness and submitted shard steps are not whole jobs' \
         'README must distinguish partial-worker readiness and steps from whole jobs' || return 1
     require_literal "$README" 'Multi-worker partial-shard rewards remain disabled' \
@@ -509,14 +811,11 @@ candidate_version_is_consistent() {
     require_literal "$REPO_ROOT/AGENTS.md" 'The integrated desktop path described above selects this runtime for eligible' \
         'agent guide must acknowledge the integrated desktop partial-worker path' || return 1
     require_normalized_literal "$REPO_ROOT/AGENTS.md" \
-        "The checked-in candidate is $CANDIDATE_VERSION (unpublished and undeployed); the latest published modern release remains $PUBLISHED_VERSION" \
-        'agent guide must distinguish checked-in unpublished candidate v0.8.32 from published v0.8.29' || return 1
+        "The latest published modern release is v$PUBLISHED_VERSION" \
+        'agent guide must identify published modern release v0.8.32' || return 1
     require_normalized_literal "$REPO_ROOT/AGENTS.md" \
-        "v$PUBLISHED_VERSION shipped under \`$PUBLISHED_RELEASE_PROFILE\` with an attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication." \
-        'agent guide must record the published profile and historical attested validator baseline' || return 1
-    require_normalized_literal "$REPO_ROOT/AGENTS.md" \
-        "the published v$PUBLISHED_VERSION release's historical attested validator baseline at v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION under \`$PUBLISHED_RELEASE_PROFILE\`, the earlier fixed unpublished tag v$PRIOR_UNPUBLISHED_TAG_VERSION, and the dated live validator deployment at v$DEPLOYED_VALIDATOR_VERSION" \
-        'agent guide doc-contract summary must distinguish the historical attested baseline, earlier unpublished tag, and live validator deployment' || return 1
+        "The doc contract test pins the published modern release at $PUBLISHED_VERSION" \
+        'agent guide doc-contract summary must reflect published v0.8.32 and unpublished candidate v0.7.16' || return 1
     require_literal "$README" 'Source-freeze snapshot (2026-08-31; tag-stable)' \
         'README release status is not preserved as a dated source-freeze fact' || return 1
     require_literal "$README" 'pre-tag statement, not a live status probe' \
@@ -529,37 +828,35 @@ candidate_install_commands_are_exact_and_honest() {
     local installer_sha="$PUBLISHED_INSTALLER_SHA256"
     for file in "$README" "$HEADLESS" "$WALKTHROUGH" "$SCRIPTS_README"; do
         require_literal "$file" "$exact_url" \
-            'candidate install guide does not download the exact installer tag' || return 1
+            'install guide does not download the exact published v0.8.32 installer tag' || return 1
         require_literal "$file" "--version $PUBLISHED_VERSION" \
-            'candidate install guide does not pin the matching installer version' || return 1
+            'install guide does not pin the matching v0.8.32 installer version' || return 1
         require_literal "$file" "$installer_sha" \
-            'candidate install guide does not pin the exact installer SHA-256' || return 1
+            'install guide does not pin the exact installer SHA-256' || return 1
         require_literal "$file" "ARC_INSTALL_SHA256=$installer_sha" \
-            'candidate install guide does not bind the downloaded script to its digest' || return 1
+            'install guide does not bind the downloaded script to its digest' || return 1
         require_literal "$file" 'sha256sum -c -' \
-            'candidate install guide does not verify the bootstrap on Linux' || return 1
+            'install guide does not verify the bootstrap on Linux' || return 1
         require_literal "$file" 'shasum -a 256 -c -' \
-            'candidate install guide does not verify the bootstrap on macOS' || return 1
+            'install guide does not verify the bootstrap on macOS' || return 1
         require_literal "$file" "--proto '=https' --proto-redir '=https' --tlsv1.2" \
-            'candidate install guide permits a non-HTTPS bootstrap or redirect' || return 1
+            'install guide permits a non-HTTPS bootstrap or redirect' || return 1
         require_literal "$file" "The v$PUBLISHED_VERSION update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required." \
-            'install guide must state that this update profile cannot authorize legacy migration' || return 1
+            'install guide must state that the v0.8.32 update profile refuses legacy v0.7 migration' || return 1
         require_literal "$file" "$PUBLISHED_RELEASE_PROFILE" \
-            'install guide omits the distinct desktop-update-existing-validators-v1 profile' || return 1
+            'install guide omits the exact existing-recovered-chain-update-v1 profile' || return 1
         require_normalized_literal "$file" \
-            "attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
-            'install guide omits that v0.8.26 was the attested validator baseline at v0.8.29 publication' || return 1
+            "upgraded and independently finalized on exact v$PUBLISHED_VERSION" \
+            'install guide omits the live v0.8.32 validator finalization evidence' || return 1
         require_normalized_literal "$file" \
-            "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
-            'install guide omits the dated live v0.8.31 validator deployment' || return 1
-        require_literal "$file" 'not published' \
-            'candidate install guide could be mistaken for an already-published release' || return 1
+            'not yet qualified, published, or global' \
+            'install guide must distinguish unpublished candidate v0.7.16 from published global Latest v0.7.15' || return 1
         download_line="$(grep -nF -- "$exact_url" "$file" | head -n 1 | cut -d: -f1)"
         digest_line="$(grep -nF -- "ARC_INSTALL_SHA256=$installer_sha" "$file" | head -n 1 | cut -d: -f1)"
         execute_line="$(grep -nF -- "bash install.sh --version $PUBLISHED_VERSION" "$file" | head -n 1 | cut -d: -f1)"
         if [ -z "$download_line" ] || [ -z "$digest_line" ] || [ -z "$execute_line" ] \
             || [ "$download_line" -ge "$digest_line" ] || [ "$digest_line" -ge "$execute_line" ]; then
-            printf 'candidate guide executes install.sh before verifying the pinned digest: %s\n' "$file"
+            printf 'install guide executes install.sh before verifying the pinned digest: %s\n' "$file"
             return 1
         fi
     done
@@ -2856,11 +3153,11 @@ PY
     }
 }
 
-run_test 'published legacy bridge status agrees across operator and agent guides' published_legacy_bridge_status_is_consistent
-run_test 'workspace, desktop, and changelog agree on unpublished candidate v0.8.32; docs distinguish published v0.8.29, attested baseline v0.8.26, unpublished tag v0.8.30, and live validator deployment v0.8.31' candidate_version_is_consistent
-run_test 'install commands pin exact published v0.8.29 and preserve historical snapshots and legacy refusal' candidate_install_commands_are_exact_and_honest
-run_test 'active docs preserve dated release, deployment, blocked-publication, and worker boundaries without conflation' release_status_and_deployment_boundaries_are_truthful
-run_test 'release-status guards reject stale live-v0.8.26/v0.8.30 claims and unpublished-release conflation for v0.8.30/v0.8.31/v0.8.32' release_status_guards_reject_stale_and_conflated_claims
+run_test 'published v0.7.15 and unpublished candidate v0.7.16 legacy bridge status and pins agree across guides, fixtures, and workflow' published_legacy_bridge_status_is_consistent
+run_test 'workspace, desktop, legacy bridge crate, and changelog agree on published v0.8.32 and unpublished candidate v0.7.16 while preserving dated historical snapshots' candidate_version_is_consistent
+run_test 'install commands pin exact published v0.8.32 under existing-recovered-chain-update-v1 and preserve historical snapshots and legacy refusal' candidate_install_commands_are_exact_and_honest
+run_test 'active docs and current changelog entry preserve exact v0.8.32 publication, validator finalization, legacy-bridge, historical, and worker boundaries' release_status_and_deployment_boundaries_are_truthful
+run_test 'release-status guards reject stale v0.8.26/v0.8.29/v0.8.30/v0.8.31 claims, v0.7.15/v0.7.16 conflation, and uptake/coverage/operator overclaims while preserving dated history' release_status_guards_reject_stale_and_conflated_claims
 run_test 'headless worker-mode policy, same-version reconciliation, walkthrough full mode, and desktop update profile stay truthful' headless_worker_mode_and_desktop_profile_are_truthful
 run_test 'README and headless guide share the same unpinned update-only commands' manual_updater_commands_are_identical
 run_test 'headless platform claims match the canonical release asset contract' headless_platform_claims_match_release_assets
