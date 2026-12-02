@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
       - name: ShellCheck and Python syntax
         run: |
-          shellcheck -S warning tests/legacy-bridge/headless-v07-acceptance.sh tests/legacy-bridge/fake-github/curl
+          shellcheck -S warning tests/legacy-bridge/headless-v07-acceptance.sh tests/legacy-bridge/headless-v0715-upgrade-scenario.sh tests/legacy-bridge/fake-github/curl
           python3 -m py_compile scripts/legacy-bridge/pin-release.py tests/legacy-bridge/desktop_v07_harness.py tests/legacy-bridge/snapshot_tree.py tests/legacy-bridge/check_v07_fixtures.py tests/legacy-bridge/fetch_release_metadata.py tests/legacy-bridge/fetch_published_bridge_canary.py tests/legacy-bridge/worker_startup_readiness.py tests/legacy-bridge/test_desktop_harness.py tests/legacy-bridge/test_published_bridge_canary.py tests/legacy-bridge/test_pin_release_metadata.py
       - name: Offline privacy boolean parsing under errexit (no node)
         run: python3 tests/legacy-bridge/test_privacy_flag.py -v
@@ -150,7 +150,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        scenario: [fresh, previous-bridge]
+        scenario: [fresh, previous-bridge, previous-bridge-v0715]
     needs: build-linux
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -478,5 +478,61 @@ jobs:
         with:
           name: evidence-published-canary-linux
           path: evidence/published-canary/
+          if-no-files-found: warn
+          retention-days: 30
+
+  published-canary-v0715-linux:
+    name: published non-Latest bridge canary from v0.7.15 (Linux, real updater)
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.published_bridge_tag != '' || inputs.expected_linux_sha256 != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Isolate the runner from every live-network address
+        run: |
+          set -euo pipefail
+          read -r -a live_ips <<< "$LIVE_NETWORK_IPS"
+          for ip in "${live_ips[@]}"; do
+            sudo iptables -I OUTPUT -d "$ip" -j REJECT
+          done
+          if curl -s --noproxy '*' --max-redirs 0 -m 5 -o /dev/null "https://149.28.32.76/health"; then
+            echo "the live network is still reachable" >&2
+            exit 1
+          fi
+      - name: Authenticate and download the published non-Latest Linux launcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_BRIDGE_TAG: ${{ inputs.published_bridge_tag }}
+          EXPECTED_LINUX_SHA256: ${{ inputs.expected_linux_sha256 }}
+          INPUT_MACOS: ${{ inputs.macos }}
+        run: |
+          set -euo pipefail
+          python3 tests/legacy-bridge/fetch_published_bridge_canary.py \
+            --repo . \
+            --pins crates/arc-legacy-bridge/pins/active.json \
+            --tag "$PUBLISHED_BRIDGE_TAG" \
+            --expected-linux-sha256 "$EXPECTED_LINUX_SHA256" \
+            --macos-input "$INPUT_MACOS" \
+            --out-binary published/arc-node-linux-x86_64 \
+            --receipt evidence/published-canary-v0715/published-asset.json \
+            --error-out evidence/published-canary-v0715/fetch-error.json
+      - name: Run the unmodified real v0.7 updater v0.7.15-direct acceptance on published bytes
+        env:
+          ARC_BRIDGE_ACCEPTANCE_SCENARIO: previous-bridge-v0715
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          chmod 0755 published/arc-node-linux-x86_64
+          bash tests/legacy-bridge/headless-v07-acceptance.sh published/arc-node-linux-x86_64 evidence/published-canary-v0715/headless
+      - name: Keep the published v0.7.15 canary evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: evidence-published-canary-v0715-linux
+          path: evidence/published-canary-v0715/
           if-no-files-found: warn
           retention-days: 30
