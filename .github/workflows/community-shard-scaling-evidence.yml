@@ -42,7 +42,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OUT_DIR: ${{ runner.temp }}/summary
         run: python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence --evidence-dir "$OUT_DIR"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: qual-summary-r45950375807-a1-rechecked-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/summary

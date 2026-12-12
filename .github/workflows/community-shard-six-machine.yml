@@ -130,7 +130,7 @@ jobs:
           python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence \
             --evidence-dir "$EVIDENCE_DIR"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() && steps.verify_public_0.outcome == 'success' }}
         with:
           name: qual-validate-r${{ github.run_id }}-a${{ github.run_attempt }}
@@ -253,7 +253,7 @@ jobs:
             --evidence-dir "$EVIDENCE_DIR" \
             --private-key-path "$PRIVATE_KEY_PATH"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() && steps.verify_public_1.outcome == 'success' }}
         with:
           name: qual-worker-identity-r${{ github.run_id }}-a${{ github.run_attempt }}-slot-${{ matrix.slot }}
@@ -317,7 +317,7 @@ jobs:
             --evidence-dir "$EVIDENCE_DIR" \
             --private-key-path "$PRIVATE_KEY_PATH"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() && steps.verify_public_2.outcome == 'success' }}
         with:
           name: qual-worker-evidence-r${{ github.run_id }}-a${{ github.run_attempt }}-slot-${{ matrix.slot }}
@@ -397,7 +397,7 @@ jobs:
           python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence \
             --evidence-dir "$EVIDENCE_DIR"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() && steps.verify_public_3.outcome == 'success' }}
         with:
           name: qual-controller-finished-r${{ github.run_id }}-a${{ github.run_attempt }}
@@ -417,7 +417,7 @@ jobs:
           python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence \
             --evidence-dir "$EVIDENCE_DIR"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() && steps.verify_public_4.outcome == 'success' }}
         with:
           name: qual-controller-evidence-r${{ github.run_id }}-a${{ github.run_attempt }}
@@ -477,7 +477,7 @@ jobs:
           python3 scripts/qualification/community_shard_six_machine.py verify-public-evidence \
             --evidence-dir "$EVIDENCE_DIR"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() && steps.verify_public_5.outcome == 'success' }}
         with:
           name: qual-summary-r${{ github.run_id }}-a${{ github.run_attempt }}

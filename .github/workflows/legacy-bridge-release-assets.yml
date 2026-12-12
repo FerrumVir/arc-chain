@@ -117,7 +117,7 @@ jobs:
           done
           rm -f dist/*.version
           ls -l dist
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: launcher-${{ matrix.label }}
           path: dist/
@@ -189,7 +189,7 @@ jobs:
             --requested-desktop-tag "$DESKTOP_TAG" \
             --desktop-source-root desktop-activation-source \
             > handoff-desktop/automatic-activation-source.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: desktop-latest-json
           path: handoff-desktop/
@@ -238,7 +238,7 @@ jobs:
           (cd "$release_dir" && sha256sum arc-node-* latest.json > SHA256SUMS)
           cat handoff/RELEASE-NOTES.md
           ls -l "$release_dir"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: legacy-bridge-release-handoff
           path: handoff/
