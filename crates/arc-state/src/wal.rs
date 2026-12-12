@@ -479,6 +479,7 @@ pub enum WalOp {
     SetRecoveryContext(RecoveryContext, Option<u64>),
     InferenceTransition(Box<InferenceTransitionRecord>),
     Rebase(Box<RebaseRecord>),
+    AgentRegistryTransition(Box<crate::agent_registry::AgentRegistryTransition>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

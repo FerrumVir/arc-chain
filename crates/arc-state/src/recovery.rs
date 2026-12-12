@@ -2292,6 +2292,7 @@ impl VerifiedRecoveryWalReplay {
             | WalOp::SetContract(..)
             | WalOp::SetIdentity(..)
             | WalOp::InferenceTransition(..)
+            | WalOp::AgentRegistryTransition(..)
             | WalOp::Rebase(..) => true,
             WalOp::SetBlock(..)
             | WalOp::SetReceipt(..)

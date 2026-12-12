@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tower_http::cors::CorsLayer;
 
+mod agent_registry;
 mod community_routing;
 pub mod community_shard_dispatch;
 pub mod community_shard_http;
@@ -2042,6 +2043,7 @@ fn build_rpc_server_state_and_router(
         .route("/contract/{address}", get(get_contract_info))
         .route("/contract/{address}/call", post(call_contract))
         .route("/agents", get(get_agents))
+        .merge(agent_registry::routes(node.state.clone()))
         .route("/faucet/claim", post(faucet_claim))
         .route("/faucet/status", get(faucet_status))
         .route("/light/snapshot", get(light_snapshot))
@@ -3541,6 +3543,11 @@ async fn submit_signed_tx(
     if node.state.verify_transaction_signature(&tx).is_err() {
         return Err(StatusCode::BAD_REQUEST.into());
     }
+    if matches!(tx.body, TxBody::AgentRegistry(_)) {
+        node.state
+            .validate_agent_registry_transaction(&tx)
+            .map_err(|_| SubmitRefusal::from(StatusCode::BAD_REQUEST))?;
+    }
     if !node.native_request_admission.allows(&tx) {
         return Err(SubmitRefusal::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4616,6 +4623,7 @@ async fn get_full_transaction(
             "constructor_args_size": b.constructor_args.len(),
             "state_rent_deposit": b.state_rent_deposit,
         }),
+        TxBody::AgentRegistry(b) => json!({"type": "AgentRegistry", "body": b}),
         TxBody::RegisterAgent(b) => json!({
             "type": "RegisterAgent",
             "agent_name": b.agent_name,
