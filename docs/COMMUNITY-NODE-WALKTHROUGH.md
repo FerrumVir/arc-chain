@@ -6,46 +6,69 @@ model loading, assignment, block inclusion, or the two-receipt earnings proof co
 in three minutes of wall-clock time. Record the verified waits, then cut them.
 At the 2026-08-31 source-freeze review cutoff, the v0.8.0 recovery candidate
 was not published or deployed; that is a tag-stable historical statement, not
-a live probe. Use this script only when the complete v0.8.29 CLI release is
+a live probe. Use this script only when the complete v0.8.32 CLI release is
 visible on GitHub and signed evidence proves the seed rollout checklist below
-has been completed. v0.8.29 remains the latest published modern release (non-global `Latest`); it
-shipped under `desktop-update-existing-validators-v1` against an attested
-validator baseline of v0.8.26 at publication, and the global `Latest` legacy
-bridge v0.7.15 still pins v0.8.29 with an unchanged installer SHA-256 (legacy
-bridge v0.7.16 has not been repinned, qualified, or published). As of
-2026-12-01, all six live production validators upgraded and independently
-finalized on exact v0.8.31 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary
-SHA-256 `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`;
-preflight run `46690258921/1` passed all 22 jobs and independent six-host quorum
-and handoff run `46745228108/1` passed with artifact `15537759924`), while
-explicit v0.8.31 release run `46745638867/1` (`release-quality` job
-`142994948004`) failed the `sdks/typescript` dev audit on `minimatch` `11.0.1`
-(`GHSA-cf2h-pxjq-68xw` high and `GHSA-c859-jr93-m5j4` moderate) before any
-release was published (separate from expected fail-closed default tag-push run
-`46745623678`); no v0.8.31 release was published, and the immutable v0.8.31 tag
-remains fixed and not published. Earlier immutable tag v0.8.30
-(`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit release run `46677060581`
-failed on `cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) also remains fixed and
-not published. Candidate v0.8.32 is not published, signed, or deployed. Keep
-install commands pinned to v0.8.29 until a new release is actually published,
-and do not record against a mixed v0.7.2/v0.7.9 fleet as though these branch
-fixes are already live.
+has been completed. v0.8.32 is the latest published modern release (published
+`2026-12-02T06:02:29Z`, GitHub release ID `465880401`, author
+`github-actions[bot]`, 30 immutable non-global `Latest` assets, explicit
+release run `46809556914/1` with 27 required jobs succeeded and 1 expected
+skipped draft-cleanup job, separate default tag-push run `46809525551` failed
+closed as expected); it shipped under `existing-recovered-chain-update-v1`
+(`SHA256SUMS` SHA-256
+`86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53`,
+`SHA256SUMS.sig` SHA-256
+`ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff`, update
+attestation SHA-256
+`093daf086cd600ed5afedd909a9c4164980341718256cdd2862be10210e54d0b`, and
+unchanged installer SHA-256
+`dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`). As of
+2026-12-02, all six live production validators upgraded and independently
+finalized on exact v0.8.32 (`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux
+x86_64 binary SHA-256
+`0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`; preflight
+run `46758791889/1` passed all 22 jobs and protected handoff run
+`46809049738/1` passed with artifact `15570247819` / digest
+`sha256:5f767ba0027af1d5ddd845f05ca5b708aa9c276fcbc27901b0da24fd49ec4d34`), so
+live validators no longer run v0.8.26, v0.8.30, or v0.8.31. Historical
+immutable tags v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit
+release run `46677060581` failed on `sdks/typescript` devDependency
+`cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) and v0.8.31
+(`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
+`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`, explicit
+release run `46745638867/1` / `release-quality` job `142994948004` failed on
+`sdks/typescript` dev `minimatch` `11.0.1` / `GHSA-cf2h-pxjq-68xw` high and
+`GHSA-c859-jr93-m5j4` moderate; separate default tag-push run `46745623678`
+failed closed as expected) remain fixed and not published. GitHub's global
+`Latest` remains legacy bridge v0.7.15 (release ID `463811451`, 7 assets),
+which still pins published v0.8.29 (`380d83ca34a433da9775ff427afc8311229a21d4`,
+historical `desktop-update-existing-validators-v1` profile against an attested
+validator baseline of v0.8.26 at publication). Next legacy bridge candidate
+v0.7.16 pins published v0.8.32 in source and is not yet qualified, published,
+or global `Latest`; both historical (v0.7.14) and direct (v0.7.15) native
+qualification, signed handoff (`desktop_tag=v0.8.32`), non-`Latest`
+publication, and both non-`Latest` published-asset canaries
+(`published-canary-linux` and `published-canary-v0715-linux`) are required
+before promoting v0.7.16 to `Latest`. Do not record against a mixed
+v0.7.2/v0.7.9 fleet as though these branch fixes are already live.
 
-The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
-As observed on 2026-12-01 (timestamp `1796158474.6879742` UTC), live community
-inventory is 8 registered identities (5 eligible whole workers, 1 ready partial
-worker covering only range `[0,6)` with 5 ranges missing, and 2 relays); the
-independent physical operator count is unknown, and validators, fixtures,
-simulations, temporary VMs/downloads, and historical 12-temporary-worker
-benchmarks are not operators. This walkthrough deliberately qualifies the whole-model headless reward path
-with `--worker-mode full`. Omitting `--model` on an eligible v0.8.29 host
-enrolls bounded canonical model preparation and partial-shard admission by
-default (use `--observer-only` for a guarded model-free observer), and omitting
+The v0.8.32 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
+As observed on 2026-12-02 (05:48–05:49 UTC across all six validator
+registries), live community inventory is 6 registered worker identities (4
+eligible whole workers and 2 ready partial workers covering `[0,6)` and
+`[6,12)`, with 4 ranges missing: `[12,17)`, `[17,22)`, `[22,27)`, `[27,32)`);
+the independent physical operator count is unknown, and validators, fixtures,
+simulations, CI runners, temporary VMs/downloads, native cohort records, and
+historical 12-temporary-worker benchmarks are not operators. This walkthrough
+deliberately qualifies the whole-model headless reward path with
+`--worker-mode full`. Omitting `--model` on an eligible v0.8.32 host enrolls
+bounded canonical model preparation and partial-shard admission by default (use
+`--observer-only` for a guarded model-free observer), and omitting
 `--worker-mode` with `--model` defaults to `auto`, which also selects
 partial-shard worker mode on eligible hosts; partial-worker readiness and
 submitted shard steps are not whole jobs or `0x25` rewards, and multi-worker
-partial-shard rewards remain disabled. This walkthrough does not claim
-complete six-range community coverage, unbounded scaling, or 100 active operators.
+partial-shard rewards remain disabled. Release qualification and publication do
+not establish live fleet adoption, complete six-range community coverage,
+unbounded scaling, or 100 active operators.
 
 ## Before recording
 
@@ -112,14 +135,14 @@ closed; the CLI flag alone cannot turn issuance on.
 Narration: “This is a plain server over SSH—no desktop and no GUI.”
 
 ```bash
-curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.29/install.sh
+curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.2 https://raw.githubusercontent.com/FerrumVir/arc-chain/v0.8.32/install.sh
 ARC_INSTALL_SHA256=dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44
 if command -v sha256sum >/dev/null 2>&1; then
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | sha256sum -c -
 else
   printf '%s  %s\n' "$ARC_INSTALL_SHA256" install.sh | shasum -a 256 -c -
 fi
-bash install.sh --version 0.8.29 --worker-mode full --model /absolute/path/to/model.gguf
+bash install.sh --version 0.8.32 --worker-mode full --model /absolute/path/to/model.gguf
 ```
 
 The pinned installer SHA-256 is

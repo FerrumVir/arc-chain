@@ -1,0 +1,50 @@
+{
+  "schema": "arc.legacy-bridge.previous-release.v2",
+  "bridge_tag": "v0.7.15",
+  "node_tag": "v0.8.29",
+  "node_commit": "380d83ca34a433da9775ff427afc8311229a21d4",
+  "assets": {
+    "arc-node-linux-aarch64": {
+      "sha256": "8db48672144b92a6bc48fb8eff31645732baa88e23dfe8af4e3836fc9af79868",
+      "size": 2363704
+    },
+    "arc-node-linux-x86_64": {
+      "sha256": "7e266bae6c9ded964280eaf6424afe64103b2af3d4de7b551c5b1e48bef6c536",
+      "size": 2884440
+    },
+    "arc-node-macos-arm64": {
+      "sha256": "29efd9558e0b85e43ebb79cfa437abf4448808ad4d48496a134967fb7bb30c92",
+      "size": 2111824
+    },
+    "arc-node-macos-x86_64": {
+      "sha256": "a12cc2c7d3ac73b27486aca57203c7327abeb521e8bc0c504c00f5a8835fdfb2",
+      "size": 2480656
+    },
+    "arc-node-windows-x86_64.exe": {
+      "sha256": "10dbc6a63127141a6c6b93b758603cc5c14f934ef3fcf7712213d8b1ea5134ea",
+      "size": 2555904
+    }
+  },
+  "node_assets": {
+    "arc-node-linux-arm64": {
+      "sha256": "79d2d79e10ff89cbd9b6d8f6686214e80c7b066bcb43af7d90c4e5156bf04fea",
+      "size": 26875448
+    },
+    "arc-node-linux-x86_64": {
+      "sha256": "b71ffb1c81d000a9ff0b78adb315dea290f447a9110f2fc68b5d243b829abf2f",
+      "size": 31513368
+    },
+    "arc-node-macos-arm64": {
+      "sha256": "5acde3f14ff1bf2496ba46a1cfce844083e78af84e1d6d2947db6608b1aaf764",
+      "size": 23466656
+    },
+    "arc-node-macos-x86_64": {
+      "sha256": "0433b9db1350ad9d6fee8f4f8a2b1962c75719eee21f1e7fca873f994bf2548b",
+      "size": 28213924
+    },
+    "arc-node-windows-x86_64.exe": {
+      "sha256": "5aac95fadaacc706c592ea257d3fa1417e59fa37a577f64303cc3be07588ef71",
+      "size": 28838912
+    }
+  }
+}

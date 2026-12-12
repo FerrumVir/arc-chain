@@ -18,6 +18,83 @@ All notable changes to ARC Chain are tracked here. This project follows
 >   which was merged to main only on 2026-06-16 (f6bee03).
 > - **Nothing on the live network runs v0.7.11.**
 
+## v0.8.32 - Published modern release and v0.7.16 legacy-bridge candidate (2026-12-02)
+
+> **Publication and candidate note:** Modern v0.8.32 is published (non-global
+> `Latest`) and live on all six production validators. GitHub's global `Latest`
+> remains legacy bridge v0.7.15 (pinning v0.8.29). Legacy bridge candidate
+> v0.7.16 (pinning published v0.8.32) is checked in and is not yet qualified,
+> published, or promoted to `Latest`. This entry does not claim installed-node
+> uptake, complete six-range community coverage, or 100 active operators.
+
+- Published immutable modern release v0.8.32 on `2026-12-02T06:02:29Z`
+  (GitHub release ID `465880401`, author `github-actions[bot]`, 30 immutable
+  non-global `Latest` assets, explicit release run `46809556914/1` with 27
+  required jobs succeeded and 1 expected skipped draft-cleanup job; separate
+  default tag-push run `46809525551` failed closed as expected) from exact
+  commit `72d09e128bda379d91c75d6d70980eba13d34bab` under the
+  `existing-recovered-chain-update-v1` release profile (owner-signed
+  `SHA256SUMS` SHA-256
+  `86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53`,
+  `SHA256SUMS.sig` SHA-256
+  `ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff`, update
+  attestation SHA-256
+  `093daf086cd600ed5afedd909a9c4164980341718256cdd2862be10210e54d0b`, and
+  unchanged `install.sh` SHA-256
+  `dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`). The
+  v0.8.32 update profile refuses legacy v0.7 migration.
+- All six live production validators (`ams`, `nyc`, `lax`, `lhr`, `nrt`,
+  `sgp`) upgraded and independently finalized on exact v0.8.32
+  (`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux x86_64 binary SHA-256
+  `0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`; preflight
+  run `46758791889/1` passed all 22 jobs and protected handoff run
+  `46809049738/1` passed with artifact `15570247819` / digest
+  `sha256:5f767ba0027af1d5ddd845f05ca5b708aa9c276fcbc27901b0da24fd49ec4d34`),
+  so live validators no longer run v0.8.26, v0.8.30, or v0.8.31. Historical
+  immutable tags v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit
+  release run `46677060581` failed on `sdks/typescript` devDependency
+  `cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) and v0.8.31
+  (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
+  `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`, explicit
+  release run `46745638867/1` / `release-quality` job `142994948004` failed on
+  `sdks/typescript` dev `minimatch` `11.0.1` / `GHSA-cf2h-pxjq-68xw` high and
+  `GHSA-c859-jr93-m5j4` moderate; separate default tag-push run `46745623678`
+  failed closed as expected) remain fixed and not published.
+- Prepare next unpublished legacy bridge candidate v0.7.16
+  (`crates/arc-legacy-bridge/Cargo.toml` = `0.7.16`,
+  `crates/arc-legacy-bridge/pins/active.json` pinning published v0.8.32, and
+  checked-in `crates/arc-legacy-bridge/fixtures/v0.8.32/SHA256SUMS{,.sig}`),
+  while GitHub's global `Latest` remains published legacy bridge v0.7.15
+  (release ID `463811451`, 7 assets, published 30 Nov 2026, still pinning
+  published v0.8.29 / `380d83ca34a433da9775ff427afc8311229a21d4`, historical
+  `desktop-update-existing-validators-v1` profile against an attested validator
+  baseline of v0.8.26 at publication).
+- Add direct v0.7.15 upgrade acceptance
+  (`tests/legacy-bridge/previous-release-v0715.json` schema
+  `arc.legacy-bridge.previous-release.v2`,
+  `tests/legacy-bridge/headless-v0715-upgrade-scenario.sh`, scenario
+  `previous-bridge-v0715`) and a second non-`Latest` published-asset canary
+  (`published-canary-v0715-linux`) in `.github/workflows/legacy-bridge.yml`,
+  preserving historical v0.7.14/v0.8.13 acceptance (`previous-bridge` /
+  `published-canary-linux`) and signed historical v0.8.29 fixtures
+  (`crates/arc-legacy-bridge/fixtures/v0.8.29/SHA256SUMS{,.sig}` and
+  `HISTORICAL_V0829_*` unit tests). Candidate v0.7.16 is not yet qualified,
+  published, or global `Latest`; both historical (v0.7.14) and direct (v0.7.15)
+  native qualification, signed handoff (`desktop_tag=v0.8.32`), initial
+  non-`Latest` publication, and both non-`Latest` published-asset canaries
+  (`published-canary-linux` and `published-canary-v0715-linux`) are required
+  before promoting v0.7.16 to `Latest`.
+- As observed on 2026-12-02 (05:48–05:49 UTC across all six validator
+  registries), live community inventory is 6 registered worker identities (4
+  eligible whole workers and 2 ready partial workers covering `[0,6)` and
+  `[6,12)`, with 4 ranges missing: `[12,17)`, `[17,22)`, `[22,27)`,
+  `[27,32)`); the independent physical operator count is unknown, multi-worker
+  partial-shard rewards remain disabled, and validators, fixtures, simulations,
+  CI runners, temporary VMs/downloads, native cohort records, and historical
+  12-temporary-worker benchmarks are not operators. The dated 2026-12-01
+  v0.8.32 release-preparation entry below is preserved unchanged as
+  pre-publication history.
+
 ## v0.8.32 - Release-preparation snapshot (2026-12-01)
 
 > **Candidate note:** This entry records the v0.8.32 release-preparation

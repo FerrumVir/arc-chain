@@ -1,35 +1,55 @@
 # Getting Started with ARC Node
 
-> **Release and deployment status (2026-12-01):** v0.8.29 remains the latest
-> published modern release (non-global `Latest`); it shipped under
-> `desktop-update-existing-validators-v1` against an attested validator
-> baseline of v0.8.26 at publication, and the global `Latest` legacy bridge
-> v0.7.15 still pins v0.8.29 (legacy bridge v0.7.16 has not been repinned,
-> qualified, or published). All six live production validators upgraded and
-> independently finalized on exact v0.8.31
+> **Release and deployment status (2026-12-02):** v0.8.32 is the latest
+> published modern release (published `2026-12-02T06:02:29Z`, GitHub release ID
+> `465880401`, author `github-actions[bot]`, 30 immutable non-global `Latest`
+> assets, explicit release run `46809556914/1` with 27 required jobs succeeded
+> and 1 expected skipped draft-cleanup job, separate default tag-push run
+> `46809525551` failed closed as expected); it shipped under
+> `existing-recovered-chain-update-v1` (`SHA256SUMS` SHA-256
+> `86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53`,
+> `SHA256SUMS.sig` SHA-256
+> `ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff`, update
+> attestation SHA-256
+> `093daf086cd600ed5afedd909a9c4164980341718256cdd2862be10210e54d0b`, and
+> unchanged installer SHA-256
+> `dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`). All six
+> live production validators upgraded and independently finalized on exact
+> v0.8.32 (`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux x86_64 binary
+> SHA-256 `0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`;
+> preflight run `46758791889/1` passed all 22 jobs and protected handoff run
+> `46809049738/1` passed with artifact `15570247819` / digest
+> `sha256:5f767ba0027af1d5ddd845f05ca5b708aa9c276fcbc27901b0da24fd49ec4d34`), so
+> live validators no longer run v0.8.26, v0.8.30, or v0.8.31. Historical
+> immutable tags v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit
+> release run `46677060581` failed on `sdks/typescript` devDependency
+> `cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) and v0.8.31
 > (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
-> `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
-> run `46690258921/1` passed all 22 jobs and independent six-host quorum and
-> handoff run `46745228108/1` passed with artifact `15537759924`), so live
-> validators no longer run v0.8.26 or v0.8.30. However, explicit v0.8.31
-> release run `46745638867/1` (`release-quality` job `142994948004`) failed the
-> `sdks/typescript` dev audit on `minimatch` `11.0.1` (`GHSA-cf2h-pxjq-68xw`
-> high and `GHSA-c859-jr93-m5j4` moderate) before any release was published
-> (separate from expected fail-closed default tag-push run `46745623678`); no
-> v0.8.31 release was published, and the immutable v0.8.31 tag remains fixed
-> and not published. Earlier immutable tag v0.8.30
-> (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit release run
-> `46677060581` failed on `cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) also
-> remains fixed and not published. Candidate v0.8.32 is not published, signed,
-> or deployed. As observed on 2026-12-01 (timestamp `1796158474.6879742` UTC),
-> live community inventory is 8 registered identities (5 eligible whole
-> workers, 1 ready partial worker covering only range `[0,6)` with 5 ranges
-> missing, and 2 relays); the independent physical operator count is unknown,
-> multi-worker partial-shard rewards remain disabled, there is no complete
+> `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`, explicit
+> release run `46745638867/1` / `release-quality` job `142994948004` failed on
+> `sdks/typescript` dev `minimatch` `11.0.1` / `GHSA-cf2h-pxjq-68xw` high and
+> `GHSA-c859-jr93-m5j4` moderate; separate default tag-push run `46745623678`
+> failed closed as expected) remain fixed and not published. GitHub's global
+> `Latest` remains legacy bridge v0.7.15 (release ID `463811451`, 7 assets),
+> which still pins published v0.8.29 (`380d83ca34a433da9775ff427afc8311229a21d4`,
+> historical `desktop-update-existing-validators-v1` profile against an attested
+> validator baseline of v0.8.26 at publication). Next legacy bridge candidate
+> v0.7.16 pins published v0.8.32 in source and is not yet qualified, published,
+> or global `Latest`; both historical (v0.7.14) and direct (v0.7.15) native
+> qualification, signed handoff (`desktop_tag=v0.8.32`), non-`Latest`
+> publication, and both non-`Latest` published-asset canaries
+> (`published-canary-linux` and `published-canary-v0715-linux`) are required
+> before promoting v0.7.16 to `Latest`. As observed on 2026-12-02
+> (05:48–05:49 UTC across all six validator registries), live community
+> inventory is 6 registered worker identities (4 eligible whole workers and 2
+> ready partial workers covering `[0,6)` and `[6,12)`, with 4 ranges missing:
+> `[12,17)`, `[17,22)`, `[22,27)`, `[27,32)`); the independent physical operator
+> count is unknown, multi-worker partial-shard rewards remain disabled,
+> publication does not prove installed-node uptake, there is no complete
 > six-range community pipeline or 100-operator claim, and validators, fixtures,
-> simulations, temporary VMs/downloads, and historical 12-temporary-worker
-> benchmarks are not operators. Keep desktop downloads pinned to published
-> v0.8.29 until a new release is actually published.
+> simulations, CI runners, temporary VMs/downloads, native cohort records, and
+> historical 12-temporary-worker benchmarks are not operators. The v0.8.32
+> update profile refuses legacy v0.7 migration.
 
 > **Status (2026-11-02):** v0.8.16 was released on 2026-10-27. On 2026-10-31
 > at 03:23 UTC, all six validators reported v0.8.16 and returned the same
@@ -105,7 +125,7 @@ Windows version only after a release-blocking runtime test covers it.
 ### Linux (Ubuntu / Debian)
 
 Use the normalized desktop asset name from the
-[v0.8.29 release](https://github.com/FerrumVir/arc-chain/releases/tag/v0.8.29):
+[v0.8.32 release](https://github.com/FerrumVir/arc-chain/releases/tag/v0.8.32):
 
 ```bash
 sudo apt install ./arc-desktop-linux-x86_64.deb
@@ -152,7 +172,7 @@ environment, or logs. The phrase is excluded from frontend `localStorage` and
 is never sent to a server by the identity flow. The app-data directory and
 store are owner-validated through open handles (`0700`/`0600` on Unix; a
 protected current-user/SYSTEM/Administrators DACL on Windows), and writes are
-atomic/no-follow. v0.8.29 does not yet use an OS keychain. Save a separate
+atomic/no-follow. v0.8.32 does not yet use an OS keychain. Save a separate
 offline backup: ARC Node has no “forgot password” recovery.
 
 Click **Continue**.
@@ -180,7 +200,7 @@ You can change either answer later: **Settings → Contribute compute** turns it
 on or off (off stops ARC jobs and frees that memory), and **Settings → Compute
 contribution** sets how many cores jobs may use. Click **Continue**.
 
-In v0.8.29, an existing eligible installation that has no saved compute opt-out
+Since v0.8.29 (including v0.8.32), an existing eligible installation that has no saved compute opt-out
 is enrolled automatically at startup without the earlier upgrade opt-in dialog:
 it verifies or prepares the pinned canonical model in the background and selects
 partial-shard worker mode when host memory and offline admission qualify. An

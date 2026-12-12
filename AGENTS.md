@@ -698,22 +698,27 @@ request-success evidence.
 ## Releases and versions
 
 The separate legacy bridge v0.7.15 was published and promoted to global Latest
-on 30 Nov 2026 at merge `0f99b4651cb0a1d02245ee53eb83b59db9afc997`. It pins the
-immutable, owner-signed v0.8.29 node release at
-`380d83ca34a433da9775ff427afc8311229a21d4`. `pins/active.json` was regenerated
-from the published release with `pin-release.py --tag v0.8.29 --write`.
-The authentic published `SHA256SUMS` and `SHA256SUMS.sig` fixtures and their
-Rust `include_bytes!`/assertion references bind the same release.
+on 30 Nov 2026 at merge `0f99b4651cb0a1d02245ee53eb83b59db9afc997` (GitHub
+release ID `463811451`, 7 assets, Linux launcher SHA-256
+`7e266bae6c9ded964280eaf6424afe64103b2af3d4de7b551c5b1e48bef6c536`). It remains
+GitHub's global Latest and still pins the immutable, owner-signed v0.8.29 node
+release at `380d83ca34a433da9775ff427afc8311229a21d4`. For v0.7.15,
+`pins/active.json` was regenerated from published v0.8.29 with
+`pin-release.py --tag v0.8.29 --write`; those authentic published v0.8.29
+`SHA256SUMS` and `SHA256SUMS.sig` fixtures remain preserved under
+`crates/arc-legacy-bridge/fixtures/v0.8.29/` (`HISTORICAL_V0829_*` tests).
 Automatic handoff runs derive
 `desktop_tag` from `pins/active.json`, and any explicit `desktop_tag` or
 `latest.json` mismatch against `pins/active.json` fails closed before
 fetch/build/signature checks and again at handoff assembly. GitHub's published
-global Latest is v0.7.15 after native acceptance run `46483144826`, signed
-handoff run `46483148204`, and non-Latest published-asset canary `46490743797`
-passed. Modern v0.8 releases (including v0.8.29) must remain non-Latest;
-v0.7 desktop Settings checks now discover v0.8.29 through the bridge's
-`latest.json`. Publication does not establish installed-node uptake or live
-shard coverage. The headless acceptance runs both a fresh v0.7
+global Latest remains v0.7.15 after its v0.7.15-specific native acceptance run
+`46483144826`, signed handoff run `46483148204`, and non-Latest published-asset
+canary `46490743797` passed (those links apply only to published v0.7.15 and do
+not qualify candidate v0.7.16). Modern v0.8 releases (including published
+v0.8.29 and v0.8.32) must remain non-Latest;
+v0.7 desktop Settings checks currently discover v0.8.29 through the published
+v0.7.15 bridge's `latest.json` on global Latest. Publication does not establish
+installed-node uptake or live shard coverage. The headless acceptance runs both a fresh v0.7
 install and an existing immutable v0.7.14 bridge; the latter checks that the
 update from v0.8.13 to the pinned v0.8.29 node release preserves the bridge
 identity, data directory, WAL prefix, genesis
@@ -778,65 +783,96 @@ draining an armed receipt; missing prior verified bytes preserve the recovery
 fence. A private lifecycle nonce binds the namespace and spawned node. macOS
 desktop helpers use close-on-exec EOF supervision and validate the exact legacy
 path to node-directory binding. Unix promotion checks shutdown again after
-restoring signal handlers, and exhausted stop grace is not restarted. These
-changes still require native qualification and the non-Latest published-asset
-canary before promotion to Latest.
+restoring signal handlers, and exhausted stop grace is not restarted.
 Fresh headless acceptance waits for default-enrolled shard promotion and completed
 local startup before checking node identity, role, pins and state. Loading health
 alone cannot qualify it. Restart and corrupt-cache recovery repeat that readiness
 proof; rejected model choices preserve the verified model record, and reinstall
 preserves the subsequently saved compute opt-out.
-The pinned `v0.8.29` node release supports bounded `--check-header-only`
-qualification and disables model autodiscovery on observer launches.
+Both `v0.8.29` (pinned by published v0.7.15) and `v0.8.32` (pinned by candidate
+v0.7.16) support bounded `--check-header-only` qualification and disable model
+autodiscovery on observer launches.
 Explicit `full` bypasses preflight, and explicit `shard` fails closed.
 The legacy workflow also accepts a published bridge tag and its expected Linux
-x86_64 SHA-256 from the qualified handoff. This separate read-only canary
-checks the immutable non-Latest release against the exact checked-out tag,
-compiled pins and signed node manifest, then gives the downloaded launcher
-to the unmodified previous-bridge headless updater acceptance on an isolated
-Linux runner. It builds no replacement launcher and records published-asset
-evidence separately. Promote the bridge to Latest only after that canary
-passes; its runner does not count as an independent operator.
+x86_64 SHA-256 from the qualified handoff. Those separate read-only canaries
+check the immutable non-Latest release against the exact checked-out tag,
+compiled pins and signed node manifest, then give the downloaded launcher
+to the unmodified previous-bridge headless updater acceptance on isolated
+Linux runners (`published-canary-linux` from v0.7.14 and
+`published-canary-v0715-linux` from v0.7.15). They build no replacement launcher
+and record published-asset evidence separately. Promote a bridge candidate to
+Latest only after both historical and direct canaries pass; their runners do
+not count as independent operators.
 Rollback and original-binary preservation classify exact version output and
 reject every bridge executable, including an older bridge version. An existing
 preserved original is never replaced by a later updater's previous binary.
 
-The checked-in candidate is 0.8.32 (unpublished and undeployed); the latest
-published modern release remains 0.8.29 (non-global `Latest`, source
-`380d83ca34a433da9775ff427afc8311229a21d4`, 30 assets), and the global `Latest`
-legacy bridge v0.7.15 still pins v0.8.29 (source
-`0f99b4651cb0a1d02245ee53eb83b59db9afc997`, unchanged `install.sh` SHA-256;
-legacy bridge v0.7.16 has not been repinned, qualified, or published). v0.8.29
-shipped under `desktop-update-existing-validators-v1` with an attested validator
-baseline of v0.8.26 at publication. As of 2026-12-01, all six live production validators
-upgraded and independently finalized on exact v0.8.31
+The next legacy bridge candidate checked in on this branch is v0.7.16
+(`crates/arc-legacy-bridge/Cargo.toml` = `0.7.16`,
+`crates/arc-legacy-bridge/pins/active.json` pinning published v0.8.32 at
+`72d09e128bda379d91c75d6d70980eba13d34bab`, `SHA256SUMS` SHA-256
+`86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53`,
+`SHA256SUMS.sig` SHA-256
+`ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff`, with
+checked-in `crates/arc-legacy-bridge/fixtures/v0.8.32/SHA256SUMS{,.sig}` and
+preserved historical `crates/arc-legacy-bridge/fixtures/v0.8.29/SHA256SUMS{,.sig}`
+plus `HISTORICAL_V0829_*` unit tests). It adds direct v0.7.15 upgrade
+acceptance (`tests/legacy-bridge/previous-release-v0715.json` schema
+`arc.legacy-bridge.previous-release.v2`,
+`tests/legacy-bridge/headless-v0715-upgrade-scenario.sh`, scenario
+`previous-bridge-v0715` in `.github/workflows/legacy-bridge.yml` alongside
+`fresh` and historical `previous-bridge`) and the second non-Latest
+published-asset canary `published-canary-v0715-linux` alongside
+`published-canary-linux`. Candidate v0.7.16 is not yet qualified, published, or
+global Latest; both historical (v0.7.14) and direct (v0.7.15) native
+qualification, signed handoff (`desktop_tag=v0.8.32`), non-Latest publication,
+and both non-Latest published-asset canaries (`published-canary-linux` and
+`published-canary-v0715-linux`) are required before promoting v0.7.16 to Latest.
+
+The latest published modern release is v0.8.32 (workspace and desktop manifests
+at `0.8.32`; published `2026-12-02T06:02:29Z`, GitHub release ID `465880401`,
+author `github-actions[bot]`, 30 immutable non-global `Latest` assets, explicit
+release run `46809556914/1` with 27 required jobs succeeded and 1 expected
+skipped draft-cleanup job, separate expected fail-closed default tag-push run
+`46809525551`, `SHA256SUMS` SHA-256
+`86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53`,
+`SHA256SUMS.sig` SHA-256
+`ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff`, update
+attestation SHA-256
+`093daf086cd600ed5afedd909a9c4164980341718256cdd2862be10210e54d0b`, and
+unchanged `install.sh` SHA-256
+`dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`). v0.8.32
+shipped under `existing-recovered-chain-update-v1` (which refuses legacy v0.7
+migration in `install.sh` and does not authorize legacy validator retirement).
+As of 2026-12-02, all six live production validators (`ams`, `nyc`, `lax`,
+`lhr`, `nrt`, `sgp`) upgraded and independently finalized on exact v0.8.32
+(`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux x86_64 binary SHA-256
+`0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`; preflight
+run `46758791889/1` passed all 22 jobs and protected handoff run
+`46809049738/1` passed with artifact `15570247819` / digest
+`sha256:5f767ba0027af1d5ddd845f05ca5b708aa9c276fcbc27901b0da24fd49ec4d34`), so
+live validators no longer run v0.8.26, v0.8.30, or v0.8.31. Historical
+immutable tags v0.8.30 (`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit
+release run `46677060581` failed on `sdks/typescript` devDependency
+`cross-spawn` `7.0.6` / `GHSA-ghv9-86vm-4v8m`) and v0.8.31
 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
-`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
-run `46690258921/1` passed all 22 jobs, independent six-host quorum and handoff
-run `46745228108/1` passed with artifact `15537759924`, and all six post-soak
-live cryptographic qualification proofs verified), so live validators no longer
-run v0.8.26 or v0.8.30. However, modern v0.8.31 was not published: explicit
-release run `46745638867/1` (`release-quality` job `142994948004`) failed the
-`sdks/typescript` dev audit on `minimatch` `11.0.1` (`GHSA-cf2h-pxjq-68xw` high
-and `GHSA-c859-jr93-m5j4` moderate) before any release was published (separate
-from expected fail-closed default tag-push run `46745623678`); no v0.8.31
-release was published, and the immutable v0.8.31 tag remains fixed and not
-published. Earlier immutable tag v0.8.30
-(`d7752d719dc4c4678ffc6b39f3c46adb23c352be`, explicit release run `46677060581`
-failed on `sdks/typescript` devDependency `cross-spawn` `7.0.6` /
-`GHSA-ghv9-86vm-4v8m`) also remains fixed and not published. Candidate v0.8.32
-pins `minimatch` `11.0.8` in `sdks/typescript` to address `GHSA-cf2h-pxjq-68xw`
-and `GHSA-c859-jr93-m5j4` without an audit exception (with no runtime source
-changes beyond version manifests; `crates/arc-legacy-bridge` stays `0.7.15`)
-and remains unpublished, unsigned, and undeployed (do not repin active install
-links until a new release is actually published). As observed on 2026-12-01
-(timestamp `1796158474.6879742` UTC), live community inventory is 8 registered
-identities (5 eligible whole workers, 1 ready partial worker covering only
-range `[0,6)` with 5 ranges missing, and 2 relays); the independent physical
-operator count is unknown—not a complete six-range community pipeline and not
-100 active operators (validators, fixtures, simulations, temporary
-VMs/downloads, and historical 12-temporary-worker benchmarks are not
-operators). The headless installer defaults `--worker-mode`
+`62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`, explicit
+release run `46745638867/1` / `release-quality` job `142994948004` failed on
+`sdks/typescript` dev `minimatch` `11.0.1` / `GHSA-cf2h-pxjq-68xw` high and
+`GHSA-c859-jr93-m5j4` moderate; separate expected fail-closed default tag-push
+run `46745623678`) remain fixed and not published. GitHub's global `Latest`
+remains legacy bridge v0.7.15 (release ID `463811451`, 7 assets), which still
+pins published v0.8.29 (`380d83ca34a433da9775ff427afc8311229a21d4`, historical
+`desktop-update-existing-validators-v1` profile against an attested validator
+baseline of v0.8.26 at publication). As observed on 2026-12-02 (05:48–05:49
+UTC across all six validator registries), live community inventory is 6
+registered worker identities (4 eligible whole workers and 2 ready partial
+workers covering `[0,6)` and `[6,12)`, with 4 ranges missing: `[12,17)`,
+`[17,22)`, `[22,27)`, `[27,32)`); the independent physical operator count is
+unknown—publication does not prove live fleet uptake, not a complete six-range
+community pipeline, and not 100 active operators (validators, fixtures,
+simulations, CI runners, temporary VMs/downloads, native cohort records, and
+historical 12-temporary-worker benchmarks are not operators). The headless installer defaults `--worker-mode`
 to `auto`. With a model it qualifies the pinned community partial-shard mode
 through the node's offline `community-shard-worker --check-only` command. The
 qualification requires the desktop's nominal 16 GB floor, available-memory
@@ -978,29 +1014,39 @@ Other packaging commands remain single-attempt.
   (0.8.20 at 8949910b).
 - List tags by date with `git for-each-ref --sort=-creatordate refs/tags`. An
   older pre-release tag sorts above v0.8.x under version sort.
-- `CHANGELOG.md` is newest first. Its v0.8.32 entry is a release-preparation
-  snapshot dated 2026-12-01 for the unpublished, unsigned, undeployed
-  candidate, preserving historical v0.8.31 and v0.8.30 entries while recording
-  the deployed-but-unpublished v0.8.31 validator rollout, failed v0.8.31
-  publication audit, and earlier unpublished v0.8.30 tag without claiming
-  v0.8.32 publication or deployment.
+- `CHANGELOG.md` is newest first. Its top 2026-12-02 entry records the
+  published modern v0.8.32 release (live on all six production validators under
+  `existing-recovered-chain-update-v1`), unchanged global `Latest` legacy
+  bridge v0.7.15 (still pinning v0.8.29), and next unpublished legacy bridge
+  candidate v0.7.16 (pinning published v0.8.32 with direct v0.7.15 upgrade
+  acceptance and dual published canaries), while preserving the historical
+  2026-12-01 v0.8.32, 2026-12-01 v0.8.31, 2026-11-30 v0.8.30, and 2026-08-31
+  v0.8.0 release-preparation snapshots unchanged below it.
 - `.github/workflows/release.yml` runs on a `v*.*.*` tag push or a manual
   dispatch (lines 8-12). The current procedures are
   `scripts/release/EXISTING-CHAIN-UPDATE.md` and `scripts/recovery/README.md`.
-- The doc contract test pins the unpublished candidate at 0.8.32 (snapshot date
-  2026-12-01), the latest published modern release at 0.8.29 (with the global
-  `Latest` legacy bridge v0.7.15 still pinning v0.8.29 and the exact published
-  installer digest unchanged, and `crates/arc-legacy-bridge` kept at 0.7.15),
-  the published v0.8.29 release's historical attested validator baseline at
-  v0.8.26 under `desktop-update-existing-validators-v1`, the earlier fixed
-  unpublished tag v0.8.30, and the dated live validator deployment at v0.8.31
-  (tagged and deployed, publication blocked before release). It fails if active
-  docs describe v0.8.26 or v0.8.30 as the live validator fleet, retain stale
-  two-partial-worker live-capacity counts, conflate the v0.8.30 or v0.8.31 tags
-  or validator deployment with a published release, conflate unpublished legacy
-  bridge v0.7.16 with a published release, or repin active install links to
-  unpublished v0.8.30, v0.8.31, or v0.8.32; historical version observations and
-  the dated v0.8.31 preparation snapshot remain preserved. The contract checks the current-status
+- The doc contract test pins the published modern release at 0.8.32 (published
+  `2026-12-02T06:02:29Z`, release ID `465880401`, 30 non-`Latest` assets under
+  `existing-recovered-chain-update-v1`, live on all six validators, matching
+  workspace and desktop manifests and the exact published installer digest),
+  the unchanged global `Latest` legacy bridge at 0.7.15 (release ID
+  `463811451`, still pinning v0.8.29), the next unpublished legacy bridge
+  candidate at 0.7.16 (matching `crates/arc-legacy-bridge/Cargo.toml` and
+  `crates/arc-legacy-bridge/pins/active.json` pinning v0.8.32, plus direct
+  v0.7.15 upgrade fixture/scenario and second published canary in
+  `.github/workflows/legacy-bridge.yml`), and the historical fixed-unpublished
+  tags v0.8.30 and v0.8.31. It fails if active docs or the current top
+  changelog entry describe v0.8.26, v0.8.29, v0.8.30, or v0.8.31 as the live
+  validator fleet, describe v0.8.29 as the newest published modern release or
+  v0.8.32 as unpublished/undeployed, retain stale 2026-12-01 or earlier
+  live-capacity counts, conflate v0.8.30 or v0.8.31 with a published release,
+  attribute the v0.8.32 pin to published v0.7.15, conflate candidate v0.7.16
+  with a qualified, published, or global `Latest` bridge, or treat publication
+  as proof of live fleet adoption, complete six-range community coverage, or
+  100 active operators; historical dated snapshots (including the 2026-12-01
+  v0.8.32
+  release-preparation entry, 2026-11-02 v0.8.16, and 2026-08-31 v0.8.0) remain
+  preserved. The contract checks the current-status
   heading link, enforces headless `--worker-mode` (`auto`, `full`, `shard`),
   same-version `worker-policy.conf` reconciliation, and explicit
   `--worker-mode full` in the whole-job reward walkthrough, fails if current
