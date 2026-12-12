@@ -35,7 +35,7 @@ All notable changes to ARC Chain are tracked here. This project follows
   source changes beyond the candidate version; `crates/arc-legacy-bridge`
   remains at `0.7.15`.
 
-As observed on 2026-12-01, all six live production validators upgraded and
+As observed on 2026-12-01, all six live public test network validators upgraded and
 independently finalized on exact v0.8.31
 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
 `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight

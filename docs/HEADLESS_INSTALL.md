@@ -50,7 +50,7 @@ legacy bridge v0.7.15 still pins v0.8.29 with an unchanged installer SHA-256
 The v0.8.29 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 An exact protected tag and verified installer do not reconstruct those inputs.
 
-**Release and deployment status (2026-12-01):** All six live production
+**Release and deployment status (2026-12-01):** All six live public test network
 validators upgraded and independently finalized on exact v0.8.31
 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
 `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
