@@ -5,9 +5,6 @@ import duckdb
 
 from arc_antirug import config
 
-BAR_SECONDS = 10
-MIN_PRICED_LAMPORTS = 10_000_000
-
 
 def local_connection(threads: int = 2, memory: str = "14GB") -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
@@ -24,7 +21,7 @@ def load_tokens(con: duckdb.DuckDBPyConnection, data: Path, window: Tuple[int, i
         CREATE OR REPLACE TABLE token AS
         SELECT l.*, CASE WHEN g.tg >= l.t0 THEN g.tg END AS tg, g.pool_sol, g.pool_tokens,
                CASE WHEN g.pool_sol >= {config.POOL_STANDARD_MIGRATION_SOL} THEN {config.POOL_VIRTUAL_SOL} ELSE 0 END
-                 AS pool_virtual_sol
+                 AS pool_virtual_sol, coalesce(g.pool_sol < {config.POOL_STANDARD_MIGRATION_SOL}, false) AS micro_pool
         FROM '{data}/launches.parquet' l LEFT JOIN '{data}/graduations.parquet' g USING (mint_id)
         WHERE l.sol_quoted AND l.t0 >= {start} AND l.t0 < {end}""")
 
@@ -47,7 +44,7 @@ def load_events(con: duckdb.DuckDBPyConnection, data: Path, window: Tuple[int, i
             WHERE s.ts >= {start} AND s.ts < {last} AND s.mint_id IN (SELECT mint_id FROM token)
         ), quoted AS (
             SELECT a.*, k.pool_virtual_sol,
-                   CASE WHEN a.sol >= {MIN_PRICED_LAMPORTS / 1e9} AND a.tok > 0 THEN a.sol / a.tok END AS price,
+                   CASE WHEN a.sol >= {config.MIN_PRICED_SOL} AND a.tok > 0 THEN a.sol / a.tok END AS price,
                    sqrt(k.pool_sol * k.pool_tokens * a.sol / nullif(a.tok, 0)) AS pool_sol
             FROM amm a JOIN token k USING (mint_id)
         ), merged AS (
@@ -63,15 +60,15 @@ def load_events(con: duckdb.DuckDBPyConnection, data: Path, window: Tuple[int, i
         SELECT *, row_number() OVER (PARTITION BY mint_id ORDER BY slot, amm, tx, tie) AS seq FROM merged""")
 
 
-def load_bars(con: duckdb.DuckDBPyConnection) -> None:
+def load_bars(con: duckdb.DuckDBPyConnection, data: Path) -> None:
     con.execute(f"""
         CREATE OR REPLACE TABLE bar AS
-        SELECT e.mint_id, (e.ts // {BAR_SECONDS}) * {BAR_SECONDS} AS tick, e.amm,
+        SELECT e.mint_id, (e.ts // {config.BAR_SECONDS}) * {config.BAR_SECONDS} AS tick, e.amm,
                CASE WHEN e.amm THEN sum(e.sol) FILTER (e.price IS NOT NULL) / sum(e.tok) FILTER (e.price IS NOT NULL)
                     ELSE arg_max(e.price, e.seq) END AS close,
                arg_max(e.real_sol, e.seq) FILTER (e.price IS NOT NULL) AS real_sol,
                sum(e.sol) AS volume_sol, count(*) FILTER (NOT e.is_buy) AS sells
-        FROM event e GROUP BY e.mint_id, (e.ts // {BAR_SECONDS}) * {BAR_SECONDS}, e.amm""")
+        FROM event e GROUP BY e.mint_id, (e.ts // {config.BAR_SECONDS}) * {config.BAR_SECONDS}, e.amm""")
     con.execute("""
         CREATE OR REPLACE TABLE priced_bar AS
         SELECT b.mint_id, b.tick, b.amm, b.close AS price, b.volume_sol, b.sells,
@@ -79,6 +76,15 @@ def load_bars(con: duckdb.DuckDBPyConnection) -> None:
                         WHEN b.amm THEN greatest(sqrt(k.pool_sol * k.pool_tokens * b.close) - k.pool_virtual_sol, 0)
                         ELSE b.real_sol END AS liquidity_sol
         FROM bar b JOIN token k USING (mint_id)""")
+    con.execute(f"""
+        CREATE OR REPLACE TABLE path_bar AS
+        SELECT mint_id, tick, price AS low, price AS high, price AS close, liquidity_sol AS low_liquidity,
+               liquidity_sol, sells
+        FROM priced_bar
+        UNION ALL
+        SELECT f.mint_id, f.minute, f.low, f.high, f.close, 2 * f.low_reserve_sol, 2 * f.reserve_sol, f.sells
+        FROM '{data}/swap_bars_24h/*.parquet' f JOIN token k USING (mint_id)
+        WHERE f.minute >= k.tg + {config.POST_RETENTION}""")
 
 
 def load_gaps(con: duckdb.DuckDBPyConnection, data: Path) -> None:

@@ -1,22 +1,12 @@
 import { performance } from "node:perf_hooks";
-import { ARTIFACTS, loadFixtures, type Fixture } from "./fixtures.mjs";
-import { AntiRugScorer, type Score } from "./scorer.mjs";
+import { ARTIFACTS, loadFixtures, matchesReference, type Fixture } from "./fixtures.mjs";
+import { AntiRugScorer } from "./scorer.mjs";
 
 const ROUNDS = 5_000;
 const P99_LIMIT_MS = 50;
-const TOLERANCE = 1e-6;
 
 function quantile(sorted: readonly number[], share: number): number {
   return sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))] ?? Number.NaN;
-}
-
-function matches(actual: Score, expected: Fixture["expected"]): boolean {
-  const pairs: ReadonlyArray<readonly [number | null, number | undefined]> = [
-    [actual.rugProbability, expected.rug_probability],
-    [actual.surviveProbability, expected.survive_probability],
-    [actual.organicSurvivalProbability, expected.organic_probability],
-  ];
-  return pairs.every(([left, right]) => Math.abs((left ?? 0) - (right ?? 0)) <= TOLERANCE);
 }
 
 const fixtures = await loadFixtures();
@@ -34,7 +24,7 @@ for (let round = 0; round < ROUNDS; round += 1) {
   const started = performance.now();
   const score = await scorer.score({ snapshot: fixture.snapshot, features: fixture.features });
   times.push(performance.now() - started);
-  if (!matches(score, fixture.expected)) mismatches += 1;
+  if (!matchesReference(score, fixture.expected)) mismatches += 1;
   const text = JSON.stringify(score);
   const first = reference.get(fixture);
   if (first === undefined) reference.set(fixture, text);

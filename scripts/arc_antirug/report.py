@@ -4,8 +4,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from arc_antirug.dataset import PHASES, SPLITS
+from arc_antirug.schema import EVENTS, SURVIVAL
 
 Section = Dict[str, Any]
+Rows = List[Sequence[str]]
 
 
 def percent(value: Optional[float], digits: int = 1) -> str:
@@ -16,8 +18,12 @@ def number(value: Optional[float], digits: int = 3) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
-def interval(value: Optional[Dict[str, float]], digits: int = 1) -> str:
-    return "" if value is None else f" ({percent(value['low'], digits)} to {percent(value['high'], digits)})"
+def count(value: Optional[float]) -> str:
+    return "0" if value is None else f"{value:,.0f}"
+
+
+def interval(value: Optional[Dict[str, float]]) -> str:
+    return "" if value is None else f" ({percent(value['low'], 2)} to {percent(value['high'], 2)})"
 
 
 def table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
@@ -26,96 +32,138 @@ def table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
 
 
 def rejection_table(evaluation: Section, window: str, segment: str) -> str:
-    rows: List[Sequence[str]] = []
+    rows: Rows = []
     for phase in PHASES:
         for snapshot, report in evaluation[phase][window].items():
-            part = report[segment]
-            frozen = part["rug_frozen_threshold"]
-            best = max(part["baselines_rug"].values(), key=lambda item: item["roc_auc"] or 0)
-            rows.append((snapshot, f"{part['rows']:,}", percent(part["rug"]["base_rate"], 2),
-                         percent(frozen["precision"], 2) + interval(part["precision_interval"], 2),
+            part = report["rejection"][segment]
+            frozen = part["frozen"]
+            rows.append((snapshot, count(part["rows"]), percent(part["ranking"]["base_rate"], 2),
+                         percent(frozen["precision"], 2) + interval(part["precision_interval"]),
                          percent(frozen["recall"]), percent(frozen["good_tokens_wrongly_rejected"]),
-                         f"{percent(frozen['good_rate_before'], 2)} to {percent(frozen['good_rate_after'], 2)}"
-                         f" ({number(frozen['good_rate_lift'], 1)}x)",
-                         f"{number(part['rug']['roc_auc'])} / {number(best['roc_auc'])}"))
-    return table(("Snapshot", "Rows", "Precision if you reject everything", "Precision", "Recall",
-                  "Good tokens lost", "Good-token rate before and after", "ROC-AUC, model / best single feature"), rows)
+                         f"{percent(frozen['good_rate_before'], 2)} to {percent(frozen['good_rate_after'], 2)}",
+                         f"{number(part['ranking'].get('roc_auc'))} / {number(part['baseline']['roc_auc'])}"))
+    return table(("Snapshot", "Rows", "Precision if you reject everything", "Precision", "Recall", "Good tokens lost",
+                  "Good-token rate before and after", "ROC-AUC, model / best single feature"), rows)
 
 
-def calibration_table(evaluation: Section, window: str) -> str:
-    rows: List[Sequence[str]] = []
-    for phase in PHASES:
-        for snapshot, report in evaluation[phase][window].items():
-            heads = {"rug": report["live"]["rug"]}
-            heads.update({name: report["live"][name]["metrics"] for name in ("survive", "organic") if name in report["live"]})
-            for name, metrics in heads.items():
-                rows.append((snapshot, name, percent(metrics["base_rate"], 2), number(metrics.get("brier"), 4),
-                             number(metrics.get("brier_base_rate"), 4), percent(metrics.get("brier_skill")),
-                             number(metrics.get("calibration_error"), 4), number(metrics.get("roc_auc"))))
-    return table(("Snapshot", "Head", "Base rate", "Brier", "Brier of the base rate", "Brier skill",
-                  "Calibration error", "ROC-AUC"), rows)
+def metric_row(metrics: Section) -> Sequence[str]:
+    return (count(metrics["rows"]), count(metrics["positives"]), percent(metrics["base_rate"], 2),
+            number(metrics.get("roc_auc")), number(metrics.get("pr_auc")), number(metrics.get("brier"), 4),
+            percent(metrics.get("brier_skill")), number(metrics.get("calibration_error"), 4))
+
+
+METRIC_HEADER = ("Rows", "Events", "Base rate", "ROC-AUC", "PR-AUC", "Brier", "Brier skill", "Calibration error")
+
+
+def head_table(evaluation: Section, window: str) -> str:
+    rows: Rows = [(snapshot, f"`{head.name}`", *metric_row(report["heads"]["live"][head.name]))
+                  for phase in PHASES for snapshot, report in evaluation[phase][window].items()
+                  for head in EVENTS[phase]]
+    return table(("Snapshot", "Head", *METRIC_HEADER), rows)
 
 
 def survival_table(evaluation: Section, window: str) -> str:
-    rows: List[Sequence[str]] = []
-    for snapshot, report in evaluation["postgrad"][window].items():
-        for name in ("survive", "organic"):
-            head = report["all"][name]
-            chosen = head["frozen_selection"]
-            rows.append((snapshot, name, percent(chosen["base_rate"], 2), f"{chosen['selected']:.0f}",
-                         percent(chosen["survival_rate"]) + interval(head["selected_interval"]),
-                         f"{number(chosen['lift'], 1)}x" if chosen["lift"] is not None else "n/a",
-                         percent(head["selected_insider_controlled_share"])))
-    return table(("Snapshot", "Head", "Base rate", "Picks", "Survived 4h", "Lift", "Picks that are insider-controlled"), rows)
+    rows: Rows = [(snapshot, f"`{name}`", *metric_row(report["survival"]["live"][name]))
+                  for phase in PHASES for snapshot, report in evaluation[phase][window].items() for name in SURVIVAL]
+    return table(("Snapshot", "Output", *METRIC_HEADER), rows)
 
 
-def followup_table(evaluation: Section) -> str:
-    names = {"survived_4h_insider_controlled": "Survived 4h, insider-controlled",
-             "survived_4h_not_controlled": "Survived 4h, not controlled",
-             "picked_by_locked_survive_head": "Top picks of the locked survive head",
-             "picked_by_organic_head": "Top picks of the organic head"}
-    followup = evaluation["postgrad"]["followup_48h"]
-    return table(("Group", "Tokens", "Lost a further 70% or more by 48h", "Median further return"),
-                 [(label, str(followup[key]["tokens"]), percent(followup[key]["lost_70_percent_after_4h"]),
-                   percent(followup[key]["median_return_after_4h"])) for key, label in names.items()])
+def drawdown_table(evaluation: Section) -> str:
+    rows: Rows = []
+    for phase in PHASES:
+        for window in ("test", "external"):
+            for snapshot, report in evaluation[phase][window].items():
+                part = report["drawdown"]["live"]
+                rows.append((snapshot, window, count(part["rows"]), percent(part["covered"]), percent(part["median_bound"]),
+                             percent(part["median_observed"]), percent(part["bound_below_half"]),
+                             percent(part["covered_when_bound_below_half"])))
+    return table(("Snapshot", "Data", "Rows", "Drawdown stayed within the bound (aim 80%)", "Median bound",
+                  "Median drawdown", "Share with a bound under 50%", "Stayed within it, when under 50%"), rows)
+
+
+def ablation_table(evaluation: Section, segment: str) -> str:
+    rows: Rows = []
+    for phase in PHASES:
+        for snapshot, report in evaluation[phase]["test"].items():
+            early, late = (report["ablation"][segment][name] for name in ("rug_0_15m", "survival_24h"))
+            rows.append((snapshot, percent(early["multi_horizon"]["base_rate"]),
+                         *(number(early[name].get("pr_auc")) for name in ("multi_horizon", "single_4h")),
+                         percent(late["multi_horizon"]["base_rate"], 2),
+                         *(number(late[name].get("calibration_error"), 4) for name in ("multi_horizon", "single_4h")),
+                         *(number(late[name].get("brier"), 4) for name in ("multi_horizon", "single_4h"))))
+    return table(("Snapshot", "Rugs in 0-15m", "PR-AUC 0-15m, multi-horizon", "PR-AUC 0-15m, single 4h", "Alive at 24h",
+                  "24h calibration error, multi-horizon", "24h calibration error, single 4h",
+                  "24h Brier, multi-horizon", "24h Brier, single 4h"), rows)
+
+
+def late_failure_table(evaluation: Section) -> str:
+    rows: Rows = []
+    for snapshot, report in evaluation["postgrad"]["test"].items():
+        groups, policy = report["failure_after_4h"], report["policy"]
+        rows.append((snapshot, *(f"{percent(groups[name]['failed_by_24h'])} of {groups[name]['alive_at_4h']}"
+                                 for name in ("insider_controlled", "not_controlled")),
+                     f"{percent(policy['alive_24h_before'], 2)} to {percent(policy['alive_24h_after'], 2)}"))
+    return table(("Snapshot", "Insider-controlled and alive at 4h: failed by 24h", "Not controlled and alive at 4h: failed by 24h",
+                  "Alive at 24h, before and after rejection and insider gate"), rows)
+
+
+def micro_table(evaluation: Section) -> str:
+    return table(("Snapshot", "Rows", "Mayhem share", "Median liquidity", "Rug rate at 4h", "Rejected by the model"),
+                 [(snapshot, count(part["rows"]), percent(part["mayhem_share"]), f"${part['median_liquidity_usd']:,.0f}",
+                   percent(part["rug_rate"], 2), percent(part["rejected_by_model"]))
+                  for snapshot, part in evaluation["micro_pools"].items()])
+
+
+def reserve_text(evaluation: Section) -> str:
+    part = evaluation["reserves"]
+    low, middle, high = part["ratio_p05_p50_p95"]
+    return (f"Pool liquidity in the main data is rebuilt from swap prices. On {count(part['swaps'])} swaps in {part['pools']} "
+            f"pools with exact reserves, rebuilt over exact liquidity has a median of {number(middle)} (5th to 95th "
+            f"percentile {number(low)} to {number(high)}). Both sides agree on the $5,000 floor at the last swap within "
+            f"4h for {percent(part['floor_agreement'])} of pools.")
 
 
 def split_table(training: Section) -> str:
-    rows = [(phase, row["split"], f"{row['from']} to {row['to']}", f"{row['tokens']:,}", f"{row['rows']:,}",
-             f"{row['fitted_rows']:,}", percent(row["rug_rate"], 2), percent(row["survive_rate"], 3))
-            for phase in PHASES for row in training[phase]["splits"]]
-    return table(("Model", "Split", "Days (UTC)", "Tokens", "Snapshots", "Fitted on", "Rug rate", "Survive rate"), rows)
+    names = ("fail_15m_rate", "fail_1h_rate", "fail_4h_rate", "grad_real_4h_rate")
+    return table(("Model", "Split", "Days (UTC)", "Tokens", "Snapshots", "Fitted on", "Failed by 15m", "Failed by 1h",
+                  "Failed by 4h", "On a real pool by 4h"),
+                 [(phase, row["split"], f"{row['from']} to {row['to']}", f"{row['tokens']:,}", f"{row['rows']:,}",
+                   f"{row['fitted_rows']:,}", *(percent(row[name], 2) for name in names))
+                  for phase in PHASES for row in training[phase]["splits"]])
 
 
 def gain_list(training: Section) -> str:
-    lines = []
-    for phase in PHASES:
-        for name, head in training[phase]["heads"].items():
-            top = ", ".join(f"`{row['feature']}` {percent(row['share'])}" for row in head["gain"][:8])
-            lines.append(f"- **{phase} / {name}** ({head['trees']} trees, {head['calibration']['method']}): {top}")
-    return "\n".join(lines)
+    return "\n".join(
+        f"- **{phase} / `{name}`** ({head['trees']} trees, {head['train_rows']:,} rows): "
+        + ", ".join(f"`{row['feature']}` {percent(row['share'])}" for row in head["gain"][:6])
+        for phase in PHASES for name, head in training[phase]["heads"].items())
 
 
 def render(evaluation: Section, training: Section, manifest: Section) -> str:
     artifacts = table(("File", "Bytes", "SHA-256"), [(f"`{name}`", f"{item['bytes']:,}", f"`{item['sha256']}`")
                                                     for name, item in manifest["artifacts"].items()])
-    test = f"{SPLITS[3].first_day} to {SPLITS[3].last_day}"
     sections = (
         ("Artifacts", artifacts),
         ("Data splits", split_table(training)),
-        (f"Rug rejection, all tokens, out-of-time test {test}", rejection_table(evaluation, "test", "all")),
-        ("Rug rejection, tokens still live at the snapshot, same test", rejection_table(evaluation, "test", "live")),
-        ("Rug rejection, all tokens, independent day 2026-10-15", rejection_table(evaluation, "external", "all")),
-        ("Rug rejection, live tokens, independent day 2026-10-15", rejection_table(evaluation, "external", "live")),
-        ("4h survival picks, out-of-time test", survival_table(evaluation, "test")),
-        ("4h survival picks, independent day", survival_table(evaluation, "external")),
-        ("What happens between 4h and 48h, tokens that graduated 2026-09-28 to 2026-10-04", followup_table(evaluation)),
-        ("Calibration on live tokens, out-of-time test", calibration_table(evaluation, "test")),
+        ("Rejection by 4h risk, all tokens, out-of-time test", rejection_table(evaluation, "test", "all")),
+        ("Rejection by 4h risk, live tokens, out-of-time test", rejection_table(evaluation, "test", "live")),
+        ("Rejection by 4h risk, all tokens, independent day", rejection_table(evaluation, "external", "all")),
+        ("Rejection by 4h risk, live tokens, independent day", rejection_table(evaluation, "external", "live")),
+        ("Each head, live tokens, out-of-time test", head_table(evaluation, "test")),
+        ("Each head, live tokens, independent day", head_table(evaluation, "external")),
+        ("Survival curve, live tokens, out-of-time test", survival_table(evaluation, "test")),
+        ("Drawdown bound, live tokens", drawdown_table(evaluation)),
+        ("Ablation: multi-horizon against a single 4h model, all tokens", ablation_table(evaluation, "all")),
+        ("Ablation: multi-horizon against a single 4h model, live tokens", ablation_table(evaluation, "live")),
+        ("What happens between 4h and 24h", late_failure_table(evaluation)),
+        ("Micro-pool graduations, kept out of training", micro_table(evaluation)),
+        ("Exact reserve check, independent day", reserve_text(evaluation)),
         ("What the models use", gain_list(training)),
     )
-    intro = ("Generated by `python -m arc_antirug.report` from `evaluation.json` and `training_summary.json`. "
-             "Thresholds were frozen on the calibration split before the test was scored. Ranges in brackets are 95% "
-             "day-block bootstrap intervals. Read [README.md](README.md) for what the numbers do and do not mean.")
+    intro = (f"Generated by `python -m arc_antirug.report`. The out-of-time test runs from {SPLITS[3].first_day} to "
+             f"{SPLITS[3].last_day}; the independent day is 2026-10-15. Thresholds were frozen on the calibration split. "
+             "Ranges in brackets are 95% day-block bootstrap intervals. The independent day has no data past 24:00 UTC, "
+             "so its 24h outcomes are unknown. Read [README.md](README.md) for what the numbers do and do not mean.")
     return "# Anti-rug model v2: evaluation\n\n" + intro + "\n\n" + "\n\n".join(
         f"## {title}\n\n{body}" for title, body in sections) + "\n"
 

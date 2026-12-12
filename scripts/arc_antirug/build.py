@@ -23,7 +23,7 @@ def build_day(data: Path, out: Path, day: str, threads: int) -> int:
     window = day_window(day)
     events.load_tokens(con, data, window)
     events.load_events(con, data, window)
-    events.load_bars(con)
+    events.load_bars(con, data)
     events.load_gaps(con, data)
     events.load_price_feed(con, data)
     labels.load_snapshots(con)

@@ -5,33 +5,42 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 import { explanationSchema, type Tree } from "../src/contract.mjs";
-import { ARTIFACTS, loadFixtures } from "../src/fixtures.mjs";
+import { ARTIFACTS, loadFixtures, matchesReference } from "../src/fixtures.mjs";
 import { AntiRugScorer, featureRow, phaseOf } from "../src/scorer.mjs";
 import { goesLeft, treeShap } from "../src/treeshap.mjs";
 
 const fixtures = await loadFixtures();
 const scorer = await AntiRugScorer.load(ARTIFACTS);
 
-async function rugTrees(phase: string): Promise<readonly Tree[]> {
+type Heads = ReturnType<typeof explanationSchema.parse>["heads"];
+
+async function heads(phase: string): Promise<Heads> {
   const packed = await readFile(join(ARTIFACTS, `${phase}.explain.json.gz`));
-  return explanationSchema.parse(JSON.parse(gunzipSync(packed).toString("utf8"))).heads["rug"] ?? [];
+  return explanationSchema.parse(JSON.parse(gunzipSync(packed).toString("utf8"))).heads;
 }
 
-test("probabilities match the Python reference on every fixture", async () => {
-  for (const { snapshot, features, expected } of fixtures) {
+test("every output matches the Python reference on every fixture", async () => {
+  for (const { snapshot, features, expected, leading_hazard: leading } of fixtures) {
     const score = await scorer.score({ snapshot, features });
-    assert.ok(Math.abs(score.rugProbability - expected.rug_probability) < 1e-6);
-    assert.ok(Math.abs((score.surviveProbability ?? 0) - (expected.survive_probability ?? 0)) < 1e-6);
-    assert.ok(Math.abs((score.organicSurvivalProbability ?? 0) - (expected.organic_probability ?? 0)) < 1e-6);
+    assert.ok(matchesReference(score, expected), snapshot);
+    assert.equal(score.reasonsFor, leading);
     assert.equal(score.reasons.length, 5);
   }
 });
 
+test("survival never rises with a longer horizon", async () => {
+  for (const { snapshot, features } of fixtures) {
+    const { survival } = await scorer.score({ snapshot, features });
+    const curve = [1, survival["15m"], survival["1h"], survival["4h"], survival["24h"], 0];
+    curve.slice(1).forEach((value, index) => assert.ok(value <= (curve[index] ?? Number.NaN)));
+  }
+});
+
 test("TreeSHAP equals the LightGBM contributions", async () => {
-  const trees = { pregrad: await rugTrees("pregrad"), postgrad: await rugTrees("postgrad") };
-  for (const { snapshot, features, rug_contributions: expected } of fixtures) {
-    const actual = treeShap(trees[phaseOf(snapshot)], featureRow(scorer.featureNames, features));
-    expected.forEach((value, index) => {
+  const trees = { pregrad: await heads("pregrad"), postgrad: await heads("postgrad") };
+  for (const { snapshot, features, leading_hazard: leading, contributions } of fixtures) {
+    const actual = treeShap(trees[phaseOf(snapshot)][leading], featureRow(scorer.featureNames, features));
+    contributions.forEach((value, index) => {
       assert.ok(Math.abs((actual[index] ?? Number.NaN) - value) < 1e-4, `${snapshot} feature ${index}`);
     });
   }
@@ -63,7 +72,7 @@ test("malformed requests are refused", async () => {
   );
   await assert.rejects(scorer.score({ snapshot: "launch_2m", features: fixture.features }));
   await assert.rejects(
-    scorer.score({ snapshot: fixture.snapshot, features: { ...fixture.features, mayhem: Number.POSITIVE_INFINITY } }),
+    scorer.score({ snapshot: fixture.snapshot, features: { ...fixture.features, is_mayhem_mode: Number.POSITIVE_INFINITY } }),
   );
 });
 

@@ -5,8 +5,8 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper
 
-from arc_antirug.calibrate import Calibrator, IsotonicSteps, floor_float32
-from arc_antirug.schema import FEATURES
+from arc_antirug.calibrate import Platt, floor_float32
+from arc_antirug.schema import DRAWDOWN, FEATURES, HAZARDS, SURVIVAL
 
 Nodes = Dict[str, List[Any]]
 
@@ -54,56 +54,60 @@ def add_lightgbm_tree(nodes: Nodes, tree: int, root: Dict[str, Any]) -> None:
         pending.append((current["right_child"], no))
 
 
-def step_tree(steps: IsotonicSteps) -> Nodes:
+def tree_sum(dump: Dict[str, Any], target: str) -> onnx.NodeProto:
     nodes = empty_nodes()
-    pending: List[Tuple[int, int, int]] = [(0, len(steps.values), 0)]
-    following = 1
-    while pending:
-        low, high, identity = pending.pop()
-        if high - low == 1:
-            add_leaf(nodes, 0, identity, float(steps.values[low]))
-            continue
-        middle = (low + high) // 2
-        yes, no = following, following + 1
-        following += 2
-        add_node(nodes, 0, identity, 0, float(steps.edges[middle - 1]), "BRANCH_LEQ", yes, no, 0)
-        pending.append((low, middle, yes))
-        pending.append((middle, high, no))
+    for index, tree in enumerate(dump["tree_info"]):
+        add_lightgbm_tree(nodes, index, tree["tree_structure"])
+    attributes: Dict[str, Any] = {**nodes, "n_targets": 1, "aggregate_function": "SUM", "post_transform": "NONE"}
+    return helper.make_node("TreeEnsembleRegressor", ["features"], [target], name=target, domain="ai.onnx.ml",
+                            **attributes)
+
+
+def scalar(name: str, value: float) -> onnx.TensorProto:
+    return helper.make_tensor(name, TensorProto.FLOAT, [1], [value])
+
+
+def event_nodes(name: str, dump: Dict[str, Any], calibrator: Platt) -> Tuple[List[onnx.NodeProto], List[onnx.TensorProto]]:
+    margin = f"{name}_margin"
+    return [tree_sum(dump, margin),
+            helper.make_node("Mul", [margin, f"{name}_slope"], [f"{name}_scaled"]),
+            helper.make_node("Add", [f"{name}_scaled", f"{name}_intercept"], [f"{name}_shifted"]),
+            helper.make_node("Sigmoid", [f"{name}_shifted"], [name])], [
+        scalar(f"{name}_slope", calibrator.slope), scalar(f"{name}_intercept", calibrator.intercept)]
+
+
+def drawdown_nodes(dump: Dict[str, Any], shift: float) -> Tuple[List[onnx.NodeProto], List[onnx.TensorProto]]:
+    name = DRAWDOWN.name
+    return [tree_sum(dump, f"{name}_raw"),
+            helper.make_node("Add", [f"{name}_raw", f"{name}_shift"], [f"{name}_open"]),
+            helper.make_node("Clip", [f"{name}_open", "zero", "unit"], [name])], [
+        scalar(f"{name}_shift", shift), helper.make_tensor("zero", TensorProto.FLOAT, [], [0.0]),
+        helper.make_tensor("unit", TensorProto.FLOAT, [], [1.0])]
+
+
+def survival_nodes() -> List[onnx.NodeProto]:
+    nodes: List[onnx.NodeProto] = []
+    previous = ""
+    for head, survive in zip(HAZARDS, SURVIVAL):
+        kept = f"{head.name}_kept" if previous else survive
+        nodes.append(helper.make_node("Sub", ["one", head.name], [kept]))
+        if previous:
+            nodes.append(helper.make_node("Mul", [previous, kept], [survive]))
+        previous = survive
     return nodes
 
 
-def regressor(nodes: Nodes, source: str, target: str) -> onnx.NodeProto:
-    attributes: Dict[str, Any] = {**nodes, "n_targets": 1, "aggregate_function": "SUM", "post_transform": "NONE"}
-    return helper.make_node("TreeEnsembleRegressor", [source], [target], name=target, domain="ai.onnx.ml", **attributes)
-
-
-def head_nodes(name: str, dump: Dict[str, Any], calibrator: Calibrator) -> Tuple[List[onnx.NodeProto], List[Any]]:
-    trees = empty_nodes()
-    for index, tree in enumerate(dump["tree_info"]):
-        add_lightgbm_tree(trees, index, tree["tree_structure"])
-    margin = f"{name}_margin"
-    parts = [regressor(trees, "features", margin)]
-    if isinstance(calibrator, IsotonicSteps):
-        return parts + [regressor(step_tree(calibrator), margin, f"{name}_probability")], []
-    constants = [helper.make_tensor(f"{name}_slope", TensorProto.FLOAT, [1], [calibrator.slope]),
-                 helper.make_tensor(f"{name}_intercept", TensorProto.FLOAT, [1], [calibrator.intercept])]
-    parts += [helper.make_node("Mul", [margin, f"{name}_slope"], [f"{name}_scaled"]),
-              helper.make_node("Add", [f"{name}_scaled", f"{name}_intercept"], [f"{name}_shifted"]),
-              helper.make_node("Sigmoid", [f"{name}_shifted"], [f"{name}_probability"])]
-    return parts, constants
-
-
-def build_model(phase: str, heads: Sequence[Tuple[str, Dict[str, Any], Calibrator]],
+def build_model(phase: str, events: Sequence[Tuple[str, Dict[str, Any], Platt]], drawdown: Tuple[Dict[str, Any], float],
                 metadata: Dict[str, Any]) -> onnx.ModelProto:
-    nodes: List[onnx.NodeProto] = []
-    constants: List[Any] = []
-    outputs: List[Any] = []
-    for name, dump, calibrator in heads:
-        parts, values = head_nodes(name, dump, calibrator)
+    nodes, constants = drawdown_nodes(*drawdown)
+    constants.append(scalar("one", 1.0))
+    for name, dump, calibrator in events:
+        parts, values = event_nodes(name, dump, calibrator)
         nodes += parts
         constants += values
-        outputs += [helper.make_tensor_value_info(f"{name}_{kind}", TensorProto.FLOAT, [None, 1])
-                    for kind in ("margin", "probability")]
+    nodes += survival_nodes()
+    names = [name for name, _, _ in events] + [DRAWDOWN.name, *SURVIVAL]
+    outputs = [helper.make_tensor_value_info(name, TensorProto.FLOAT, [None, 1]) for name in names]
     graph = helper.make_graph(
         nodes, f"arc_antirug_{phase}",
         [helper.make_tensor_value_info("features", TensorProto.FLOAT, [None, len(FEATURES)])], outputs, constants)
@@ -114,7 +118,7 @@ def build_model(phase: str, heads: Sequence[Tuple[str, Dict[str, Any], Calibrato
     for key in sorted(entries):
         item = model.metadata_props.add()
         item.key, item.value = key, entries[key]
-    onnx.checker.check_model(model)
+    onnx.checker.check_model(model, full_check=True)
     return model
 
 

@@ -2,7 +2,7 @@ import duckdb
 
 from arc_antirug import config
 
-EARLY_SECONDS = 60
+EARLY_SECONDS = config.PRE_SNAPSHOTS[0].offset
 EARLY_WALLET_LIMIT = 50
 SNIPE_SLOTS = 3
 DUST_SUPPLY_RATIO = 1e-5
@@ -138,10 +138,10 @@ def load_early_wallets(con: duckdb.DuckDBPyConnection) -> None:
 def local_feature_query() -> str:
     return """
         SELECT s.mint_id, k.mint, s.snapshot, s.cut, s.t0, s.sol_usd, s.sol_return_24h, k.creator,
-               k.token_2022::INTEGER AS token_2022, k.mayhem::INTEGER AS mayhem,
+               k.token_2022::INTEGER AS token_2022, k.mayhem::INTEGER AS is_mayhem_mode,
                (k.creator = k.signer)::INTEGER AS creator_is_signer,
                length(coalesce(k.name, '')) AS name_length, length(coalesce(k.symbol, '')) AS symbol_length,
-               regexp_matches(coalesce(k.name, ''), '[^\\x00-\\x7F]')::INTEGER AS name_non_ascii,
+               (s.anchor = 'graduation' AND k.tg = k.t0)::INTEGER AS grad_same_second, s.micro_pool,
                h.* EXCLUDE (mint_id, snapshot, bundle_wallets), f.* EXCLUDE (mint_id, snapshot),
                b.* EXCLUDE (mint_id), l.* EXCLUDE (mint_id, snapshot)
         FROM snapshot s JOIN token k USING (mint_id)

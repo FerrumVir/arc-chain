@@ -22,7 +22,9 @@ class World:
     graduations: List[Tuple[str, int, int]] = field(default_factory=list)
     trades: List[Trade] = field(default_factory=list)
     swaps: List[Swap] = field(default_factory=list)
+    follow_bars: List[Tuple[str, int, float]] = field(default_factory=list)
     trade_gaps: List[Tuple[int, int]] = field(default_factory=list)
+    pool_sol: float = 84.990359
 
     def launch(self, mint: str, creator: str, t0: int, symbol: str = "ARC") -> None:
         self.launches.append((mint, creator, creator, t0, self.slot(t0), f"{mint} coin", symbol, False))
@@ -41,7 +43,7 @@ class World:
         self.swaps.append((mint, wallet, self.slot(ts), len(self.swaps) + 1, ts, is_buy, sol, sol / price))
 
     def write(self, folder: Path) -> Path:
-        for part in ("trade", "swap", "txmeta"):
+        for part in ("trade", "swap", "txmeta", "swap_bars_24h"):
             (folder / part).mkdir(parents=True, exist_ok=True)
         con = duckdb.connect()
         con.execute("CREATE TABLE l (mint VARCHAR, creator VARCHAR, signer VARCHAR, t0 BIGINT, slot0 BIGINT, "
@@ -51,19 +53,25 @@ class World:
                     "is_buy BOOLEAN, sol DOUBLE, tok DOUBLE, vsol DOUBLE, vtok DOUBLE)")
         con.execute("CREATE TABLE s (mint VARCHAR, wallet VARCHAR, slot BIGINT, tx_index INTEGER, ts INTEGER, "
                     "is_buy BOOLEAN, sol DOUBLE, tok DOUBLE)")
-        for table, rows in (("l", self.launches), ("g", self.graduations), ("t", self.trades), ("s", self.swaps)):
+        con.execute("CREATE TABLE f (mint VARCHAR, minute INTEGER, price DOUBLE)")
+        for table, rows in (("l", self.launches), ("g", self.graduations), ("t", self.trades), ("s", self.swaps),
+                            ("f", self.follow_bars)):
             if rows:
                 con.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
         con.execute(f"""COPY (SELECT hash(mint)::UBIGINT mint_id, mint, hash(creator)::UBIGINT creator,
             hash(signer)::UBIGINT signer, t0, slot0, 0 AS tx0, name, symbol, '' AS uri, true AS token_2022, mayhem,
             true AS sol_quoted FROM l) TO '{folder}/launches.parquet'""")
-        con.execute(f"""COPY (SELECT hash(mint)::UBIGINT mint_id, mint AS pool, tg, slot_g, 84.990359 AS pool_sol,
+        con.execute(f"""COPY (SELECT hash(mint)::UBIGINT mint_id, mint AS pool, tg, slot_g, {self.pool_sol} AS pool_sol,
             206900000.0 AS pool_tokens FROM g) TO '{folder}/graduations.parquet'""")
         con.execute(f"""COPY (SELECT hash(mint)::UBIGINT mint_id, hash(wallet)::UBIGINT wallet, slot, tx_index, ts,
             is_buy, (sol * 1e9)::BIGINT sol, (tok * 1e6)::BIGINT tok, (vsol * 1e9)::BIGINT vsol,
             (vtok * 1e6)::BIGINT vtok, 30000000000 AS virtual_offset FROM t) TO '{folder}/trade/a.parquet'""")
         con.execute(f"""COPY (SELECT hash(mint)::UBIGINT mint_id, hash(wallet)::UBIGINT wallet, slot, tx_index, ts,
             is_buy, (sol * 1e9)::BIGINT sol, (tok * 1e6)::BIGINT tok FROM s) TO '{folder}/swap/a.parquet'""")
+        reserve = f"greatest(sqrt({self.pool_sol} * 206900000.0 * price) - {config.POOL_VIRTUAL_SOL}, 0)"
+        con.execute(f"""COPY (SELECT hash(mint)::UBIGINT mint_id, minute, price AS low, price AS high, price AS close,
+            {reserve} AS low_reserve_sol, {reserve} AS reserve_sol, 1 AS sells FROM f)
+            TO '{folder}/swap_bars_24h/a.parquet'""")
         con.execute(f"""COPY (SELECT slot, tx_index, 1000000 AS tip, 5000 AS priority_fee, 1 AS num_signers FROM t)
             TO '{folder}/txmeta/a.parquet'""")
         con.execute(f"""COPY (SELECT unnest(range({START - 3 * config.DAY}, {START + 3 * config.DAY}, 3600)) AS known_at,

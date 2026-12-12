@@ -18,8 +18,7 @@ CREATOR_WEIGHT = 3.0
 REUSE_WINDOW = 6 * config.HOUR
 RUG_PRIOR_WEIGHT = 5.0
 
-META = ("mint", "snapshot", "cut", "t0", "return_4h", "worst_return_4h", "liquidity_usd_4h",
-        "volume_usd_4h", "y_dump_4h") + LABEL_PARTS + TARGETS
+META = ("mint", "snapshot", "cut", "t0", "micro_pool", "liquidity_usd_4h") + LABEL_PARTS + TARGETS
 
 
 def file_list(roots: Sequence[Path], part: str) -> str:

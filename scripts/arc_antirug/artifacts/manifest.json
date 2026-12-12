@@ -1,12 +1,12 @@
 {
- "version": "2.0.0",
+ "version": "2.1.0",
  "features": [
   "token_2022",
-  "mayhem",
+  "is_mayhem_mode",
   "creator_is_signer",
   "name_length",
   "symbol_length",
-  "name_non_ascii",
+  "grad_same_second",
   "symbol_reuse_6h",
   "holder_count",
   "top1_share",
@@ -69,49 +69,49 @@
  ],
  "artifacts": {
   "pregrad.onnx": {
-   "bytes": 498623,
-   "sha256": "0ef85b4959946bae4432305b5cad8e8e428a6c66f37d4dc8a59958586ceacd38"
+   "bytes": 3798439,
+   "sha256": "332bc939f343afb76419286aae183c0890b730b52f375106dd9e9dda5b21ca9e"
   },
   "pregrad.explain.json.gz": {
-   "bytes": 214537,
-   "sha256": "3013f237eb339c54e2cc4978b8b4161f684da282bec9cb1d4044ade267757318"
+   "bytes": 1041002,
+   "sha256": "08879854f43877916eb60addeade1255b5311203a0fa1cc03e8cb187c347c1ff"
   },
   "postgrad.onnx": {
-   "bytes": 1177144,
-   "sha256": "4d1dfcad005ee5e82aebcad1588102744cf855261102d8bce9b80165601a52d9"
+   "bytes": 1548097,
+   "sha256": "11dd1d3cba34719c6cf69bbebbe21e9417707f46956b7603a1b516102f198131"
   },
   "postgrad.explain.json.gz": {
-   "bytes": 474528,
-   "sha256": "36616fa50e311ac65a8fdbb3a315323fc8f64f8d3263a5aadbf87f076ada3326"
+   "bytes": 270890,
+   "sha256": "4e95e667e3475deab165fcad77e92b8f4ec643afe1d0d13cf816b0e4b871d00a"
   }
  },
  "thresholds": {
   "pregrad": {
+   "launch_30s": {
+    "reject_survive_4h": 0.0005939751500006554,
+    "live_reject_survive_4h": 0.004952222038581217
+   },
    "launch_1m": {
-    "reject_margin": 6.264058992766191,
-    "live_reject_margin": 4.60837593422857
+    "reject_survive_4h": 0.0004947485521537664,
+    "live_reject_survive_4h": 0.006914390136945272
    },
    "launch_5m": {
-    "reject_margin": 6.445464139759663,
-    "live_reject_margin": 4.151344961995484
+    "reject_survive_4h": 0.00034101443765312836,
+    "live_reject_survive_4h": 0.013813892403443561
    },
    "launch_15m": {
-    "reject_margin": 6.483999977763987,
-    "live_reject_margin": 3.547991033916757
+    "reject_survive_4h": 0.00031245244307886966,
+    "live_reject_survive_4h": 0.03137665578089883
    }
   },
   "postgrad": {
    "grad_1m": {
-    "reject_margin": 2.552374119614032,
-    "live_reject_margin": 2.5096108888572415,
-    "survive_select_margin": 0.4421665070974949,
-    "organic_select_margin": -2.7327131722846447
+    "reject_survive_4h": 0.05526923265848665,
+    "live_reject_survive_4h": 0.0576730453992003
    },
    "grad_10m": {
-    "reject_margin": 3.4506412157908364,
-    "live_reject_margin": 2.6097821162546913,
-    "survive_select_margin": 0.3406175083197189,
-    "organic_select_margin": -2.509545771347295
+    "reject_survive_4h": 0.02648775125896152,
+    "live_reject_survive_4h": 0.046690894059882145
    }
   }
  },

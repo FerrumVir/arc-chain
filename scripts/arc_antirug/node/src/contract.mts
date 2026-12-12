@@ -1,15 +1,14 @@
 import { z } from "zod";
 
 export const PHASES = ["pregrad", "postgrad"] as const;
-export const SNAPSHOTS = ["launch_1m", "launch_5m", "launch_15m", "grad_1m", "grad_10m"] as const;
+export const SNAPSHOTS = ["launch_30s", "launch_1m", "launch_5m", "launch_15m", "grad_1m", "grad_10m"] as const;
+export const VERDICT_HAZARDS = ["h_15m", "h_1h_cond", "h_4h_cond"] as const;
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 
 const thresholds = z.object({
-  reject_margin: z.number(),
-  live_reject_margin: z.number(),
-  survive_select_margin: z.number().optional(),
-  organic_select_margin: z.number().optional(),
+  reject_survive_4h: z.number(),
+  live_reject_survive_4h: z.number(),
 });
 
 export const manifestSchema = z.object({
@@ -40,7 +39,11 @@ const treeSchema = z.object({
 
 export const explanationSchema = z.object({
   features: z.array(z.string()).length(65),
-  heads: z.record(z.string(), z.array(treeSchema)),
+  heads: z.object({
+    h_15m: z.array(treeSchema),
+    h_1h_cond: z.array(treeSchema),
+    h_4h_cond: z.array(treeSchema),
+  }),
 });
 
 export const requestSchema = z
@@ -53,5 +56,6 @@ export const requestSchema = z
 export type Manifest = z.infer<typeof manifestSchema>;
 export type Tree = z.infer<typeof treeSchema>;
 export type ScoreRequest = z.infer<typeof requestSchema>;
+export type VerdictHazard = (typeof VERDICT_HAZARDS)[number];
 export type Phase = (typeof PHASES)[number];
 export type Snapshot = (typeof SNAPSHOTS)[number];

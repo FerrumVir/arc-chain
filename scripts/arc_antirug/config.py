@@ -20,8 +20,11 @@ POOL_STANDARD_MIGRATION_SOL = 80.0
 HOUR = 3600
 DAY = 24 * HOUR
 HORIZON = 4 * HOUR
+HORIZONS: Tuple[Tuple[str, int], ...] = (("15m", 900), ("1h", HOUR), ("4h", HORIZON), ("24h", DAY))
 LABEL_SLACK = 60
 MAX_STREAM_GAP = 120
+BAR_SECONDS = 10
+MIN_PRICED_SOL = 0.01
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,7 @@ class Snapshot:
 
 
 PRE_SNAPSHOTS: Tuple[Snapshot, ...] = (
+    Snapshot("launch_30s", "launch", 30),
     Snapshot("launch_1m", "launch", 60),
     Snapshot("launch_5m", "launch", 300),
     Snapshot("launch_15m", "launch", 900),
@@ -43,6 +47,7 @@ POST_SNAPSHOTS: Tuple[Snapshot, ...] = (
 
 PRE_RETENTION = 900 + HORIZON + LABEL_SLACK
 POST_RETENTION = 600 + HORIZON + LABEL_SLACK
+FOLLOW_RETENTION = 600 + DAY + LABEL_SLACK
 
 
 @dataclass(frozen=True)
@@ -52,9 +57,6 @@ class LabelRules:
     liquidity_drain: float = 0.60
     liquidity_floor_usd: float = 5_000.0
     sell_lock_min_buyers: int = 10
-    survive_drawdown: float = 0.50
-    survive_liquidity_usd: float = 30_000.0
-    survive_volume_usd: float = 50_000.0
 
 
 LABELS = LabelRules()
@@ -67,6 +69,7 @@ class InsiderGate:
 
 
 INSIDER_GATE = InsiderGate()
+IDLE_SAMPLE_STEP = 10
 ACTIVE_MIN_BUYERS = 5
 ACTIVE_MIN_LIQUIDITY_USD = 300.0
 LIVE_MIN_BUYERS = 10

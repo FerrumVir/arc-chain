@@ -1,9 +1,10 @@
-from typing import Dict, List, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
 
 FEATURE_GROUPS: Dict[str, Tuple[str, ...]] = {
     "contract": (
-        "token_2022", "mayhem", "creator_is_signer", "name_length", "symbol_length",
-        "name_non_ascii", "symbol_reuse_6h",
+        "token_2022", "is_mayhem_mode", "creator_is_signer", "name_length", "symbol_length",
+        "grad_same_second", "symbol_reuse_6h",
     ),
     "holders": (
         "holder_count", "top1_share", "top5_share", "top10_share", "holder_gini", "holder_hhi",
@@ -35,11 +36,30 @@ FEATURE_GROUPS: Dict[str, Tuple[str, ...]] = {
 }
 
 FEATURES: List[str] = [name for names in FEATURE_GROUPS.values() for name in names]
-TARGETS: Tuple[str, str] = ("y_rug_4h", "y_survive_4h")
-HEADS: Dict[str, Dict[str, str]] = {
-    "pregrad": {"rug": "y_rug_4h"},
-    "postgrad": {"rug": "y_rug_4h", "survive": "y_survive_4h", "organic": "y_organic_4h"},
-}
+TARGETS: Tuple[str, ...] = (
+    "fail_15m", "fail_1h", "fail_4h", "fail_24h", "y_rug_4h", "mdd_4h", "grad_real_4h",
+)
+
+
+@dataclass(frozen=True)
+class Head:
+    name: str
+    target: str
+    alive_at: Optional[str] = None
+
+
+HAZARDS: Tuple[Head, ...] = (
+    Head("h_15m", "fail_15m"),
+    Head("h_1h_cond", "fail_1h", "fail_15m"),
+    Head("h_4h_cond", "fail_4h", "fail_1h"),
+    Head("h_24h_cond", "fail_24h", "fail_4h"),
+)
+VERDICT_HAZARDS: Tuple[Head, ...] = HAZARDS[:3]
+SURVIVAL: Tuple[str, ...] = ("survive_15m", "survive_1h", "survive_4h", "survive_24h")
+DRAWDOWN = Head("q_mdd_4h", "mdd_4h")
+GRADUATION = Head("y_grad_real_4h", "grad_real_4h")
+EVENTS: Dict[str, Tuple[Head, ...]] = {"pregrad": HAZARDS + (GRADUATION,), "postgrad": HAZARDS}
+SINGLE = Head("single_4h", "y_rug_4h")
 LABEL_PARTS: Tuple[str, ...] = (
     "rug_price_drop", "rug_drawdown", "rug_liquidity_drain", "rug_liquidity_floor", "rug_sell_lock",
 )

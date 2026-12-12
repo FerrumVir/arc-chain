@@ -1,4 +1,4 @@
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -62,20 +62,6 @@ def rejection_metrics(margin: FloatArray, rug: FloatArray, threshold: float) -> 
     }
 
 
-def selection_metrics(margin: FloatArray, survive: FloatArray, threshold: float) -> Metrics:
-    chosen = margin >= threshold
-    base = float(survive.mean())
-    hit = float(survive[chosen].mean()) if chosen.any() else None
-    return {"threshold": threshold, "selected": float(chosen.sum()), "selected_share": float(chosen.mean()),
-            "survival_rate": hit, "base_rate": base,
-            "lift": hit / base if hit is not None and base > 0 else None,
-            "recall": float(chosen[survive == 1].mean()) if survive.any() else None}
-
-
-def top_share_threshold(margin: FloatArray, share: float) -> float:
-    return float(np.quantile(margin, 1 - share))
-
-
 def day_block_interval(values: FloatArray, weights: FloatArray, days: npt.NDArray[np.int64], draws: int = 1000,
                        seed: int = 1110) -> Optional[Dict[str, float]]:
     unique = np.unique(days)
@@ -96,3 +82,10 @@ def curve_points(margin: FloatArray, target: FloatArray, points: int = 100) -> D
     precision, recall, _ = precision_recall_curve(target, margin)
     index = np.unique(np.searchsorted(-recall[:-1], -np.linspace(1 / points, 1, points), side="right") - 1)
     return {"precision": precision[index], "recall": recall[index]}
+
+
+def reliability(probability: FloatArray, target: FloatArray, bins: int = 10) -> Tuple[List[float], List[float]]:
+    edges = np.unique(np.quantile(probability, np.linspace(0, 1, bins + 1)))
+    index = np.clip(np.searchsorted(edges, probability, side="right") - 1, 0, max(len(edges) - 2, 0))
+    buckets = np.unique(index)
+    return ([float(probability[index == b].mean()) for b in buckets], [float(target[index == b].mean()) for b in buckets])

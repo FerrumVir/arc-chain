@@ -17,7 +17,7 @@ def external_sources(revision: str, folder: str) -> str:
 
 def collect_external(out: Path, revision: str, threads: int) -> None:
     con = connect(threads=threads)
-    for folder in ("trade", "swap", "txmeta", "reserves"):
+    for folder in ("trade", "swap", "txmeta", "reserves", "swap_bars_24h"):
         (out / folder).mkdir(parents=True, exist_ok=True)
     rows = out / "rows.parquet"
     if not rows.exists():
@@ -50,6 +50,10 @@ def collect_external(out: Path, revision: str, threads: int) -> None:
     copy_to(con, lambda: f"""
         SELECT mint_id, wallet, slot, tx_index, ts, is_buy, sol, tok FROM '{rows}' WHERE venue = 'pumpswap'""",
             out / "swap" / "external.parquet")
+    copy_to(con, lambda: """
+        SELECT NULL::UBIGINT AS mint_id, NULL::INTEGER AS minute, NULL::DOUBLE AS low, NULL::DOUBLE AS high,
+               NULL::DOUBLE AS close, NULL::DOUBLE AS low_reserve_sol, NULL::DOUBLE AS reserve_sol,
+               NULL::INTEGER AS sells WHERE false""", out / "swap_bars_24h" / "external.parquet")
     copy_to(con, lambda: f"""
         SELECT slot, tx_index, max(tip) AS tip, max(greatest(fee - {BASE_FEE_LAMPORTS}, 0)) AS priority_fee,
                1 AS num_signers

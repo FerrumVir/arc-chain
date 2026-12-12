@@ -15,6 +15,7 @@ HUB = "https://huggingface.co"
 COINBASE = "https://api.exchange.coinbase.com/products/SOL-USD/candles"
 KINDS = ("create", "graduate", "trade", "txmeta", "swap")
 ATTEMPTS = 6
+FOLLOW_STAGE = "swap_bars_24h"
 
 
 def connect(memory: str = "12GB", threads: int = 2) -> duckdb.DuckDBPyConnection:
@@ -183,6 +184,40 @@ def swap_query(source: str) -> str:
         WHERE s.dex = 'pumpswap' AND epoch(s.block_time) <= p.tg + {config.POST_RETENTION}"""
 
 
+def prepare_followed_pools(con: duckdb.DuckDBPyConnection, out: Path) -> None:
+    con.execute(f"""
+        CREATE OR REPLACE TABLE pools AS
+        SELECT g.pool, g.mint_id, g.tg, sqrt(g.pool_sol * g.pool_tokens) AS root_k
+        FROM '{out}/graduations.parquet' g JOIN '{out}/launches.parquet' l USING (mint_id)
+        WHERE l.sol_quoted AND g.tg >= l.t0 AND g.pool_sol >= {config.POOL_STANDARD_MIGRATION_SOL}""")
+
+
+def follow_bar_query(source: str) -> str:
+    return f"""
+        WITH swap AS (
+            SELECT p.mint_id, p.root_k, epoch(s.block_time)::BIGINT AS ts, coalesce(s.direction, false) AS is_buy,
+                   (CASE WHEN coalesce(s.direction, false) THEN s.input_amount ELSE s.output_amount END) / 1e9 AS sol,
+                   (CASE WHEN coalesce(s.direction, false) THEN s.output_amount ELSE s.input_amount END) / 1e6 AS tok
+            FROM read_parquet('{source}') s JOIN pools p ON s.pool = p.pool
+            WHERE s.dex = 'pumpswap' AND epoch(s.block_time) > p.tg + {config.HORIZON}
+              AND epoch(s.block_time) <= p.tg + {config.FOLLOW_RETENTION}
+        ), fine AS (
+            SELECT mint_id, root_k, ts // {config.BAR_SECONDS} * {config.BAR_SECONDS} AS tick,
+                   sum(sol) FILTER (sol >= {config.MIN_PRICED_SOL} AND tok > 0)
+                     / sum(tok) FILTER (sol >= {config.MIN_PRICED_SOL} AND tok > 0) AS price,
+                   sum(sol) AS volume_sol, count(*) FILTER (is_buy) AS buys, count(*) FILTER (NOT is_buy) AS sells
+            FROM swap GROUP BY ALL
+        )
+        SELECT mint_id, (tick // 60 * 60)::INTEGER AS minute, arg_min(price, tick) AS open, max(price) AS high,
+               min(price) AS low, arg_max(price, tick) AS close, sum(volume_sol) AS volume_sol,
+               sum(buys)::INTEGER AS buys, sum(sells)::INTEGER AS sells,
+               CASE WHEN min(price) IS NOT NULL THEN
+                 greatest(any_value(root_k) * sqrt(arg_max(price, tick)) - {config.POOL_VIRTUAL_SOL}, 0) END AS reserve_sol,
+               CASE WHEN min(price) IS NOT NULL THEN
+                 greatest(any_value(root_k) * sqrt(min(price)) - {config.POOL_VIRTUAL_SOL}, 0) END AS low_reserve_sol
+        FROM fine GROUP BY mint_id, tick // 60 ORDER BY mint_id, minute"""
+
+
 def partition_name(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 
@@ -192,6 +227,8 @@ def partition_query(kind: str, source: str, name: str, out: Path) -> str:
         return trade_query(source)
     if kind == "swap":
         return swap_query(source)
+    if kind == FOLLOW_STAGE:
+        return follow_bar_query(source)
     return txmeta_query(source, out / "trade" / name.replace("txmeta", "trade"), out / "launches.parquet")
 
 
@@ -202,6 +239,8 @@ def collect_partitions(con: duckdb.DuckDBPyConnection, kind: str, files: List[Di
         prepare_wanted(con, out)
     if kind == "swap":
         prepare_pools(con, out)
+    if kind == FOLLOW_STAGE:
+        prepare_followed_pools(con, out)
     for index, entry in enumerate(files):
         target = folder / partition_name(entry["path"])
         if target.exists():
@@ -256,7 +295,8 @@ def write_manifest(con: duckdb.DuckDBPyConnection, files: Dict[str, List[Dict[st
 def main() -> None:
     parser = argparse.ArgumentParser(prog="arc_antirug.collect")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--stage", choices=("base", "trade", "txmeta", "swap", "coverage", "manifest"), required=True)
+    parser.add_argument("--stage", required=True,
+                        choices=("base", "trade", "txmeta", "swap", FOLLOW_STAGE, "coverage", "manifest"))
     parser.add_argument("--io-threads", type=int, default=2)
     args = parser.parse_args()
     out: Path = args.out
@@ -275,7 +315,7 @@ def main() -> None:
     elif args.stage == "manifest":
         write_manifest(con, files, out)
     else:
-        collect_partitions(con, args.stage, files[args.stage], out)
+        collect_partitions(con, args.stage, files["swap" if args.stage == FOLLOW_STAGE else args.stage], out)
 
 
 if __name__ == "__main__":

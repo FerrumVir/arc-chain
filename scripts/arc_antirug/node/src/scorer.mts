@@ -7,11 +7,13 @@ import {
   explanationSchema,
   manifestSchema,
   requestSchema,
+  VERDICT_HAZARDS,
   type Manifest,
   type Phase,
   type ScoreRequest,
   type Snapshot,
   type Tree,
+  type VerdictHazard,
 } from "./contract.mjs";
 import { treeShap } from "./treeshap.mjs";
 
@@ -23,20 +25,29 @@ export interface Reason {
 
 export type Verdict = "reject" | "insider_controlled" | "not_rejected";
 
+export interface HorizonRisk {
+  "15m": number;
+  "1h": number;
+  "4h": number;
+  "24h": number;
+}
+
 export interface Score {
   modelVersion: string;
   phase: Phase;
   snapshot: Snapshot;
   verdict: Verdict;
-  rugProbability: number;
-  surviveProbability: number | null;
-  organicSurvivalProbability: number | null;
+  hazard: HorizonRisk;
+  survival: HorizonRisk;
+  drawdownBound4h: number;
+  graduationProbability4h: number | null;
+  reasonsFor: VerdictHazard;
   reasons: Reason[];
 }
 
 interface PhaseModel {
   session: InferenceSession;
-  rugTrees: readonly Tree[];
+  trees: Record<VerdictHazard, readonly Tree[]>;
 }
 
 const REASON_COUNT = 5;
@@ -62,15 +73,13 @@ async function loadPhase(folder: string, phase: Phase, manifest: Manifest): Prom
   if (explanation.features.join() !== manifest.features.join()) {
     throw new Error(`${phase} explanation uses a different feature order`);
   }
-  const rugTrees = explanation.heads["rug"];
-  if (!rugTrees) throw new Error(`${phase} explanation has no rug head`);
   const session = await InferenceSession.create(model, {
     executionProviders: ["cpu"],
     intraOpNumThreads: 1,
     interOpNumThreads: 1,
     graphOptimizationLevel: "all",
   });
-  return { session, rugTrees };
+  return { session, trees: explanation.heads };
 }
 
 export function featureRow(names: readonly string[], features: ScoreRequest["features"]): Float32Array {
@@ -91,6 +100,10 @@ function output(values: InferenceSession.OnnxValueMapType, name: string): number
   const data = values[name]?.data;
   if (!(data instanceof Float32Array) || data[0] === undefined) throw new Error(`the model returned no ${name}`);
   return data[0];
+}
+
+function leadingHazard(values: InferenceSession.OnnxValueMapType): VerdictHazard {
+  return VERDICT_HAZARDS.reduce((best, name) => (output(values, name) > output(values, best) ? name : best));
 }
 
 function strongestReasons(names: readonly string[], row: Float32Array, trees: readonly Tree[]): Reason[] {
@@ -129,24 +142,37 @@ export class AntiRugScorer {
     const limits = this.manifest.thresholds[phase][snapshot];
     if (!limits) throw new Error(`no thresholds for ${snapshot}`);
     const row = featureRow(this.manifest.features, features);
-    const { session, rugTrees } = this.models[phase];
+    const { session, trees } = this.models[phase];
     const values = await session.run({ features: new Tensor("float32", row, [1, row.length]) });
+    const reasonsFor = leadingHazard(values);
     const gate = this.manifest.insider_gate;
     const controlled =
       phase === "postgrad" &&
       (features["top10_share"] ?? 0) >= gate.top10_share &&
       (features["buy_sol_ratio"] ?? 0) >= gate.buy_sol_ratio;
-    const cut = isLive(this.manifest.live_rule, phase, features) ? limits.live_reject_margin : limits.reject_margin;
-    const rejected = output(values, "rug_margin") >= cut;
+    const live = isLive(this.manifest.live_rule, phase, features);
+    const rejected = output(values, "survive_4h") <= (live ? limits.live_reject_survive_4h : limits.reject_survive_4h);
     return {
       modelVersion: this.manifest.version,
       phase,
       snapshot,
       verdict: controlled ? "insider_controlled" : rejected ? "reject" : "not_rejected",
-      rugProbability: output(values, "rug_probability"),
-      surviveProbability: phase === "postgrad" ? output(values, "survive_probability") : null,
-      organicSurvivalProbability: phase === "postgrad" ? output(values, "organic_probability") : null,
-      reasons: strongestReasons(this.manifest.features, row, rugTrees),
+      hazard: {
+        "15m": output(values, "h_15m"),
+        "1h": output(values, "h_1h_cond"),
+        "4h": output(values, "h_4h_cond"),
+        "24h": output(values, "h_24h_cond"),
+      },
+      survival: {
+        "15m": output(values, "survive_15m"),
+        "1h": output(values, "survive_1h"),
+        "4h": output(values, "survive_4h"),
+        "24h": output(values, "survive_24h"),
+      },
+      drawdownBound4h: output(values, "q_mdd_4h"),
+      graduationProbability4h: phase === "pregrad" ? output(values, "y_grad_real_4h") : null,
+      reasonsFor,
+      reasons: strongestReasons(this.manifest.features, row, trees[reasonsFor]),
     };
   }
 }
