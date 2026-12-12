@@ -254,7 +254,7 @@ release_status_guards_reject_stale_and_conflated_claims() {
         }
     done
     for text in \
-        "All six live production validators upgraded to exact v$DEPLOYED_VALIDATOR_VERSION, while no v$DEPLOYED_VALIDATOR_VERSION release was published and the immutable v$DEPLOYED_VALIDATOR_VERSION tag remains fixed and not published." \
+        "All six live public test network validators upgraded to exact v$DEPLOYED_VALIDATOR_VERSION, while no v$DEPLOYED_VALIDATOR_VERSION release was published and the immutable v$DEPLOYED_VALIDATOR_VERSION tag remains fixed and not published." \
         "All six live validators run deployed-but-unpublished v$DEPLOYED_VALIDATOR_VERSION, v$DEPLOYED_VALIDATOR_VERSION is deployed on the six validators, and candidate v$CANDIDATE_VERSION is not published, signed, or deployed." \
         "Both immutable tags v$PRIOR_UNPUBLISHED_TAG_VERSION and v$DEPLOYED_VALIDATOR_VERSION remain fixed and not published while v$DEPLOYED_VALIDATOR_VERSION is deployed on the live validators." \
         "The global Latest legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION still pins v$PUBLISHED_VERSION (legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published)." \
@@ -284,7 +284,7 @@ release_status_and_deployment_boundaries_are_truthful() {
             "attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
             "legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION still pins v$PUBLISHED_VERSION" \
             "legacy bridge v$UNPUBLISHED_LEGACY_BRIDGE_VERSION has not been repinned, qualified, or published" \
-            "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
+            "six live public test network validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
             "$DEPLOYED_VALIDATOR_COMMIT" \
             "$DEPLOYED_VALIDATOR_BINARY_SHA256" \
             "$DEPLOYED_VALIDATOR_PREFLIGHT_RUN" \
@@ -498,7 +498,7 @@ candidate_version_is_consistent() {
         "**Published update:** v$PUBLISHED_VERSION remains the latest published modern release (non-global \`Latest\`); it shipped under the \`$PUBLISHED_RELEASE_PROFILE\` release profile against an attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
         'README current-status summary must identify published v0.8.29, its profile, and its historical v0.8.26 attested baseline' || return 1
     require_normalized_literal "$README" \
-        "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
+        "six live public test network validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
         'README must distinguish current live validator deployment v0.8.31 from v0.8.29 historical baseline v0.8.26 and earlier unpublished v0.8.30' || return 1
     require_literal "$README" 'Partial-worker readiness and submitted shard steps are not whole jobs' \
         'README must distinguish partial-worker readiness and steps from whole jobs' || return 1
@@ -550,7 +550,7 @@ candidate_install_commands_are_exact_and_honest() {
             "attested validator baseline of v$PUBLISHED_ATTESTED_VALIDATOR_BASELINE_VERSION at publication" \
             'install guide omits that v0.8.26 was the attested validator baseline at v0.8.29 publication' || return 1
         require_normalized_literal "$file" \
-            "six live production validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
+            "six live public test network validators upgraded and independently finalized on exact v$DEPLOYED_VALIDATOR_VERSION" \
             'install guide omits the dated live v0.8.31 validator deployment' || return 1
         require_literal "$file" 'not published' \
             'candidate install guide could be mistaken for an already-published release' || return 1
@@ -2856,6 +2856,28 @@ PY
     }
 }
 
+public_test_network_copy_excludes_legacy_financial_claims() {
+    local retired
+    for retired in contracts/ARCStaking.sol contracts/ArcBridge.sol contracts/TaxSplitter.sol EVOLUTION-LOG.md; do
+        if [ -e "$REPO_ROOT/$retired" ]; then
+            printf 'Remove retired legacy artifact: %s\n' "$retired"
+            return 1
+        fi
+    done
+    if grep -Eiq '## ARC Token|0x672fdba|ERC-20 holders migrate' "$README" \
+        || grep -Eiq 'APY|\| (Lite|Spark|Arc|Core) \|' "$REPO_ROOT/ARCHITECTURE.md" \
+        || grep -Eiq '0x672fdba|mainnet' "$REPO_ROOT/desktop/src/screens/Wallet.tsx" \
+        || grep -Fq 'EVOLUTION-LOG.md' "$REPO_ROOT/AGENTS.md"; then
+        printf 'Remove legacy token, mainnet migration, and APY claims from public test network surfaces\n'
+        return 1
+    fi
+    require_literal "$README" 'have no monetary value' 'README must disclose testnet units have no monetary value' \
+        && require_literal "$REPO_ROOT/ARCHITECTURE.md" 'have no monetary value' 'Architecture must disclose testnet units have no monetary value' \
+        && require_literal "$REPO_ROOT/desktop/src/screens/Wallet.tsx" 'no monetary value' 'Wallet must disclose testnet units have no monetary value' \
+        && require_literal "$REPO_ROOT/dashboard/index.html" 'A public test network view' 'Dashboard must identify the public test network'
+}
+
+run_test 'public test network surfaces exclude legacy financial claims and retired artifacts' public_test_network_copy_excludes_legacy_financial_claims
 run_test 'published legacy bridge status agrees across operator and agent guides' published_legacy_bridge_status_is_consistent
 run_test 'workspace, desktop, and changelog agree on unpublished candidate v0.8.32; docs distinguish published v0.8.29, attested baseline v0.8.26, unpublished tag v0.8.30, and live validator deployment v0.8.31' candidate_version_is_consistent
 run_test 'install commands pin exact published v0.8.29 and preserve historical snapshots and legacy refusal' candidate_install_commands_are_exact_and_honest

@@ -31,7 +31,7 @@ automatic model preparation or shard admission stays observer without falling
 back to whole-model execution. See the [headless guide](docs/HEADLESS_INSTALL.md)
 for mode choices, `--observer-only` / `--enable-compute` controls, and upgrade steps.
 
-**Release and deployment status (2026-12-01):** All six live production
+**Release and deployment status (2026-12-01):** All six live public test network
 validators upgraded and independently finalized on exact v0.8.31
 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
 `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
@@ -1132,19 +1132,9 @@ off during that migration.
 
 ---
 
-## ARC Token
-
-ARC's Ethereum ERC-20 contract is `0x672fdba7055bddfa8fd6bd45b1455ce5eb97f499`.
-
-Fixed supply: 1.03 B. No inflation. No burns.
-
-When mainnet launches, ERC-20 holders migrate to native ARC via a bridge contract. On testnet, use the faucet.
-
----
-
 ## Disclaimer
 
-ARC Chain is in active development. This is a testnet. Do not use real funds. Software is provided as-is, no warranty.
+ARC Chain is open-source software in active development on a public test network. Testnet ARC units are strictly for protocol testing and have no monetary value. Do not use real funds. Software is provided as-is, without warranty.
 
 ---
 

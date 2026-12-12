@@ -808,7 +808,7 @@ legacy bridge v0.7.15 still pins v0.8.29 (source
 `0f99b4651cb0a1d02245ee53eb83b59db9afc997`, unchanged `install.sh` SHA-256;
 legacy bridge v0.7.16 has not been repinned, qualified, or published). v0.8.29
 shipped under `desktop-update-existing-validators-v1` with an attested validator
-baseline of v0.8.26 at publication. As of 2026-12-01, all six live production validators
+baseline of v0.8.26 at publication. As of 2026-12-01, all six live public test network validators
 upgraded and independently finalized on exact v0.8.31
 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
 `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight
@@ -1033,7 +1033,7 @@ Other packaging commands remain single-attempt.
 | Current, checked against v0.8.20 | `AGENTS.md`, `CLAUDE.md`, `docs/HOW-SHARDING-WORKS.md` |
 | Recent (Oct-Nov 2026), not re-checked line by line against v0.8.20 | `docs/LEGACY-BRIDGE.md` (2026-11-04), `docs/determinism-proof.md` (2026-11-02, a dated measurement record), `docs/self-hosted-runner.md` (2026-10-06), `scripts/release/EXISTING-CHAIN-UPDATE.md` (2026-11-14), `scripts/recovery/README.md` (2026-11-13) |
 | Partly current: check details against the code | `README.md` (2026-11-02), `CHANGELOG.md` (2026-11-13), `INFERENCE_DETERMINISM.md` (2026-10-11), `desktop/README.md` (2026-11-13), `docs/twin-execution.md` (2026-11-04), `docs/GETTING_STARTED.md` (2026-11-04), `docs/HEADLESS_INSTALL.md` (2026-11-02), `docs/COMMUNITY-NODE-WALKTHROUGH.md` (2026-10-26), `docs/MACOS-PRETAG-COMMUNITY-CANARY.md` (2026-09-08), `agents/README.md` (2026-03-21) |
-| Historical, not current guidance | `ARCHITECTURE.md`, `ALERTS.md`, `EVOLUTION-LOG.md`, `PLAN.md`, `docs/STATUS.md`, `docs/SESSION_HANDOFF.md`, `docs/SCALE_ARCHITECTURE.md`, `docs/DEMO-RUNBOOK.md`, `docs/VALIDATOR-FLEET-ROLLOUT.md`, `docs/PRODUCTION-RECOVERY-AUDIT-2026-08-26.md`, the dated investigations in `docs/`, `docs/TIER1_ONCHAIN_INFERENCE_PLAN.md`, `docs/TIER1_INFERENCE_UX.md` |
+| Historical, not current guidance | `ARCHITECTURE.md`, `ALERTS.md`, `PLAN.md`, `docs/STATUS.md`, `docs/SESSION_HANDOFF.md`, `docs/SCALE_ARCHITECTURE.md`, `docs/DEMO-RUNBOOK.md`, `docs/VALIDATOR-FLEET-ROLLOUT.md`, `docs/PRODUCTION-RECOVERY-AUDIT-2026-08-26.md`, the dated investigations in `docs/`, `docs/TIER1_ONCHAIN_INFERENCE_PLAN.md`, `docs/TIER1_INFERENCE_UX.md` |
 
 Any doc not listed, including the folders under `docs/`, has not been checked
 against v0.8.20. Treat it as historical. Some historical docs still carry
