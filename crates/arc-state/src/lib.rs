@@ -1,3 +1,4 @@
+pub mod agent_registry;
 pub mod block_stm;
 pub mod checkpoint_adoption;
 pub mod gpu_state;
@@ -355,6 +356,7 @@ pub fn is_reserved_system_account(address: &Address) -> bool {
     is_legacy_reserved_system_account(address)
         || *address == hash_bytes(b"arc-treasury")
         || arc_types::transaction::is_v3_system_account(address)
+        || arc_types::agent_registry::is_agent_registry_address(address)
 }
 
 fn community_reward_budget_address(
@@ -511,6 +513,7 @@ pub struct StateDB {
     pub(crate) pending_binding_update: RwLock<Option<(u64, Hash256, InferenceAdmissionContext)>>,
     native_inference_pending: DashMap<[u8; 32], u64>,
     native_inference_execution: parking_lot::Mutex<()>,
+    agent_registry_execution: RwLock<()>,
     native_inference_publication: RwLock<()>,
 }
 
@@ -535,6 +538,9 @@ impl StateDB {
         &self,
         transactions: &[Transaction],
     ) -> Result<(), StateError> {
+        for tx in transactions {
+            Self::validate_agent_account_access(tx)?;
+        }
         self.validate_native_inference_block_admission(transactions)?;
         if self.active_protocol_version().major == 3 {
             let height = self.height().checked_add(1).ok_or_else(|| {
@@ -596,6 +602,7 @@ impl StateDB {
             pending_binding_update: RwLock::new(None),
             native_inference_pending: DashMap::new(),
             native_inference_execution: parking_lot::Mutex::new(()),
+            agent_registry_execution: RwLock::new(()),
             native_inference_publication: RwLock::new(()),
         }
     }
@@ -653,6 +660,7 @@ impl StateDB {
             pending_binding_update: RwLock::new(None),
             native_inference_pending: DashMap::new(),
             native_inference_execution: parking_lot::Mutex::new(()),
+            agent_registry_execution: RwLock::new(()),
             native_inference_publication: RwLock::new(()),
         })
     }
@@ -1273,6 +1281,21 @@ impl StateDB {
                     self.native_inference_pending.remove(&record.request_id.0);
                 }
                 for (address, key, value) in &record.storage_updates {
+                    self.storage
+                        .entry(address.0)
+                        .or_default()
+                        .insert(*key, value.clone());
+                }
+            }
+            WalOp::AgentRegistryTransition(record) => {
+                for (address, account) in &record.accounts {
+                    self.accounts.insert(address.0, account.clone());
+                    self.dirty_accounts.insert(address.0);
+                    if let Some(cache) = &self.gpu_cache {
+                        cache.put_account(account);
+                    }
+                }
+                for (address, key, value) in &record.storage {
                     self.storage
                         .entry(address.0)
                         .or_default()
@@ -2417,6 +2440,7 @@ impl StateDB {
         }
         self.validate_v3_transaction_envelope(tx)?;
         match &tx.body {
+            TxBody::AgentRegistry(_) => self.validate_agent_registry_transaction(tx),
             TxBody::Transfer(body) => self.validate_v3_transfer_admission(tx, body),
             TxBody::FaucetClaim(body) => self.validate_v3_faucet_admission(tx, body),
             TxBody::CommunityInferenceReward(body) => {
@@ -3758,6 +3782,9 @@ impl StateDB {
     pub fn execute_optimistic(&self, transactions: &[Transaction]) -> (usize, usize) {
         let mut shards: HashMap<[u8; 32], Vec<&Transaction>> = HashMap::new();
         for tx in transactions {
+            if matches!(tx.body, TxBody::AgentRegistry(_)) {
+                continue;
+            }
             self.mark_tx_accounts_dirty(tx);
             shards.entry(tx.from.0).or_default().push(tx);
         }
@@ -4368,14 +4395,16 @@ impl StateDB {
             TxBody::NativeInferenceRequest(_) => gas_costs::NATIVE_INFERENCE_REQUEST,
             TxBody::NativeInferenceFinalize(_) => gas_costs::NATIVE_INFERENCE_FINALIZE,
             TxBody::NativeInferenceRefund(_) => gas_costs::NATIVE_INFERENCE_REFUND,
+            TxBody::AgentRegistry(_) => arc_types::agent_registry::AGENT_REGISTRY_GAS,
         }
     }
 
     fn v3_transaction_family_policy(tx_type: TxType) -> V3TransactionFamilyPolicy {
         match tx_type {
-            TxType::Transfer | TxType::CommunityInferenceReward | TxType::FaucetClaim => {
-                V3TransactionFamilyPolicy::Allowed
-            }
+            TxType::Transfer
+            | TxType::CommunityInferenceReward
+            | TxType::FaucetClaim
+            | TxType::AgentRegistry => V3TransactionFamilyPolicy::Allowed,
             TxType::InferenceAttestation
             | TxType::Settle
             | TxType::Swap
@@ -4444,7 +4473,21 @@ impl StateDB {
         )
     }
 
+    fn validate_agent_account_access(tx: &Transaction) -> Result<(), StateError> {
+        if !matches!(tx.body, TxBody::AgentRegistry(_))
+            && block_stm::tx_access_set(tx).accounts.iter().any(|address| {
+                arc_types::agent_registry::is_agent_registry_address(&Hash256(*address))
+            })
+        {
+            return Err(StateError::ExecutionError(
+                "reserved agent registry account".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn execute_tx(&self, tx: &Transaction) -> Result<u64, StateError> {
+        Self::validate_agent_account_access(tx)?;
         if tx.tx_type != tx.body.tx_type() {
             return Err(StateError::ExecutionError(format!(
                 "transaction type/body mismatch: envelope {:?}, body {:?}",
@@ -4468,6 +4511,10 @@ impl StateDB {
         }
 
         match &tx.body {
+            TxBody::AgentRegistry(_) => {
+                self.execute_agent_registry(tx)?;
+                Ok(gas.consumed)
+            }
             TxBody::Transfer(body) => {
                 if self.active_protocol_version().major == 3 {
                     self.validate_v3_transfer_admission(tx, body)?;
@@ -7419,6 +7466,11 @@ impl StateDB {
     }
 
     pub fn execute_tx_pub(&self, tx: &Transaction) -> Result<u64, StateError> {
+        if matches!(tx.body, TxBody::AgentRegistry(_)) {
+            return Err(StateError::ExecutionError(
+                "agent registry requires block execution".into(),
+            ));
+        }
         if self.native_inference_context.read().is_some() {
             return Err(StateError::ExecutionError(
                 "protocol-4 requires canonical sequential block execution".into(),
@@ -8186,6 +8238,13 @@ impl StateDB {
                     .or_default()
                     .push(tx.hash);
             }
+            TxBody::AgentRegistry(_) => {
+                for address in block_stm::tx_access_set(tx).accounts {
+                    if address != tx.from.0 {
+                        self.account_txs.entry(address).or_default().push(tx.hash);
+                    }
+                }
+            }
             TxBody::NativeInferenceRefund(body) => {
                 self.index_native_inference_payees(Hash256(body.request_id), tx);
                 let escrow_addr =
@@ -8201,6 +8260,11 @@ impl StateDB {
     fn mark_tx_accounts_dirty(&self, tx: &Transaction) {
         self.dirty_accounts.insert(tx.from.0);
         match &tx.body {
+            TxBody::AgentRegistry(_) => {
+                for address in block_stm::tx_access_set(tx).accounts {
+                    self.dirty_accounts.insert(address);
+                }
+            }
             TxBody::Transfer(body) => {
                 self.dirty_accounts.insert(body.to.0);
                 if self.active_protocol_version().major == 3 {
@@ -11991,12 +12055,16 @@ mod tests {
             (TxType::InferenceVote, Denied),
             (TxType::InferenceFinalize, Denied),
             (TxType::CommunityInferenceReward, Allowed),
+            (TxType::NativeInferenceRequest, Denied),
+            (TxType::NativeInferenceFinalize, Denied),
+            (TxType::NativeInferenceRefund, Denied),
+            (TxType::AgentRegistry, Allowed),
         ];
-        assert_eq!(policies.len(), 0x25);
+        assert_eq!(policies.len(), 0x29);
         let mut discriminants: Vec<_> =
             policies.iter().map(|(tx_type, _)| *tx_type as u8).collect();
         discriminants.sort_unstable();
-        assert_eq!(discriminants, (1u8..=0x25).collect::<Vec<_>>());
+        assert_eq!(discriminants, (1u8..=0x29).collect::<Vec<_>>());
         for (tx_type, expected) in policies {
             assert_eq!(
                 StateDB::v3_transaction_family_policy(tx_type),
@@ -14664,7 +14732,7 @@ mod tests {
         let pool = arc_types::transaction::inference_reward_treasury_address();
         let faucet = arc_types::transaction::faucet_pool_address();
         let validator = arc_crypto::KeyPair::generate_ed25519();
-        let worker = arc_crypto::KeyPair::generate_ed25519();
+        let worker = arc_crypto::KeyPair::generate_ml_dsa();
         let state =
             StateDB::with_genesis(&[(pool, 3 * REWARD), (faucet, 99), (worker.address(), 0)]);
         seed_validator(&state, validator.address());
@@ -14672,13 +14740,15 @@ mod tests {
         let before = sum_all_balances(&state);
 
         let reward = make_signed_community_reward(&validator, &worker, 7, b"paid-job", 100);
-        let marker = match &reward.body {
-            TxBody::CommunityInferenceReward(body) => {
+        let (marker, job_id, output_hash) = match &reward.body {
+            TxBody::CommunityInferenceReward(body) => (
                 arc_types::transaction::CommunityInferenceRewardBody::marker_address(
                     &body.chain_domain,
                     &body.job_id,
-                )
-            }
+                ),
+                body.job_id.0,
+                body.output_hash.0,
+            ),
             _ => unreachable!(),
         };
         let (_, receipts) = state.execute_block(&[reward], validator.address()).unwrap();
@@ -14693,6 +14763,8 @@ mod tests {
         assert_eq!(paid.nonce, 1);
         assert_eq!(paid.code_hash, worker.address());
         assert_eq!(sum_all_balances(&state), before, "supply conserved");
+        crate::agent_registry::tests::settle_actual_reward(&state, &worker, job_id, output_hash);
+        assert_eq!(state.get_account(&pool).unwrap().balance, 2 * REWARD);
     }
 
     #[test]

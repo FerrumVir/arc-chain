@@ -16,6 +16,38 @@ pub fn tx_access_set(tx: &Transaction) -> TxAccessSet {
     accounts.insert(tx.from.0);
 
     match &tx.body {
+        TxBody::AgentRegistry(body) => {
+            use arc_types::agent_registry::{
+                AgentOperation, agent_call_address, agent_record_address,
+            };
+            accounts.insert(crate::v3_fee_treasury_address().0);
+            accounts.insert(agent_record_address(&body.operation.agent_id()).0);
+            match &body.operation {
+                AgentOperation::MeterAgentCall {
+                    job_id,
+                    worker,
+                    creator,
+                    ..
+                } => {
+                    use arc_types::transaction::CommunityInferenceRewardBody;
+                    accounts.insert(*worker);
+                    accounts.insert(*creator);
+                    accounts.insert(agent_call_address(job_id).0);
+                    let domain = CommunityInferenceRewardBody::expected_chain_domain();
+                    let job = arc_crypto::Hash256(*job_id);
+                    accounts.insert(CommunityInferenceRewardBody::marker_address(&domain, &job).0);
+                    accounts
+                        .insert(CommunityInferenceRewardBody::v3_marker_address(&domain, &job).0);
+                }
+                AgentOperation::CheckpointMemoryRoot {
+                    authorized_job_id: Some(job_id),
+                    ..
+                } => {
+                    accounts.insert(agent_call_address(job_id).0);
+                }
+                _ => {}
+            }
+        }
         TxBody::Transfer(body) => {
             accounts.insert(body.to.0);
             accounts.insert(crate::v3_fee_treasury_address().0);

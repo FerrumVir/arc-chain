@@ -1,5 +1,6 @@
 pub mod account;
 pub mod account_abstraction;
+pub mod agent_registry;
 pub mod ai_native;
 pub mod block;
 pub mod bridge;
