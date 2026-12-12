@@ -19,6 +19,29 @@ shutdown recovery, and resource admission still precede worker execution.
 Release qualification and publication are not proof of live fleet adoption or
 100 active operators.
 
+## Network tokens
+
+The Network screen's `tok` labels count inference tokens reported for an
+attestation; they are not ARC balances or evidence of a paid reward
+(`v0.8.32`, `src/screens/Network.tsx:890`). Partial-worker steps likewise
+do not count as whole answers or earned ARC. Treat a reward as earned only
+after its successful mined receipt.
+
+After v0.8.32's one-time update-default migration, saved login-startup and
+automatic-update choices are retained. Defaults enable login startup and
+unattended signed updates; closing
+the main window keeps the app in its tray when available. Quit stops the app.
+Remaining open does not establish that a model is ready or inference is being
+served (`v0.8.32`: `src-tauri/src/types.rs:69`, `src-tauri/src/lib.rs:724`,
+`src-tauri/src/auto_update.rs:43`, `src-tauri/src/app_shutdown.rs:242`).
+
+The local RPC allows noncredentialed browser requests from `https://node.arc.ai`
+and `https://chat.arc.ai`. This is a CORS policy, not authentication, proof of
+inference capacity, or a browser local-network permission grant. The executable
+regression exercises the production router's preflight, health, validation-error
+and no-capacity responses without contacting validators
+(`../crates/arc-node/src/rpc/cors_tests.rs`).
+
 ## What's inside
 
 ```

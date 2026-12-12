@@ -97,8 +97,64 @@ mod tests {
     #[test]
     fn new_installs_install_signed_updates_unattended() {
         let config = NodeConfig::default();
+        assert!(config.auto_start);
         assert!(config.auto_update);
         assert!(config.auto_install_updates);
+    }
+
+    #[test]
+    fn v0832_settings_preserve_background_startup_and_update_choices() {
+        for auto_start in [false, true] {
+            for auto_update in [false, true] {
+                for auto_install in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let config: NodeConfig = serde_json::from_value(serde_json::json!({
+                        "role": "worker",
+                        "modelPath": null,
+                        "rpcPort": 9090,
+                        "p2pPort": 9091,
+                        "autoStart": auto_start,
+                        "autoUpdate": auto_update,
+                        "autoInstallUpdates": auto_install,
+                        "dataDir": "~/.arc/data-v3",
+                        "computeConsent": false
+                    }))
+                    .unwrap();
+                    let expected = serde_json::to_value(&config).unwrap();
+                    let store = Store {
+                        config: Some(config),
+                        ..Store::default()
+                    };
+                    store.save_to(dir.path()).unwrap();
+                    arc_crypto::secret_file::durably_publish_new_private(
+                        &dir.path().join("unattended-install-default.v1"),
+                        b"arc.desktop.unattended-install-default.v1\n",
+                    )
+                    .unwrap();
+
+                    let mut relaunched = Store::load_from(dir.path());
+                    assert!(
+                        !apply_unattended_install_default(&mut relaunched, dir.path()).unwrap()
+                    );
+                    let config = relaunched.config.unwrap();
+                    assert_eq!(serde_json::to_value(&config).unwrap(), expected);
+                    assert_eq!(
+                        crate::autostart_allowed(config.auto_start, true, false),
+                        auto_start
+                    );
+                    assert!(!crate::autostart_allowed(config.auto_start, true, true));
+                    assert!(!crate::autostart_allowed(config.auto_start, false, false));
+                    assert_eq!(
+                        crate::app_shutdown::decide_main_window_close(true),
+                        crate::app_shutdown::WindowCloseAction::HideToTray
+                    );
+                    assert_eq!(
+                        serde_json::to_value(Store::load_from(dir.path()).config.unwrap()).unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
     }
 
     #[test]
