@@ -1,0 +1,133 @@
+{
+ "version": "2.1.0",
+ "features": [
+  "token_2022",
+  "is_mayhem_mode",
+  "creator_is_signer",
+  "name_length",
+  "symbol_length",
+  "grad_same_second",
+  "symbol_reuse_6h",
+  "holder_count",
+  "top1_share",
+  "top5_share",
+  "top10_share",
+  "holder_gini",
+  "holder_hhi",
+  "dust_wallet_ratio",
+  "creator_share",
+  "creator_sold_ratio",
+  "circulating_ratio",
+  "retained_buyer_ratio",
+  "snapshot_age_seconds",
+  "price_multiple",
+  "mcap_usd",
+  "liquidity_usd",
+  "liq_to_mcap",
+  "sell_slippage_1k",
+  "volume_usd",
+  "vol_1h_to_liq",
+  "trade_count",
+  "buy_count_ratio",
+  "buy_sol_ratio",
+  "distinct_buyers",
+  "trades_per_wallet",
+  "two_sided_wallet_ratio",
+  "drawdown_from_peak",
+  "return_last_minute",
+  "trades_last_30s",
+  "seconds_since_last_trade",
+  "largest_buy_share",
+  "slot0_buyers",
+  "slot0_sol",
+  "slot0_token_share",
+  "snipe_buyers",
+  "snipe_token_share",
+  "bundle_held_ratio",
+  "bundle_size_dispersion",
+  "tipped_trade_ratio",
+  "tip_sol",
+  "priority_fee_median",
+  "creator_initial_buy_sol",
+  "creator_prior_launches",
+  "creator_prior_rug_rate",
+  "creator_prior_graduations",
+  "creator_seconds_since_last",
+  "creator_pagerank",
+  "early_pagerank_max",
+  "early_pagerank_mean",
+  "early_wallet_rug_rate",
+  "early_wallet_fresh_ratio",
+  "early_wallet_prior_tokens",
+  "creator_linked_buyer_ratio",
+  "sol_usd",
+  "sol_return_24h",
+  "launches_last_hour",
+  "graduations_last_hour",
+  "hour_sin",
+  "hour_cos"
+ ],
+ "artifacts": {
+  "pregrad.onnx": {
+   "bytes": 3798439,
+   "sha256": "332bc939f343afb76419286aae183c0890b730b52f375106dd9e9dda5b21ca9e"
+  },
+  "pregrad.explain.json.gz": {
+   "bytes": 1041002,
+   "sha256": "08879854f43877916eb60addeade1255b5311203a0fa1cc03e8cb187c347c1ff"
+  },
+  "postgrad.onnx": {
+   "bytes": 1548097,
+   "sha256": "11dd1d3cba34719c6cf69bbebbe21e9417707f46956b7603a1b516102f198131"
+  },
+  "postgrad.explain.json.gz": {
+   "bytes": 270890,
+   "sha256": "4e95e667e3475deab165fcad77e92b8f4ec643afe1d0d13cf816b0e4b871d00a"
+  }
+ },
+ "thresholds": {
+  "pregrad": {
+   "launch_30s": {
+    "reject_survive_4h": 0.0005939751500006554,
+    "live_reject_survive_4h": 0.004952222038581217
+   },
+   "launch_1m": {
+    "reject_survive_4h": 0.0004947485521537664,
+    "live_reject_survive_4h": 0.006914390136945272
+   },
+   "launch_5m": {
+    "reject_survive_4h": 0.00034101443765312836,
+    "live_reject_survive_4h": 0.013813892403443561
+   },
+   "launch_15m": {
+    "reject_survive_4h": 0.00031245244307886966,
+    "live_reject_survive_4h": 0.03137665578089883
+   }
+  },
+  "postgrad": {
+   "grad_1m": {
+    "reject_survive_4h": 0.05526923265848665,
+    "live_reject_survive_4h": 0.0576730453992003
+   },
+   "grad_10m": {
+    "reject_survive_4h": 0.02648775125896152,
+    "live_reject_survive_4h": 0.046690894059882145
+   }
+  }
+ },
+ "insider_gate": {
+  "top10_share": 0.95,
+  "buy_sol_ratio": 0.9
+ },
+ "live_rule": {
+  "min_curve_buyers": 10,
+  "min_curve_liquidity_usd": 1000.0,
+  "min_pool_liquidity_usd": 5000.0
+ },
+ "training_data": {
+  "repo": "Slinky21/Pumpfun_v2_dataset",
+  "revision": "5e7101aa39db6d16b6f05335d1ec9e0be8d03bc4",
+  "license": "CC-BY-4.0",
+  "credit": "Data provided by [Slink21]. Pumpfun Solana Dataset (2026)."
+ }
+}
