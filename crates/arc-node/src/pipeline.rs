@@ -532,6 +532,7 @@ impl Pipeline {
                                 }
                                 TxBody::DeployContract(_)
                                 | TxBody::RegisterAgent(_)
+                                | TxBody::AgentRegistry(_)
                                 | TxBody::MultiSig(_)
                                 | TxBody::JoinValidator(_)
                                 | TxBody::LeaveValidator
