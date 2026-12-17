@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -654,6 +655,8 @@ class FixtureAndHeadlessContractTests(unittest.TestCase):
         headless = (HERE / "headless-v07-acceptance.sh").read_text(encoding="utf-8")
         self.assertIn(f"--profile '{rust_profile}'", headless)
         self.assertIn(f"--arg profile '{rust_profile}'", headless)
+        v0715_scenario = (HERE / "headless-v0715-upgrade-scenario.sh").read_text(encoding="utf-8")
+        self.assertIn(f"--arg profile '{rust_profile}'", v0715_scenario)
 
     def test_headless_prior_node_sha256_pin_contract(self):
         fixture = json.loads((HERE / "previous-release.json").read_text(encoding="utf-8"))
@@ -860,6 +863,806 @@ class FixtureAndHeadlessContractTests(unittest.TestCase):
         ):
             self.assertIn(required, downstream_block)
 
+    @staticmethod
+    def parse_strict_sha256sums_manifest(raw_text: str) -> tuple[list[str], dict[str, str]]:
+        if "\r" in raw_text:
+            raise ValueError("release manifest must use LF line endings")
+        if not raw_text.endswith("\n"):
+            raise ValueError("release manifest must end with a newline")
+        lines = raw_text.splitlines()
+        if len(lines) <= 4:
+            raise ValueError("release manifest is truncated")
+        header = lines[:4]
+        digests: dict[str, str] = {}
+        for line in lines[4:]:
+            if line.startswith("#"):
+                raise ValueError(f"unexpected metadata line in manifest body: {line}")
+            if "  " not in line:
+                raise ValueError(f"malformed manifest record: {line}")
+            digest, name = line.split("  ", 1)
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"invalid SHA-256 digest in manifest record: {line}")
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name):
+                raise ValueError(f"invalid asset name in manifest record: {line}")
+            if name in digests:
+                raise ValueError(f"duplicate manifest asset entry: {name}")
+            digests[name] = digest
+        return header, digests
+
+    def test_strict_sha256sums_manifest_parser_rejects_malformed_and_duplicate_entries(self):
+        valid_digest_a = "79d2d79e10ff89cbd9b6d8f6686214e80c7b066bcb43af7d90c4e5156bf04fea"
+        valid_digest_b = "b71ffb1c81d000a9ff0b78adb315dea290f447a9110f2fc68b5d243b829abf2f"
+        valid_header = (
+            "# ARC release manifest v1\n"
+            "# repository=FerrumVir/arc-chain\n"
+            "# tag=v0.8.29\n"
+            "# commit=380d83ca34a433da9775ff427afc8311229a21d4\n"
+        )
+        valid_text = (
+            f"{valid_header}"
+            f"{valid_digest_a}  arc-node-linux-arm64\n"
+            f"{valid_digest_b}  arc-node-linux-x86_64\n"
+        )
+        header, digests = self.parse_strict_sha256sums_manifest(valid_text)
+        self.assertEqual(len(header), 4)
+        self.assertEqual(
+            digests,
+            {
+                "arc-node-linux-arm64": valid_digest_a,
+                "arc-node-linux-x86_64": valid_digest_b,
+            },
+        )
+
+        invalid_cases = [
+            (
+                "duplicate_asset",
+                f"{valid_text}{valid_digest_a}  arc-node-linux-x86_64\n",
+                "duplicate manifest asset entry",
+            ),
+            (
+                "single_space_separator",
+                f"{valid_header}{valid_digest_b} arc-node-linux-x86_64\n",
+                "malformed manifest record",
+            ),
+            (
+                "leading_space_in_asset_name",
+                f"{valid_header}{valid_digest_b}   arc-node-linux-x86_64\n",
+                "invalid asset name",
+            ),
+            (
+                "uppercase_digest",
+                f"{valid_header}{valid_digest_b.upper()}  arc-node-linux-x86_64\n",
+                "invalid SHA-256 digest",
+            ),
+            (
+                "short_digest",
+                f"{valid_header}{valid_digest_b[:-1]}  arc-node-linux-x86_64\n",
+                "invalid SHA-256 digest",
+            ),
+            (
+                "path_traversal_name",
+                f"{valid_header}{valid_digest_b}  ../arc-node-linux-x86_64\n",
+                "invalid asset name",
+            ),
+            (
+                "slash_in_name",
+                f"{valid_header}{valid_digest_b}  bin/arc-node\n",
+                "invalid asset name",
+            ),
+            (
+                "dot_prefixed_name",
+                f"{valid_header}{valid_digest_b}  .arc-node\n",
+                "invalid asset name",
+            ),
+            (
+                "empty_name",
+                f"{valid_header}{valid_digest_b}  \n",
+                "invalid asset name",
+            ),
+            (
+                "body_metadata_line",
+                f"{valid_text}# extra=1\n",
+                "unexpected metadata line",
+            ),
+            (
+                "crlf_line_endings",
+                valid_text.replace("\n", "\r\n"),
+                "LF line endings",
+            ),
+            (
+                "missing_trailing_newline",
+                valid_text.rstrip("\n"),
+                "end with a newline",
+            ),
+            (
+                "truncated_header_only",
+                valid_header,
+                "truncated",
+            ),
+        ]
+        for label, bad_text, expected_error in invalid_cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, expected_error):
+                    self.parse_strict_sha256sums_manifest(bad_text)
+
+    def test_previous_release_v0715_fixture_is_valid_and_single_source(self):
+        historical = json.loads((HERE / "previous-release.json").read_text(encoding="utf-8"))
+        self.assertEqual(historical["bridge_tag"], "v0.7.14")
+        self.assertEqual(historical["node_tag"], "v0.8.13")
+
+        fixture = json.loads((HERE / "previous-release-v0715.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["schema"], "arc.legacy-bridge.previous-release.v2")
+        self.assertEqual(fixture["bridge_tag"], "v0.7.15")
+        self.assertEqual(fixture["node_tag"], "v0.8.29")
+        self.assertRegex(fixture["node_commit"], r"^[0-9a-f]{40}$")
+
+        expected_bridge_assets = {
+            "arc-node-linux-aarch64",
+            "arc-node-linux-x86_64",
+            "arc-node-macos-arm64",
+            "arc-node-macos-x86_64",
+            "arc-node-windows-x86_64.exe",
+        }
+        expected_node_assets = {
+            "arc-node-linux-arm64",
+            "arc-node-linux-x86_64",
+            "arc-node-macos-arm64",
+            "arc-node-macos-x86_64",
+            "arc-node-windows-x86_64.exe",
+        }
+        self.assertEqual(set(fixture["assets"]), expected_bridge_assets)
+        self.assertEqual(set(fixture["node_assets"]), expected_node_assets)
+
+        bridge_digests = set()
+        for name, entry in fixture["assets"].items():
+            digest = entry["sha256"]
+            self.assertEqual(len(digest), 64, name)
+            self.assertTrue(all(ch in "0123456789abcdef" for ch in digest), name)
+            self.assertTrue(0 < entry["size"] <= 4 * 1024 * 1024, name)
+            bridge_digests.add(digest)
+
+        node_digests = set()
+        for name, entry in fixture["node_assets"].items():
+            digest = entry["sha256"]
+            self.assertEqual(len(digest), 64, name)
+            self.assertTrue(all(ch in "0123456789abcdef" for ch in digest), name)
+            self.assertTrue(4 * 1024 * 1024 < entry["size"] <= 64 * 1024 * 1024, name)
+            node_digests.add(digest)
+        self.assertTrue(bridge_digests.isdisjoint(node_digests))
+
+        manifest_path = REPO_ROOT / "crates/arc-legacy-bridge/fixtures/v0.8.29/SHA256SUMS"
+        self.assertTrue(
+            manifest_path.is_file() and not manifest_path.is_symlink(),
+            "missing required authentic historical manifest fixture "
+            "crates/arc-legacy-bridge/fixtures/v0.8.29/SHA256SUMS; "
+            "retain this historical v0.8.29 release manifest when repinning active.json "
+            "so previous-release-v0715.json provenance remains verified",
+        )
+        sig_path = REPO_ROOT / "crates/arc-legacy-bridge/fixtures/v0.8.29/SHA256SUMS.sig"
+        self.assertTrue(
+            sig_path.is_file() and not sig_path.is_symlink(),
+            "missing required authentic historical manifest signature fixture "
+            "crates/arc-legacy-bridge/fixtures/v0.8.29/SHA256SUMS.sig; "
+            "retain both v0.8.29 SHA256SUMS and SHA256SUMS.sig when repinning active.json "
+            "so cryptographic provenance remains verified",
+        )
+        sig_lines = sig_path.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(sig_lines), 3)
+        self.assertEqual(sig_lines[0], "-----BEGIN SSH SIGNATURE-----")
+        self.assertEqual(sig_lines[-1], "-----END SSH SIGNATURE-----")
+        self.assertTrue(all(line.strip() for line in sig_lines[1:-1]))
+
+        manifest_header, manifest_digests = self.parse_strict_sha256sums_manifest(
+            manifest_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            manifest_header,
+            [
+                "# ARC release manifest v1",
+                "# repository=FerrumVir/arc-chain",
+                f"# tag={fixture['node_tag']}",
+                f"# commit={fixture['node_commit']}",
+            ],
+        )
+        for name, entry in fixture["node_assets"].items():
+            self.assertIn(name, manifest_digests, name)
+            self.assertEqual(entry["sha256"], manifest_digests[name], name)
+
+        pins_rs = (REPO_ROOT / "crates/arc-legacy-bridge/src/pins.rs").read_text(encoding="utf-8")
+        for required_rust_check in (
+            'const HISTORICAL_V0829_MANIFEST: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS");',
+            'const HISTORICAL_V0829_SIGNATURE: &[u8] = include_bytes!("../fixtures/v0.8.29/SHA256SUMS.sig");',
+            'const HISTORICAL_V0829_TAG: &str = "v0.8.29";',
+            'const HISTORICAL_V0829_COMMIT: &str = "380d83ca34a433da9775ff427afc8311229a21d4";',
+            "fn historical_v0829_manifest_signature_and_v0715_fixture_remain_verified()",
+            "fn historical_v0829_manifest_rejects_tampering_and_duplicates()",
+        ):
+            self.assertIn(
+                required_rust_check,
+                pins_rs,
+                "historical v0.8.29 Rust signature verification in crates/arc-legacy-bridge/src/pins.rs "
+                "must stay pinned to v0.8.29 across future active.json repins",
+            )
+
+        headless = (HERE / "headless-v07-acceptance.sh").read_text(encoding="utf-8")
+        scenario_script = (HERE / "headless-v0715-upgrade-scenario.sh").read_text(encoding="utf-8")
+        self.assertIn("fresh|previous-bridge|previous-bridge-v0715)", headless)
+        bootstrap_end = headless.index('seed="$(cat "$arc_dir/identity.seed")"')
+        v0715_branch = headless.index('if [ "$scenario" = previous-bridge-v0715 ]; then')
+        v0714_branch = headless.index('if [ "$scenario" = previous-bridge ]; then')
+        self.assertLess(bootstrap_end, v0715_branch)
+        self.assertLess(v0715_branch, v0714_branch)
+        dispatch_block = headless[v0715_branch:v0714_branch]
+        self.assertIn('source "$here/headless-v0715-upgrade-scenario.sh"', dispatch_block)
+        self.assertIn("run_previous_bridge_v0715_scenario", dispatch_block)
+        self.assertIn("exit 0", dispatch_block)
+        self.assertIsNone(re.search(r"^run_previous_bridge_v0715_scenario(?:\s|$)", scenario_script, re.MULTILINE))
+
+        self.assertIn("previous-release-v0715.json", scenario_script)
+        self.assertNotIn("https://api.github.com/", scenario_script)
+        self.assertIsNone(re.search(r"^\s*privacy_safe=", scenario_script, re.MULTILINE))
+        for digest in bridge_digests | node_digests:
+            self.assertNotIn(digest, headless)
+            self.assertNotIn(digest, scenario_script)
+
+    def test_headless_v0715_direct_upgrade_scenario_contract(self):
+        scenario_script = (HERE / "headless-v0715-upgrade-scenario.sh").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"/usr/bin/curl[^\n]*(?:127\.0\.0\.1|\$url/health)", scenario_script))
+        for required in (
+            '"$total_kib" -lt 14260634',
+            '"$available_kib" -lt 6291456',
+            '"$disk_kib" -lt 6291456',
+            '"$sc_bridge_tag" != "$prior_tag"',
+            '"$sc_node_tag" != "$prior_node_tag"',
+            '"$sc_bridge_sha" != "$prior_bridge_sha256"',
+            '"$sc_node_sha256" != "$prior_node_sha256"',
+            'assert_absent_path "$sc_arc_dir/legacy-bridge/releases/$sc_node_tag"',
+            "wait_promoted_shard_worker",
+            "wait_node_info",
+            "stop_arc_node_cleanly",
+            "assert_no_running_node_release",
+            '"$retired_exe (deleted)"',
+            '"$bridge_exe (deleted)"',
+            '"$prev_bridge_exe (deleted)"',
+            'stat -c %s "$node_data/state.wal"',
+            "8388608",
+            "assert_wal_prefix_preserved",
+            "coordinator-url:coordinator_url",
+            "coordinator-id:coordinator_id",
+            "transaction-domain:transaction_domain",
+            "expected-model-id:expected_model_id",
+            '--threads)" = 1',
+            'assert_absent_path "$node_dir/compute-consent"',
+            'assert_absent_path "$node_dir/compute-worker-mode"',
+            '[ "$(sha "$node_dir/compute-model.json")" = "$prior_model_record_sha256" ]',
+            '[ "$(sha "$sc_arc_dir/legacy-bridge/preserved/arc-node.before-bridge")" = "$sc_legacy_node_sha256" ]',
+            'snapshot_tree.py" compare "$pre_bridge"',
+            '--legacy-bridge-verify-archive --hash',
+            'http://127.0.0.1:9944/inference/readiness',
+            '.schema == "arc.inference.readiness.v1"',
+            ".safe_to_dispatch == false",
+            ".community_dispatch_ready == false",
+            ".local_model_ready == false",
+            ".sharded_pipeline_ready == false",
+            ".live_community_workers == 0",
+            ".model_id == null",
+            ".mutation_free_observation == true",
+            '"$sc_arc_dir/bin/arc-node" --legacy-bridge-compute off',
+            'grep -qx -- --no-model-autodiscovery "$sc_evidence/v0715-optout.argv"',
+            'grep -qx -- --no-model-autodiscovery "$sc_evidence/candidate-optout.argv"',
+            '[ "$(cat "$node_dir/compute-consent")" = no ]',
+        ):
+            self.assertIn(required, scenario_script)
+
+        for excluded_scope in (
+            "--legacy-bridge-worker-mode full",
+            "--legacy-bridge-rollback",
+            "cached $asset does not match its pinned digest",
+        ):
+            self.assertNotIn(excluded_scope, scenario_script)
+
+        stop_fn_match = re.search(
+            r"(?ms)^stop_arc_node_cleanly\(\) \{\n.*?\n\}\n",
+            scenario_script,
+        )
+        self.assertIsNotNone(stop_fn_match)
+        stop_fn_body = stop_fn_match.group(0)
+        outside_stop_fn = (
+            scenario_script[: stop_fn_match.start()]
+            + scenario_script[stop_fn_match.end() :]
+        )
+        self.assertEqual(
+            len(re.findall(r"(?m)^\s*if\s+!\s+sudo\s+systemctl\s+stop\s+arc-node\.service\b", stop_fn_body)),
+            1,
+        )
+        self.assertEqual(
+            len(re.findall(r"(?m)^\s*(?:if\s+!\s+)?(?:sudo\s+)?systemctl\s+stop\b", stop_fn_body)),
+            1,
+        )
+        self.assertNotIn("systemctl stop", outside_stop_fn)
+
+        stage1 = scenario_script.index('log "Install authentic $prior_tag')
+        stage2 = scenario_script.index('log "Direct live upgrade from active $prior_tag')
+        stage3 = scenario_script.index('log "Explicit compute opt-out on $prior_tag')
+        self.assertLess(stage1, stage2)
+        self.assertLess(stage2, stage3)
+
+        stage2_block = scenario_script[stage2:stage3]
+        stage2_stop = stage2_block.index("stop_arc_node_cleanly")
+        stage2_wal_copy = stage2_block.index('cp "$node_data/state.wal" "$sc_evidence/prior-v0715-state.wal"')
+        stage2_start_node = stage2_block.index("sudo systemctl start arc-node.service")
+        stage2_cold_cache = stage2_block.index('assert_absent_path "$sc_arc_dir/legacy-bridge/releases/$sc_node_tag"')
+        stage2_start_updater = stage2_block.index("sudo systemctl start arc-updater.service")
+        stage2_no_retired = stage2_block.index('assert_no_running_node_release "$sc_arc_dir" "$prior_node_tag"')
+        stage2_wal_check = stage2_block.index('assert_wal_prefix_preserved "$sc_evidence/prior-v0715-state.wal"')
+        self.assertLess(stage2_stop, stage2_wal_copy)
+        self.assertLess(stage2_wal_copy, stage2_start_node)
+        self.assertLess(stage2_start_node, stage2_cold_cache)
+        self.assertLess(stage2_cold_cache, stage2_start_updater)
+        self.assertLess(stage2_start_updater, stage2_no_retired)
+        self.assertLess(stage2_start_updater, stage2_wal_check)
+
+        stage3_block = scenario_script[stage3:]
+        stage3_stops = [
+            match.start()
+            for match in re.finditer(r"(?m)^\s*stop_arc_node_cleanly\b", stage3_block)
+        ]
+        self.assertEqual(len(stage3_stops), 2)
+        stage3_optout = stage3_block.index("--legacy-bridge-compute off")
+        stage3_start_node = stage3_block.index("sudo systemctl start arc-node.service")
+        stage3_start_updater = stage3_block.index("sudo systemctl start arc-updater.service")
+        stage3_no_retired = stage3_block.index('assert_no_running_node_release "$sc_arc_dir" "$prior_node_tag"')
+        stage3_wal_check = stage3_block.index('assert_wal_prefix_preserved "$sc_evidence/prior-v0715-state.wal"')
+        self.assertLess(stage3_stops[0], stage3_optout)
+        self.assertLess(stage3_optout, stage3_start_node)
+        self.assertLess(stage3_start_node, stage3_start_updater)
+        self.assertLess(stage3_start_updater, stage3_no_retired)
+        self.assertLess(stage3_start_updater, stage3_wal_check)
+        self.assertLess(stage3_no_retired, stage3_stops[1])
+        self.assertLess(stage3_wal_check, stage3_stops[1])
+
+
+@unittest.skipIf(HARNESS.WINDOWS, "POSIX bash helper test")
+class HeadlessV0715StopHelperTests(unittest.TestCase):
+    SCENARIO_PATH = HERE / "headless-v0715-upgrade-scenario.sh"
+
+    def _write_fake_systemd_bin(self, fake_bin: Path) -> None:
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        fake_sudo = fake_bin / "sudo"
+        fake_sudo.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'printf \'sudo %s\\n\' "$*" >> "$FAKE_CALL_LOG"\n'
+            'exec "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(fake_sudo, 0o755)
+
+        fake_systemctl = fake_bin / "systemctl"
+        fake_systemctl.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'printf \'systemctl %s\\n\' "$*" >> "$FAKE_CALL_LOG"\n'
+            'if [ "${1:-}" = stop ]; then\n'
+            '    exit "${FAKE_STOP_EXIT:-0}"\n'
+            "fi\n"
+            'if [ "${1:-}" = show ]; then\n'
+            '    if [ -n "${FAKE_SHOW_FILE:-}" ] && [ -f "$FAKE_SHOW_FILE" ]; then\n'
+            '        cat "$FAKE_SHOW_FILE"\n'
+            "    fi\n"
+            '    exit "${FAKE_SHOW_EXIT:-0}"\n'
+            "fi\n"
+            'printf \'unexpected systemctl invocation: %s\\n\' "$*" >&2\n'
+            "exit 99\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_systemctl, 0o755)
+
+    def _run_stop_helper(
+        self,
+        show_lines: list[str],
+        *,
+        stop_exit: int = 0,
+        show_exit: int = 0,
+    ) -> tuple[subprocess.CompletedProcess, bool, list[str]]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / "bin"
+            self._write_fake_systemd_bin(fake_bin)
+            call_log = root / "calls.log"
+            call_log.write_text("", encoding="utf-8")
+            show_file = root / "systemctl-show.out"
+            show_file.write_text(
+                "".join(f"{line}\n" for line in show_lines),
+                encoding="utf-8",
+            )
+            after_stop_marker = root / "after-stop-action.marker"
+            env = {
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "FAKE_CALL_LOG": str(call_log),
+                "FAKE_STOP_EXIT": str(stop_exit),
+                "FAKE_SHOW_EXIT": str(show_exit),
+                "FAKE_SHOW_FILE": str(show_file),
+            }
+            snippet = (
+                'fail() { printf \'ACCEPTANCE FAILURE: %s\\n\' "$*" >&2; exit 1; }\n'
+                'source "$1"\n'
+                'stop_arc_node_cleanly "unit-test-stop"\n'
+                'printf \'NEXT_ACTION_RAN\\n\' > "$2"\n'
+            )
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-Eeuo",
+                    "pipefail",
+                    "-c",
+                    snippet,
+                    "stop-helper-test",
+                    str(self.SCENARIO_PATH),
+                    str(after_stop_marker),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            calls = [line for line in call_log.read_text(encoding="utf-8").splitlines() if line]
+            return result, after_stop_marker.exists(), calls
+
+    def _run_no_running_helper(
+        self,
+        proc_root: Path,
+        arc_root: str,
+        retired_tag: str,
+        binary_asset: str,
+        context: str,
+    ) -> subprocess.CompletedProcess:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "ARC_PROC_ROOT": str(proc_root),
+        }
+        snippet = (
+            'fail() { printf \'ACCEPTANCE FAILURE: %s\\n\' "$*" >&2; exit 1; }\n'
+            'source "$1"\n'
+            'assert_no_running_node_release "$2" "$3" "$4" "$5"\n'
+            "printf 'NO_RETIRED_OK\\n'\n"
+        )
+        return subprocess.run(
+            [
+                "bash",
+                "-Eeuo",
+                "pipefail",
+                "-c",
+                snippet,
+                "proc-helper-test",
+                str(self.SCENARIO_PATH),
+                arc_root,
+                retired_tag,
+                binary_asset,
+                context,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+
+    def test_scenario_script_is_sourceable_without_autorun_and_rejects_direct_exec(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / "bin"
+            self._write_fake_systemd_bin(fake_bin)
+            call_log = root / "calls.log"
+            call_log.write_text("", encoding="utf-8")
+            env = {
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "FAKE_CALL_LOG": str(call_log),
+            }
+            sourced = subprocess.run(
+                [
+                    "bash",
+                    "-Eeuo",
+                    "pipefail",
+                    "-c",
+                    'source "$1"\n'
+                    "declare -F log_line_count >/dev/null\n"
+                    "declare -F stop_arc_node_cleanly >/dev/null\n"
+                    "declare -F assert_no_running_node_release >/dev/null\n"
+                    "declare -F run_previous_bridge_v0715_scenario >/dev/null\n"
+                    "printf 'SOURCED_ONLY_OK\\n'\n",
+                    "source-only-test",
+                    str(self.SCENARIO_PATH),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(sourced.returncode, 0, sourced.stderr)
+            self.assertEqual(sourced.stdout, "SOURCED_ONLY_OK\n")
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+            direct = subprocess.run(
+                ["bash", str(self.SCENARIO_PATH)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertNotEqual(direct.returncode, 0)
+            self.assertIn("must be sourced", direct.stderr)
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+    def test_stop_arc_node_cleanly_enforces_systemd_properties_before_next_action(self):
+        clean_properties = [
+            "ActiveState=inactive",
+            "SubState=dead",
+            "MainPID=0",
+            "Result=success",
+            "ExecMainCode=1",
+            "ExecMainStatus=0",
+        ]
+        expected_stop_only_calls = [
+            "sudo systemctl stop arc-node.service",
+            "systemctl stop arc-node.service",
+        ]
+        expected_full_calls = [
+            *expected_stop_only_calls,
+            "systemctl show -p ActiveState -p SubState -p MainPID -p Result -p ExecMainCode -p ExecMainStatus arc-node.service",
+        ]
+        clean_result, next_ran, calls = self._run_stop_helper(clean_properties)
+        self.assertEqual(clean_result.returncode, 0, clean_result.stderr)
+        self.assertTrue(next_ran)
+        self.assertEqual(calls, expected_full_calls)
+
+        def replace(overrides: dict[str, str]) -> list[str]:
+            updated = []
+            for line in clean_properties:
+                key = line.split("=", 1)[0]
+                updated.append(f"{key}={overrides[key]}" if key in overrides else line)
+            return updated
+
+        def omit(excluded_key: str) -> list[str]:
+            return [line for line in clean_properties if not line.startswith(f"{excluded_key}=")]
+
+        failure_cases = [
+            ("timeout_failed", replace({"ActiveState": "failed", "SubState": "failed", "Result": "timeout", "ExecMainCode": "2", "ExecMainStatus": "9"}), 0, 0, "Result=timeout"),
+            ("timeout_inactive", replace({"Result": "timeout", "ExecMainCode": "2", "ExecMainStatus": "9"}), 0, 0, "Result=timeout"),
+            ("signal_kill", replace({"Result": "signal", "ExecMainCode": "2", "ExecMainStatus": "9"}), 0, 0, "ExecMainCode=2"),
+            ("signal_with_success_result", replace({"ExecMainCode": "2", "ExecMainStatus": "15"}), 0, 0, "ExecMainCode=2"),
+            ("never_started_exec_main_code_zero", replace({"ExecMainCode": "0"}), 0, 0, "ExecMainCode=0"),
+            ("nonzero_exit_failed", replace({"ActiveState": "failed", "SubState": "failed", "Result": "exit-code", "ExecMainStatus": "78"}), 0, 0, "ExecMainStatus=78"),
+            ("nonzero_exit_inactive", replace({"ExecMainStatus": "1"}), 0, 0, "ExecMainStatus=1"),
+            ("active_running_pid", replace({"ActiveState": "active", "SubState": "running", "MainPID": "4242"}), 0, 0, "ActiveState=active"),
+            ("stale_main_pid", replace({"MainPID": "4242"}), 0, 0, "MainPID=4242"),
+            ("non_dead_substate", replace({"SubState": "stop-sigterm"}), 0, 0, "SubState=stop-sigterm"),
+            ("missing_active_state", omit("ActiveState"), 0, 0, "omitted required shutdown properties (ActiveState)"),
+            ("missing_substate", omit("SubState"), 0, 0, "omitted required shutdown properties (SubState)"),
+            ("missing_main_pid", omit("MainPID"), 0, 0, "omitted required shutdown properties (MainPID)"),
+            ("missing_result", omit("Result"), 0, 0, "omitted required shutdown properties (Result)"),
+            ("missing_exec_main_code", omit("ExecMainCode"), 0, 0, "omitted required shutdown properties (ExecMainCode)"),
+            ("missing_exec_main_status", omit("ExecMainStatus"), 0, 0, "omitted required shutdown properties (ExecMainStatus)"),
+            ("empty_show_output", [], 0, 0, "returned no properties"),
+            ("malformed_line_no_equals", [*omit("ExecMainStatus"), "ExecMainStatus 0"], 0, 0, "malformed systemctl show line"),
+            ("embedded_blank_line", [*clean_properties[:3], "", *clean_properties[3:]], 0, 0, "malformed systemctl show line"),
+            ("empty_property_value", replace({"ExecMainStatus": ""}), 0, 0, "empty key or value"),
+            ("empty_property_key", [*omit("ExecMainStatus"), "=0"], 0, 0, "empty key or value"),
+            ("duplicate_property", [*clean_properties, "Result=success"], 0, 0, "duplicate Result property"),
+            ("unexpected_property", [*clean_properties, "Type=simple"], 0, 0, "unexpected systemctl show property Type=simple"),
+            ("systemctl_show_error", clean_properties, 0, 1, "systemctl show arc-node.service failed"),
+            ("systemctl_stop_error", clean_properties, 1, 0, "sudo systemctl stop arc-node.service failed"),
+        ]
+        for label, lines, stop_exit, show_exit, expected_error in failure_cases:
+            with self.subTest(case=label):
+                result, ran_after_stop, failure_calls = self._run_stop_helper(
+                    lines,
+                    stop_exit=stop_exit,
+                    show_exit=show_exit,
+                )
+                self.assertNotEqual(result.returncode, 0, label)
+                self.assertFalse(ran_after_stop, f"{label} proceeded past unclean stop")
+                self.assertIn("ACCEPTANCE FAILURE:", result.stderr, label)
+                self.assertIn(expected_error, result.stderr, label)
+                expected_calls = expected_stop_only_calls if stop_exit != 0 else expected_full_calls
+                self.assertEqual(failure_calls, expected_calls, label)
+
+    def test_assert_no_running_node_release_checks_proc_root_and_leaked_bridge_binaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arc_root_raw = root / "arc"
+            arc_root_raw.mkdir()
+            arc_root = arc_root_raw.resolve()
+            retired_tag = "v0.8.29"
+            candidate_tag = "v0.8.31"
+            asset = "arc-node-linux-x86_64"
+            retired_exe = str(arc_root / "legacy-bridge/releases" / retired_tag / asset)
+            candidate_exe = str(arc_root / "legacy-bridge/releases" / candidate_tag / asset)
+            bridge_exe = str(arc_root / "bin/arc-node")
+            prev_bridge_exe = str(arc_root / "bin/arc-node.prev")
+
+            proc_pass = root / "proc-pass"
+            (proc_pass / "100").mkdir(parents=True)
+            os.symlink(candidate_exe, proc_pass / "100/exe")
+            (proc_pass / "101").mkdir()
+            os.symlink("/usr/bin/python3", proc_pass / "101/exe")
+            (proc_pass / "102").mkdir()
+            (proc_pass / "103abc").mkdir()
+            os.symlink(retired_exe, proc_pass / "103abc/exe")
+            (proc_pass / "self").mkdir()
+            os.symlink("/bin/bash", proc_pass / "self/exe")
+            unreadable_in_pass = proc_pass / "104"
+            unreadable_in_pass.mkdir()
+            os.symlink("/usr/sbin/sshd", unreadable_in_pass / "exe")
+            os.chmod(unreadable_in_pass, 0o000)
+            try:
+                passed = self._run_no_running_helper(
+                    proc_pass,
+                    str(arc_root_raw),
+                    retired_tag,
+                    asset,
+                    "unit-test-pass",
+                )
+            finally:
+                os.chmod(unreadable_in_pass, 0o700)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(passed.stdout, "NO_RETIRED_OK\n")
+
+            leaked_cases = [
+                ("retired_release", retired_exe, "retired release v0.8.29 still running as pid 200"),
+                ("retired_release_deleted", f"{retired_exe} (deleted)", "retired release v0.8.29 still running as pid 200"),
+                ("bridge_launcher", bridge_exe, "leaked bridge launcher or helper still running as pid 200"),
+                ("bridge_launcher_deleted", f"{bridge_exe} (deleted)", "leaked bridge launcher or helper still running as pid 200"),
+                ("prev_bridge_launcher", prev_bridge_exe, "leaked bridge launcher or helper still running as pid 200"),
+                ("prev_bridge_launcher_deleted", f"{prev_bridge_exe} (deleted)", "leaked bridge launcher or helper still running as pid 200"),
+            ]
+            for label, leaked_target, expected_error in leaked_cases:
+                with self.subTest(case=label):
+                    proc_dir = root / f"proc-{label}"
+                    (proc_dir / "100").mkdir(parents=True)
+                    os.symlink(candidate_exe, proc_dir / "100/exe")
+                    (proc_dir / "200").mkdir()
+                    os.symlink(leaked_target, proc_dir / "200/exe")
+                    failed = self._run_no_running_helper(
+                        proc_dir,
+                        str(arc_root_raw),
+                        retired_tag,
+                        asset,
+                        f"unit-test-{label}",
+                    )
+                    self.assertNotEqual(failed.returncode, 0, label)
+                    self.assertEqual(failed.stdout, "", label)
+                    self.assertIn("ACCEPTANCE FAILURE:", failed.stderr, label)
+                    self.assertIn(expected_error, failed.stderr, label)
+
+            proc_empty = root / "proc-empty"
+            proc_empty.mkdir()
+            empty_res = self._run_no_running_helper(
+                proc_empty,
+                str(arc_root_raw),
+                retired_tag,
+                asset,
+                "unit-test-empty-proc",
+            )
+            self.assertNotEqual(empty_res.returncode, 0)
+            self.assertIn("inspected zero readable process executables", empty_res.stderr)
+
+            proc_kthreads = root / "proc-kthreads"
+            (proc_kthreads / "2").mkdir(parents=True)
+            (proc_kthreads / "self").mkdir()
+            kthread_res = self._run_no_running_helper(
+                proc_kthreads,
+                str(arc_root_raw),
+                retired_tag,
+                asset,
+                "unit-test-kthreads-only",
+            )
+            self.assertNotEqual(kthread_res.returncode, 0)
+            self.assertIn("inspected zero readable process executables", kthread_res.stderr)
+
+            if os.geteuid() != 0:
+                proc_unreadable = root / "proc-unreadable"
+                unreadable_pid = proc_unreadable / "300"
+                unreadable_pid.mkdir(parents=True)
+                os.symlink("/usr/bin/python3", unreadable_pid / "exe")
+                os.chmod(unreadable_pid, 0o000)
+                try:
+                    unreadable_res = self._run_no_running_helper(
+                        proc_unreadable,
+                        str(arc_root_raw),
+                        retired_tag,
+                        asset,
+                        "unit-test-unreadable-proc",
+                    )
+                finally:
+                    os.chmod(unreadable_pid, 0o700)
+                self.assertNotEqual(unreadable_res.returncode, 0)
+                self.assertIn("inspected zero readable process executables", unreadable_res.stderr)
+
+            missing_res = self._run_no_running_helper(
+                root / "proc-missing",
+                str(arc_root_raw),
+                retired_tag,
+                asset,
+                "unit-test-missing-proc",
+            )
+            self.assertNotEqual(missing_res.returncode, 0)
+            self.assertIn("is not an accessible directory", missing_res.stderr)
+
+            bad_arg_cases = [
+                ("empty_arc_root", "", retired_tag, asset, "ctx", "requires a non-empty arc_root"),
+                ("missing_arc_root", str(root / "missing-arc"), retired_tag, asset, "ctx", "is not an existing directory"),
+                ("root_arc_root", "/", retired_tag, asset, "ctx", "arc_root must not be /"),
+                ("empty_retired_tag", str(arc_root_raw), "", asset, "ctx", "requires a non-empty retired_tag"),
+                ("empty_binary_asset", str(arc_root_raw), retired_tag, "", "ctx", "requires a non-empty binary_asset"),
+                ("empty_context", str(arc_root_raw), retired_tag, asset, "", "requires a non-empty context"),
+            ]
+            for label, bad_arc_root, bad_tag, bad_asset, bad_ctx, expected_error in bad_arg_cases:
+                with self.subTest(case=label):
+                    arg_res = self._run_no_running_helper(
+                        proc_pass,
+                        bad_arc_root,
+                        bad_tag,
+                        bad_asset,
+                        bad_ctx,
+                    )
+                    self.assertNotEqual(arg_res.returncode, 0, label)
+                    self.assertEqual(arg_res.stdout, "", label)
+                    self.assertIn("ACCEPTANCE FAILURE:", arg_res.stderr, label)
+                    self.assertIn(expected_error, arg_res.stderr, label)
+
+    def test_log_line_count_handles_missing_empty_multiline_and_delta_slicing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            missing = root / "missing.log"
+            empty = root / "empty.log"
+            empty.write_text("", encoding="utf-8")
+            multi = root / "auto-update.log"
+            multi.write_text("line-1\nline-2\nline-3\n", encoding="utf-8")
+            first_delta = root / "first-delta.log"
+            multi_delta = root / "multi-delta.log"
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            snippet = (
+                'source "$1"\n'
+                'c_missing="$(log_line_count "$2")"\n'
+                'printf \'first-entry\\n\' >> "$2"\n'
+                'tail -n +"$((c_missing + 1))" "$2" > "$5"\n'
+                'c_empty="$(log_line_count "$3")"\n'
+                'c_before="$(log_line_count "$4")"\n'
+                'printf \'line-4\\nline-5\\n\' >> "$4"\n'
+                'c_after="$(log_line_count "$4")"\n'
+                'tail -n +"$((c_before + 1))" "$4" > "$6"\n'
+                'printf \'%s,%s,%s,%s\\n\' "$c_missing" "$c_empty" "$c_before" "$c_after"\n'
+            )
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-Eeuo",
+                    "pipefail",
+                    "-c",
+                    snippet,
+                    "log-line-count-test",
+                    str(self.SCENARIO_PATH),
+                    str(missing),
+                    str(empty),
+                    str(multi),
+                    str(first_delta),
+                    str(multi_delta),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "0,0,3,5\n")
+            self.assertEqual(first_delta.read_text(encoding="utf-8"), "first-entry\n")
+            self.assertEqual(multi_delta.read_text(encoding="utf-8"), "line-4\nline-5\n")
+
 
 class PublishedCanaryWorkflowContractTests(unittest.TestCase):
     def workflow_job(self, workflow: str, name: str) -> str:
@@ -869,6 +1672,59 @@ class PublishedCanaryWorkflowContractTests(unittest.TestCase):
         )
         self.assertIsNotNone(match, f"missing workflow job {name}")
         return match.group(0)
+
+    def assert_published_canary_job(
+        self,
+        workflow: str,
+        job_name: str,
+        *,
+        expected_scenario: str,
+        expected_artifact_name: str,
+        expected_evidence_dir: str,
+        expected_upload_step_name: str,
+    ) -> None:
+        canary = self.workflow_job(workflow, job_name)
+        self.assertIn("github.event_name == 'workflow_dispatch'", canary)
+        self.assertIn("(inputs.published_bridge_tag != '' || inputs.expected_linux_sha256 != '')", canary)
+        self.assertIn("runs-on: ubuntu-24.04", canary)
+        self.assertNotIn("needs:", canary)
+        self.assertNotIn("matrix:", canary)
+        self.assertNotIn("cargo build", canary)
+        self.assertNotIn("cargo test", canary)
+        self.assertIn(
+            "- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+            "        with:\n"
+            "          persist-credentials: false",
+            canary,
+        )
+        self.assertIn(
+            f"- name: {expected_upload_step_name}\n"
+            "        if: always()\n"
+            "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
+            "        with:\n"
+            f"          name: {expected_artifact_name}\n"
+            f"          path: {expected_evidence_dir}/",
+            canary,
+        )
+        self.assertIn('sudo iptables -I OUTPUT -d "$ip" -j REJECT', canary)
+        self.assertIn(f"ARC_BRIDGE_ACCEPTANCE_SCENARIO: {expected_scenario}", canary)
+        self.assertIn('--expected-linux-sha256 "$EXPECTED_LINUX_SHA256"', canary)
+        self.assertIn("--out-binary published/arc-node-linux-x86_64", canary)
+        self.assertIn(f"--receipt {expected_evidence_dir}/published-asset.json", canary)
+        self.assertIn(f"--error-out {expected_evidence_dir}/fetch-error.json", canary)
+        self.assertIn(
+            f"bash tests/legacy-bridge/headless-v07-acceptance.sh published/arc-node-linux-x86_64 {expected_evidence_dir}/headless",
+            canary,
+        )
+        isolate_pos = canary.index('sudo iptables -I OUTPUT -d "$ip" -j REJECT')
+        fetch_pos = canary.index("python3 tests/legacy-bridge/fetch_published_bridge_canary.py")
+        accept_pos = canary.index("bash tests/legacy-bridge/headless-v07-acceptance.sh")
+        self.assertLess(isolate_pos, fetch_pos)
+        self.assertLess(fetch_pos, accept_pos)
+        run_blocks = re.findall(r"(?ms)^        run: \|\n(.*?)(?=^      - |\Z)", canary)
+        self.assertEqual(len(run_blocks), 3)
+        for run_block in run_blocks:
+            self.assertNotIn("${{ inputs.", run_block)
 
     def test_legacy_bridge_workflow_published_canary_boundaries(self):
         workflow = (REPO_ROOT / ".github/workflows/legacy-bridge.yml").read_text(encoding="utf-8")
@@ -893,6 +1749,22 @@ class PublishedCanaryWorkflowContractTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, workflow)
 
+        jobs_section = workflow[workflow.index("\njobs:\n") + len("\njobs:\n") :]
+        discovered_jobs = set(re.findall(r"^  ([A-Za-z0-9_-]+):\n", jobs_section, re.MULTILINE))
+        self.assertEqual(
+            discovered_jobs,
+            {
+                "unit",
+                "scripts",
+                "build-linux",
+                "headless-linux",
+                "desktop-linux",
+                "desktop-windows",
+                "desktop-macos",
+                "published-canary-linux",
+                "published-canary-v0715-linux",
+            },
+        )
         for job_name in (
             "unit",
             "scripts",
@@ -909,50 +1781,27 @@ class PublishedCanaryWorkflowContractTests(unittest.TestCase):
                 job_name,
             )
 
-        canary = self.workflow_job(workflow, "published-canary-linux")
-        self.assertIn("github.event_name == 'workflow_dispatch'", canary)
-        self.assertIn("(inputs.published_bridge_tag != '' || inputs.expected_linux_sha256 != '')", canary)
-        self.assertIn("runs-on: ubuntu-24.04", canary)
-        self.assertNotIn("needs:", canary)
-        self.assertNotIn("matrix:", canary)
-        self.assertNotIn("cargo build", canary)
-        self.assertNotIn("cargo test", canary)
-        self.assertIn(
-            "- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
-            "        with:\n"
-            "          persist-credentials: false",
-            canary,
-        )
-        self.assertIn(
-            "- name: Keep the published canary evidence\n"
-            "        if: always()\n"
-            "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n"
-            "        with:\n"
-            "          name: evidence-published-canary-linux\n"
-            "          path: evidence/published-canary/",
-            canary,
-        )
-        self.assertIn('sudo iptables -I OUTPUT -d "$ip" -j REJECT', canary)
-        self.assertIn("ARC_BRIDGE_ACCEPTANCE_SCENARIO: previous-bridge", canary)
-        self.assertIn("--expected-linux-sha256 \"$EXPECTED_LINUX_SHA256\"", canary)
-        self.assertIn("--out-binary published/arc-node-linux-x86_64", canary)
-        self.assertIn("--receipt evidence/published-canary/published-asset.json", canary)
-        self.assertIn("--error-out evidence/published-canary/fetch-error.json", canary)
-        self.assertIn(
-            "bash tests/legacy-bridge/headless-v07-acceptance.sh published/arc-node-linux-x86_64 evidence/published-canary/headless",
-            canary,
-        )
+        scripts_job = self.workflow_job(workflow, "scripts")
+        self.assertIn("tests/legacy-bridge/headless-v0715-upgrade-scenario.sh", scripts_job)
+        headless_job = self.workflow_job(workflow, "headless-linux")
+        self.assertIn("scenario: [fresh, previous-bridge, previous-bridge-v0715]", headless_job)
 
-        isolate_pos = canary.index('sudo iptables -I OUTPUT -d "$ip" -j REJECT')
-        fetch_pos = canary.index("python3 tests/legacy-bridge/fetch_published_bridge_canary.py")
-        accept_pos = canary.index("bash tests/legacy-bridge/headless-v07-acceptance.sh")
-        self.assertLess(isolate_pos, fetch_pos)
-        self.assertLess(fetch_pos, accept_pos)
-
-        run_blocks = re.findall(r"(?ms)^        run: \|\n(.*?)(?=^      - |\Z)", canary)
-        self.assertEqual(len(run_blocks), 3)
-        for run_block in run_blocks:
-            self.assertNotIn("${{ inputs.", run_block)
+        self.assert_published_canary_job(
+            workflow,
+            "published-canary-linux",
+            expected_scenario="previous-bridge",
+            expected_artifact_name="evidence-published-canary-linux",
+            expected_evidence_dir="evidence/published-canary",
+            expected_upload_step_name="Keep the published canary evidence",
+        )
+        self.assert_published_canary_job(
+            workflow,
+            "published-canary-v0715-linux",
+            expected_scenario="previous-bridge-v0715",
+            expected_artifact_name="evidence-published-canary-v0715-linux",
+            expected_evidence_dir="evidence/published-canary-v0715",
+            expected_upload_step_name="Keep the published v0.7.15 canary evidence",
+        )
 
 
 if __name__ == "__main__":

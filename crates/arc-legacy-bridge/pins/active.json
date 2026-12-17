@@ -1,62 +1,62 @@
 {
   "schema": "arc.legacy-bridge.pins.v1",
-  "bridge_version": "0.7.15",
+  "bridge_version": "0.7.16",
   "repository": "FerrumVir/arc-chain",
   "node_release": {
-    "tag": "v0.8.29",
-    "version": "0.8.29",
-    "commit": "380d83ca34a433da9775ff427afc8311229a21d4",
+    "tag": "v0.8.32",
+    "version": "0.8.32",
+    "commit": "72d09e128bda379d91c75d6d70980eba13d34bab",
     "manifest": {
       "name": "SHA256SUMS",
-      "sha256": "a03f0efdd489b2a6a939ebac9a44f5451f890a80b8724d240665abe475f24a28",
-      "size": 2730
+      "sha256": "86c109d975a96e29ac1e43cc0170eb504618914edd614483474e7fc602449c53",
+      "size": 2737
     },
     "manifest_signature": {
       "name": "SHA256SUMS.sig",
-      "sha256": "d451112a9ff837323b55566b8f8451d370fd314ecfdfb7b6049ca0a41b31a42d",
+      "sha256": "ecf4b5fd359ca69789e3e216b531ed2132e55be722b80b883016e446fbe824ff",
       "size": 322
     },
     "worker_names_privacy_safe": true,
     "assets": {
       "arc-cli-linux-arm64": {
-        "sha256": "0c264378a93bcd165f6c8537ce2889749f2375fd1946d71a4a8915334fcc8529",
+        "sha256": "84d81252a415704da15f6c419d8deba56cc2f9f87d937154c768e2608e8a09a7",
         "size": 3706968
       },
       "arc-cli-linux-x86_64": {
-        "sha256": "e7945408b1560cf2e3a5e14b4805475f73045bda4ceb1f71711603e2a70c1fe4",
+        "sha256": "c58f89175975a4735eb835b04b7d7aa53221afc8b3c2d6a6d9ef7216a7b5a683",
         "size": 4624792
       },
       "arc-cli-macos-arm64": {
-        "sha256": "137f9d507b05f6dfcad10fc980903af4a517821db83a4a777d9b1446ae1294b2",
+        "sha256": "078385f138ef10a3ad1741329075c02138dee6543918b64c0ce308de8ea62b19",
         "size": 3391152
       },
       "arc-cli-macos-x86_64": {
-        "sha256": "0bbedd5235d1252fab2f7049db7b7a4b7c07a7202c56e9528221723b15162cf2",
+        "sha256": "db2c813b5a59bf13f65a08bf366ad3cd7b75498c92f85c86af3957c44f4b017b",
         "size": 4177040
       },
       "arc-cli-windows-x86_64.exe": {
-        "sha256": "3abf98f610a8994d7570e8baa2fcf4aebe15361efbd82b1aad1320d760e880f8",
+        "sha256": "255c08ecb55266301b32310f04ddbe15e1d7ee205b45dbb8db338bc3ad642cd7",
         "size": 3998208
       },
       "arc-node-linux-arm64": {
-        "sha256": "79d2d79e10ff89cbd9b6d8f6686214e80c7b066bcb43af7d90c4e5156bf04fea",
-        "size": 26875448
+        "sha256": "845b6a91a96babce94b89689f9e9719c3fb4b1ccec2e360e2e1dacf9a159e3c8",
+        "size": 26941096
       },
       "arc-node-linux-x86_64": {
-        "sha256": "b71ffb1c81d000a9ff0b78adb315dea290f447a9110f2fc68b5d243b829abf2f",
-        "size": 31513368
+        "sha256": "0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3",
+        "size": 31542424
       },
       "arc-node-macos-arm64": {
-        "sha256": "5acde3f14ff1bf2496ba46a1cfce844083e78af84e1d6d2947db6608b1aaf764",
-        "size": 23466656
+        "sha256": "57bd78e45a3e2369e1164fda85c4013202868b39db1d3bd9a1c948c133392971",
+        "size": 23499760
       },
       "arc-node-macos-x86_64": {
-        "sha256": "0433b9db1350ad9d6fee8f4f8a2b1962c75719eee21f1e7fca873f994bf2548b",
-        "size": 28213924
+        "sha256": "6a22f10e0b3d4478465b82f9475b6fd163916202a7e67f29069196f5cd3ea984",
+        "size": 28246764
       },
       "arc-node-windows-x86_64.exe": {
-        "sha256": "5aac95fadaacc706c592ea257d3fa1417e59fa37a577f64303cc3be07588ef71",
-        "size": 28838912
+        "sha256": "67996343bb3f1ee0a21e3098f6ba28f8f3e84f9fe188e0f34c9daf7b26d8503e",
+        "size": 28864000
       },
       "genesis.toml": {
         "sha256": "8394894aaf32aff64df5c6988186e4802cb77a62daf259d8f5cab11d818ed269",
