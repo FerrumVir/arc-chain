@@ -425,7 +425,7 @@ release_status_guards_reject_stale_and_conflated_claims() {
         }
     done
     for text in \
-        "v$PUBLISHED_VERSION is the latest published modern release under $PUBLISHED_RELEASE_PROFILE, and all six live production validators upgraded and independently finalized on exact v$PUBLISHED_VERSION, so live validators no longer run v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION, v$PRIOR_UNPUBLISHED_TAG_VERSION, or v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
+        "v$PUBLISHED_VERSION is the latest published modern release under $PUBLISHED_RELEASE_PROFILE, and all six live public test network validators upgraded and independently finalized on exact v$PUBLISHED_VERSION, so live validators no longer run v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION, v$PRIOR_UNPUBLISHED_TAG_VERSION, or v$HISTORICAL_UNPUBLISHED_V0831_VERSION." \
         "GitHub's global Latest remains legacy bridge v$PUBLISHED_LEGACY_BRIDGE_VERSION, which still pins published v$PRIOR_PUBLISHED_VERSION (historical $PRIOR_PUBLISHED_RELEASE_PROFILE profile against an attested validator baseline of v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION at publication)." \
         "Next legacy bridge candidate v$CANDIDATE_LEGACY_BRIDGE_VERSION pins published v$PUBLISHED_VERSION in source and is not yet qualified, published, or global Latest." \
         "Observer installs enforce release >= $PRIOR_PUBLISHED_VERSION and pin-release.py --tag v$PRIOR_PUBLISHED_VERSION --write was used for v$PUBLISHED_LEGACY_BRIDGE_VERSION." \
@@ -554,7 +554,7 @@ release_status_and_deployment_boundaries_are_truthful() {
             "$PUBLISHED_MANIFEST_SIG_SHA256" \
             "$PUBLISHED_ATTESTATION_SHA256" \
             "$PUBLISHED_INSTALLER_SHA256" \
-            'six live production validators' \
+            'six live public test network validators' \
             "upgraded and independently finalized on exact v$PUBLISHED_VERSION" \
             "live validators no longer run v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION, v$PRIOR_UNPUBLISHED_TAG_VERSION, or v$HISTORICAL_UNPUBLISHED_V0831_VERSION" \
             "$PRIOR_UNPUBLISHED_TAG_COMMIT" \
@@ -610,7 +610,7 @@ release_status_and_deployment_boundaries_are_truthful() {
         "$PUBLISHED_MANIFEST_SIG_SHA256" \
         "$PUBLISHED_ATTESTATION_SHA256" \
         "$PUBLISHED_INSTALLER_SHA256" \
-        'six live production validators' \
+        'six live public test network validators' \
         "upgraded and independently finalized on exact v$PUBLISHED_VERSION" \
         "live validators no longer run v$HISTORICAL_ATTESTED_VALIDATOR_BASELINE_VERSION, v$PRIOR_UNPUBLISHED_TAG_VERSION, or v$HISTORICAL_UNPUBLISHED_V0831_VERSION" \
         "$PRIOR_UNPUBLISHED_TAG_COMMIT" \
@@ -3153,6 +3153,28 @@ PY
     }
 }
 
+public_test_network_copy_excludes_legacy_financial_claims() {
+    local retired
+    for retired in contracts/ARCStaking.sol contracts/ArcBridge.sol contracts/TaxSplitter.sol EVOLUTION-LOG.md; do
+        if [ -e "$REPO_ROOT/$retired" ]; then
+            printf 'Remove retired legacy artifact: %s\n' "$retired"
+            return 1
+        fi
+    done
+    if grep -Eiq '## ARC Token|0x672fdba|ERC-20 holders migrate' "$README" \
+        || grep -Eiq 'APY|\| (Lite|Spark|Arc|Core) \|' "$REPO_ROOT/ARCHITECTURE.md" \
+        || grep -Eiq '0x672fdba|mainnet' "$REPO_ROOT/desktop/src/screens/Wallet.tsx" \
+        || grep -Fq 'EVOLUTION-LOG.md' "$REPO_ROOT/AGENTS.md"; then
+        printf 'Remove legacy token, mainnet migration, and APY claims from public test network surfaces\n'
+        return 1
+    fi
+    require_literal "$README" 'have no monetary value' 'README must disclose testnet units have no monetary value' \
+        && require_literal "$REPO_ROOT/ARCHITECTURE.md" 'have no monetary value' 'Architecture must disclose testnet units have no monetary value' \
+        && require_literal "$REPO_ROOT/desktop/src/screens/Wallet.tsx" 'no monetary value' 'Wallet must disclose testnet units have no monetary value' \
+        && require_literal "$REPO_ROOT/dashboard/index.html" 'A public test network view' 'Dashboard must identify the public test network'
+}
+
+run_test 'public test network surfaces exclude legacy financial claims and retired artifacts' public_test_network_copy_excludes_legacy_financial_claims
 run_test 'published v0.7.15 and unpublished candidate v0.7.16 legacy bridge status and pins agree across guides, fixtures, and workflow' published_legacy_bridge_status_is_consistent
 run_test 'workspace, desktop, legacy bridge crate, and changelog agree on published v0.8.32 and unpublished candidate v0.7.16 while preserving dated historical snapshots' candidate_version_is_consistent
 run_test 'install commands pin exact published v0.8.32 under existing-recovered-chain-update-v1 and preserve historical snapshots and legacy refusal' candidate_install_commands_are_exact_and_honest

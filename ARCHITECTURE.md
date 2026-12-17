@@ -193,24 +193,12 @@ pub struct CacheEntry { model_id: Hash256, output_tokens: Vec<u32>, ... }
 
 ---
 
-## Token Economics
+## Public Test Network Units
 
-**File:** `crates/arc-types/src/economics.rs` (200 lines)
-
-| Tier | Min Stake | APY | Unbonding | Slashing |
-|------|-----------|-----|-----------|----------|
-| Lite | 50K | 5% | 1 day | - |
-| Spark | 500K | 8% | 7 days | 10% |
-| Arc | 5M | 15% | 14 days | 20% |
-| Core | 50M | 25% | 30 days | 30% |
-
-- Fixed supply: 1.03 billion ARC, 9 decimals
-- NO inflation, NO burn
-- Revenue: 40% proposers, 25% verifiers, 15% observers, 20% treasury - **WIRED (v0.5.3)**
-  `RoleRevenueConfig` instantiated in `NodeState.revenue_config`. Fee splits computed
-  on every inference run and included in the response. `GET /economics/revenue_split`
-  endpoint exposes the config and example splits.
-- Bootstrap fund: 2-year linear vesting, 1-week cliff
+Testnet ARC units are strictly for protocol testing and have no monetary value.
+Protocol accounting parameters are implementation details, not a promise of
+financial yield or a claim on corporate revenue. See `crates/arc-types/src/economics.rs`
+for the current implementation.
 
 ---
 

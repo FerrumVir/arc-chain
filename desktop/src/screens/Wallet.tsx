@@ -519,9 +519,8 @@ export function Wallet() {
             style={{ color: "var(--text-muted)", flexShrink: 0, marginTop: 2 }}
           />
           <div>
-            These tokens are testnet ARC - no monetary value. Mainnet uses a
-            separate address space: <code>0x672fdBA7055bddFa8fD6bD45B1455cE5eB97f499</code> (ETH L1, ERC-20).
-            Your testnet identity will not port to mainnet.
+            These units are testnet ARC, strictly for protocol testing, with no monetary value.
+            Do not use real funds.
           </div>
         </div>
       </Card>

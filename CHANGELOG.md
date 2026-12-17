@@ -43,7 +43,7 @@ All notable changes to ARC Chain are tracked here. This project follows
   unchanged `install.sh` SHA-256
   `dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`). The
   v0.8.32 update profile refuses legacy v0.7 migration.
-- All six live production validators (`ams`, `nyc`, `lax`, `lhr`, `nrt`,
+- All six live public test network validators (`ams`, `nyc`, `lax`, `lhr`, `nrt`,
   `sgp`) upgraded and independently finalized on exact v0.8.32
   (`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux x86_64 binary SHA-256
   `0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`; preflight
@@ -112,7 +112,7 @@ All notable changes to ARC Chain are tracked here. This project follows
   source changes beyond the candidate version; `crates/arc-legacy-bridge`
   remains at `0.7.15`.
 
-As observed on 2026-12-01, all six live production validators upgraded and
+As observed on 2026-12-01, all six live public test network validators upgraded and
 independently finalized on exact v0.8.31
 (`08b2a272e130c4c96ee00332c6e797e74dca21c0`, binary SHA-256
 `62cb44b2bf6fb5ec6f35db28995349652616f24482bb0092e57a7f674708d6a9`; preflight

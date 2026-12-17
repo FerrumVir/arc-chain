@@ -70,7 +70,7 @@ non-`Latest` published-asset canaries (`published-canary-linux` and
 The v0.8.32 update profile refuses legacy v0.7 migration. A separately qualified cutover release with authentic cutover and retirement evidence is required.
 An exact protected tag and verified installer do not reconstruct those inputs.
 
-**Release and deployment status (2026-12-02):** All six live production
+**Release and deployment status (2026-12-02):** All six live public test network
 validators upgraded and independently finalized on exact v0.8.32
 (`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux x86_64 binary SHA-256
 `0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`; preflight

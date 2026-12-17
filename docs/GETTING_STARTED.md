@@ -14,7 +14,7 @@
 > `093daf086cd600ed5afedd909a9c4164980341718256cdd2862be10210e54d0b`, and
 > unchanged installer SHA-256
 > `dad2d2499dc707ee15bb578d6cad7ace68ba3fc9d56fe8ac7ef7a7e09d361e44`). All six
-> live production validators upgraded and independently finalized on exact
+> live public test network validators upgraded and independently finalized on exact
 > v0.8.32 (`72d09e128bda379d91c75d6d70980eba13d34bab`, Linux x86_64 binary
 > SHA-256 `0ffef56354abc2dcdb4bfe0dda8c27a95a9d7d6488f8fca78faf603c169340a3`;
 > preflight run `46758791889/1` passed all 22 jobs and protected handoff run
