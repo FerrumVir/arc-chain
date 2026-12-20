@@ -204,6 +204,7 @@ pub enum TxType {
     NativeInferenceRequest = 0x26,
     NativeInferenceFinalize = 0x27,
     NativeInferenceRefund = 0x28,
+    AgentRegistry = 0x29,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -267,6 +268,7 @@ pub enum TxBody {
     NativeInferenceRequest(NativeInferenceRequestBody),
     NativeInferenceFinalize(NativeInferenceFinalizeBody),
     NativeInferenceRefund(NativeInferenceRefundBody),
+    AgentRegistry(crate::agent_registry::AgentRegistryBody),
 }
 
 impl TxBody {
@@ -312,6 +314,7 @@ impl TxBody {
             Self::NativeInferenceRequest(_) => TxType::NativeInferenceRequest,
             Self::NativeInferenceFinalize(_) => TxType::NativeInferenceFinalize,
             Self::NativeInferenceRefund(_) => TxType::NativeInferenceRefund,
+            Self::AgentRegistry(_) => TxType::AgentRegistry,
         }
     }
 }

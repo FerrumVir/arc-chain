@@ -231,7 +231,14 @@ impl StateDB {
         for (address, rows) in &payload.storage {
             for (key, value) in rows {
                 theirs.insert((address.0, key.0));
-                let accepted = if crate::inference_contract_state::native_storage_row_is_committable(
+                let accepted = if *key == crate::agent_registry::metadata_key() {
+                    crate::agent_registry::storage_row_committed(
+                        accounts.get(&address.0).copied(),
+                        address,
+                        key,
+                        value,
+                    )
+                } else if crate::inference_contract_state::native_storage_row_is_committable(
                     address, key,
                 ) {
                     crate::inference_contract_state::native_storage_row_committed(
@@ -269,12 +276,13 @@ impl StateDB {
                 .filter(|(holder, _)| holder == address)
                 .flat_map(|(_, rows)| rows.iter())
                 .any(|(key, value)| {
-                    crate::inference_contract_state::native_storage_row_committed(
-                        Some(account),
-                        address,
-                        key,
-                        value,
-                    )
+                    crate::agent_registry::storage_row_committed(Some(account), address, key, value)
+                        || crate::inference_contract_state::native_storage_row_committed(
+                            Some(account),
+                            address,
+                            key,
+                            value,
+                        )
                 });
             if !carried {
                 return Err(refuse(format!(

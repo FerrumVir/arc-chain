@@ -263,6 +263,16 @@ the unit tests (`scripts/ci_check.sh:219-242`), so it is heavy too.
 
 ## How work and sharding flow
 
+The native AgentRegistry family (`0x29`) uses ML-DSA-65 signer key hashes,
+BLAKE3 manifest and memory commitments, fuel balances and irreversible
+manifest-owner renunciation. Its separate caller/worker-signed metering
+references committed `0x25` job markers without changing legacy rewards.
+Registry metadata is account-root committed and transitions use one WAL
+record. Read-only `/agent/registry` and `/agent/{slug_or_id}` routes expose it.
+See `docs/agent-registry.md` for consensus constants, rounding, checkpoint
+authorization, wire compatibility and renunciation semantics. This protocol
+addition is not a deployment or evidence of live network activation.
+
 The full account is [docs/HOW-SHARDING-WORKS.md](docs/HOW-SHARDING-WORKS.md).
 
 `crates/arc-node/src/community_sharding.rs` supplies a bounded community

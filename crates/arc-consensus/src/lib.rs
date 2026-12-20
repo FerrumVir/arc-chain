@@ -2460,7 +2460,7 @@ impl ConsensusEngine {
             TxBody::ChannelDispute(_) => false,
             TxBody::ShardProof(_) => false,
             TxBody::InferenceAttestation(_) => false,
-            TxBody::CommunityInferenceReward(_) => true,
+            TxBody::CommunityInferenceReward(_) | TxBody::AgentRegistry(_) => true,
             TxBody::InferenceChallenge(_) => false,
             TxBody::InferenceRegister(_) => false,
             TxBody::InferenceEscrowOpen(_) => false,
