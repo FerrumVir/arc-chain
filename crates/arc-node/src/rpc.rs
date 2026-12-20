@@ -18379,6 +18379,7 @@ fn insert_kernel_report(body: &mut Value, node: &NodeState) {
 
 #[cfg(test)]
 mod tests {
+    include!("rpc/cors_tests.rs");
     include!("rpc/community_routing_tests.rs");
     include!("rpc/teacher_forced_tests.rs");
     include!("rpc/worker_attestation_nonce_tests.rs");
